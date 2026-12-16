@@ -1198,7 +1198,7 @@ fn packedWireType(raw: schema.ProtoValueType) u64 {
 }
 
 fn readLengthDelimited(data: []const u8, cursor: *usize) ![]const u8 {
-    const len = try decodeVarint(data, cursor);
+    const len = std.math.cast(usize, try decodeVarint(data, cursor)) orelse return error.InvalidValue;
     if (cursor.* + len > data.len) return error.InvalidValue;
     const slice = data[cursor.* .. cursor.* + len];
     cursor.* += len;
@@ -1250,7 +1250,7 @@ pub fn skipWireValue(data: []const u8, cursor: *usize, wire_type: u64) !void {
             cursor.* += 8;
         },
         2 => {
-            const len = try decodeVarint(data, cursor);
+            const len = std.math.cast(usize, try decodeVarint(data, cursor)) orelse return error.InvalidValue;
             if (cursor.* + len > data.len) return error.InvalidValue;
             cursor.* += len;
         },
