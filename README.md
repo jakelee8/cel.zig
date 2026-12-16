@@ -4,7 +4,7 @@ A Zig implementation of the [Common Expression Language](https://cel.dev/) (CEL)
 
 **2,454/2,454 conformance tests passing · Full cel-go parity · 5-21x faster · Zero hidden allocations**
 
-![Zig 0.16](https://img.shields.io/badge/zig-0.16--dev-f7a41d?logo=zig)
+![Zig 0.17](https://img.shields.io/badge/zig-0.17-f7a41d?logo=zig)
 ![Conformance](https://img.shields.io/badge/conformance-2%2C454%2F2%2C454-brightgreen)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 
@@ -218,7 +218,7 @@ zig build perf    # run benchmarks locally
 
 ## Building
 
-Requires Zig 0.16 and libc.
+Requires Zig 0.17. A native build links libc. A `wasm32-freestanding` build needs no libc: it has no clock, so `deadline_ns` is not enforced, and it rejects a named timezone.
 
 ```sh
 zig build              # build library and perf binary
