@@ -22,13 +22,14 @@ pub fn appendFormat(
 // ---------------------------------------------------------------------------
 
 test "appendFormat" {
+    const long_x: [300]u8 = @splat('x');
     const cases = .{
         .{ "hello {s}", .{"world"}, "hello world" },
         .{ "num={d}", .{42}, "num=42" },
         .{ "0x{x}", .{255}, "0xff" },
         .{ "", .{}, "" },
         .{ "{s}={d}, {s}={d}", .{ "a", 1, "b", 2 }, "a=1, b=2" },
-        .{ "{s}", .{"x" ** 300}, "x" ** 300 }, // exceeds 256-byte stack buffer
+        .{ "{s}", .{long_x[0..]}, long_x[0..] }, // exceeds 256-byte stack buffer
     };
     inline for (cases) |case| {
         var list: std.ArrayListUnmanaged(u8) = .empty;

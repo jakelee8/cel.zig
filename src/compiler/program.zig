@@ -135,12 +135,12 @@ pub const Program = struct {
         if (Context == *const activation_mod.Activation or Context == *activation_mod.Activation) {
             return eval_mod.evalWithOptions(allocator, self, context, options);
         } else {
-            const fields = @typeInfo(Context).@"struct".fields;
+            const struct_info = @typeInfo(Context).@"struct";
             var activation = activation_mod.Activation.init(allocator);
             defer activation.deinit();
-            inline for (fields) |field| {
-                const val = @field(context, field.name);
-                try putFieldValue(&activation, allocator, field.name, field.type, val);
+            inline for (struct_info.field_names, struct_info.field_types) |name, FType| {
+                const val = @field(context, name);
+                try putFieldValue(&activation, allocator, name, FType, val);
             }
             return eval_mod.evalWithOptions(allocator, self, &activation, options);
         }
@@ -282,7 +282,7 @@ test "MacroCall enum has expected members" {
     }
     // Count: the enum should have exactly this many members.
     const info = @typeInfo(MacroCall);
-    try std.testing.expectEqual(expected_names.len, info.@"enum".fields.len);
+    try std.testing.expectEqual(expected_names.len, info.@"enum".field_names.len);
 }
 
 test "Program.deinit does not leak on empty program" {

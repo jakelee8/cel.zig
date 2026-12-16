@@ -92,9 +92,9 @@ test "intern long string" {
     var table = StringTable{};
     defer table.deinit(std.testing.allocator);
 
-    const long = "a" ** 1024;
-    const id = try table.intern(std.testing.allocator, long);
-    try std.testing.expectEqualStrings(long, table.get(id));
+    const long: [1024]u8 = @splat('a');
+    const id = try table.intern(std.testing.allocator, long[0..]);
+    try std.testing.expectEqualStrings(long[0..], table.get(id));
 }
 
 test "intern many strings" {

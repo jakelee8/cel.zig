@@ -222,7 +222,7 @@ test "upstream proto2_ext conformance suite" {
 
 fn runSuiteFile(name: []const u8) !void {
     var path_buffer: [128]u8 = undefined;
-    const path = std.fmt.bufPrintZ(path_buffer[0..], ".cache/conformance/{s}.json", .{name}) catch return error.SkipZigTest;
+    const path = std.fmt.bufPrintSentinel(path_buffer[0..], ".cache/conformance/{s}.json", .{name}, 0) catch return error.SkipZigTest;
     const json_data = readFileAlloc(std.testing.allocator, path, 16 * 1024 * 1024) catch |err| switch (err) {
         error.FileNotFound => return error.SkipZigTest,
         else => return err,

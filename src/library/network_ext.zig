@@ -425,7 +425,7 @@ fn formatCIDR(allocator: std.mem.Allocator, cidr: CIDRValue) std.mem.Allocator.E
 }
 
 fn ipv4Mapped(bytes4: [4]u8) [16]u8 {
-    var out = [_]u8{0} ** 16;
+    var out: [16]u8 = @splat(0);
     out[10] = 0xff;
     out[11] = 0xff;
     @memcpy(out[12..16], bytes4[0..]);
@@ -437,7 +437,7 @@ fn ipv4Tail(bytes: [16]u8) [4]u8 {
 }
 
 fn isMappedIPv4(bytes: [16]u8) bool {
-    return std.mem.eql(u8, bytes[0..10], &([_]u8{0} ** 10)) and bytes[10] == 0xff and bytes[11] == 0xff;
+    return std.mem.eql(u8, bytes[0..10], &(@as([10]u8, @splat(0)))) and bytes[10] == 0xff and bytes[11] == 0xff;
 }
 
 fn maskedBytes(bytes: [16]u8, family: Family, prefix_len: u8) [16]u8 {
@@ -505,14 +505,14 @@ fn isIPUnspecified(ip: IPValue) bool {
             const tail = ipv4Tail(ip.bytes);
             break :blk std.mem.eql(u8, tail[0..], &[_]u8{ 0, 0, 0, 0 });
         },
-        .ipv6 => std.mem.eql(u8, ip.bytes[0..], &([_]u8{0} ** 16)),
+        .ipv6 => std.mem.eql(u8, ip.bytes[0..], &(@as([16]u8, @splat(0)))),
     };
 }
 
 fn isIPLoopback(ip: IPValue) bool {
     return switch (ip.family) {
         .ipv4 => ipv4Tail(ip.bytes)[0] == 127,
-        .ipv6 => std.mem.eql(u8, ip.bytes[0..15], &([_]u8{0} ** 15)) and ip.bytes[15] == 1,
+        .ipv6 => std.mem.eql(u8, ip.bytes[0..15], &(@as([15]u8, @splat(0)))) and ip.bytes[15] == 1,
     };
 }
 

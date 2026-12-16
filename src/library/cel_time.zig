@@ -410,7 +410,7 @@ fn loadNamedTimeZoneOffset(name: []const u8, unix_seconds: i64) Error!i32 {
 
     var path_buffer: [512]u8 = undefined;
     for (roots) |root| {
-        const path_z = std.fmt.bufPrintZ(path_buffer[0..path_buffer.len -| 1], "{s}/{s}", .{ root, name }) catch return Error.UnsupportedTimeZone;
+        const path_z = std.fmt.bufPrintSentinel(path_buffer[0..path_buffer.len -| 1], "{s}/{s}", .{ root, name }, 0) catch return Error.UnsupportedTimeZone;
         const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
         if (fd < 0) continue;
         defer _ = std.c.close(fd);
