@@ -36,14 +36,19 @@ pub const EvalOptions = struct {
 };
 
 fn monotonicNowNs() u64 {
-    const clock_id: std.c.clockid_t = switch (builtin.os.tag) {
-        .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => .UPTIME_RAW,
-        else => .MONOTONIC,
-    };
-    var ts: std.c.timespec = undefined;
-    const rc = std.c.clock_gettime(clock_id, &ts);
-    std.debug.assert(rc == 0);
-    return (@as(u64, @intCast(ts.sec)) * std.time.ns_per_s) + @as(u64, @intCast(ts.nsec));
+    if (comptime builtin.os.tag == .freestanding) {
+        // No monotonic clock without an OS; deadlines are not enforced.
+        return 0;
+    } else {
+        const clock_id: std.c.clockid_t = switch (builtin.os.tag) {
+            .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => .UPTIME_RAW,
+            else => .MONOTONIC,
+        };
+        var ts: std.c.timespec = undefined;
+        const rc = std.c.clock_gettime(clock_id, &ts);
+        std.debug.assert(rc == 0);
+        return (@as(u64, @intCast(ts.sec)) * std.time.ns_per_s) + @as(u64, @intCast(ts.nsec));
+    }
 }
 
 pub fn eval(
@@ -69,7 +74,7 @@ pub fn evalWithOptions(
         .cost_budget = options.budget,
         .exhaustive = options.exhaustive,
         .decorators = options.decorators,
-        .deadline = if (options.deadline_ns) |ns| monotonicNowNs() +| ns else null,
+        .deadline = if (comptime builtin.os.tag == .freestanding) null else if (options.deadline_ns) |ns| monotonicNowNs() +| ns else null,
     };
     defer evaluator.deinit();
     return evaluator.evalNode(program.ast.root.?);

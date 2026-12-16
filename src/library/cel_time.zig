@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const Error = error{
     InvalidDuration,
@@ -401,6 +402,15 @@ fn parseTimeZoneOffset(text: []const u8) Error!i32 {
 }
 
 fn loadNamedTimeZoneOffset(name: []const u8, unix_seconds: i64) Error!i32 {
+    if (comptime builtin.os.tag == .freestanding) {
+        // A freestanding kernel has no timezone database to read.
+        return Error.UnsupportedTimeZone;
+    } else {
+        return loadNamedTimeZoneOffsetFromDisk(name, unix_seconds);
+    }
+}
+
+fn loadNamedTimeZoneOffsetFromDisk(name: []const u8, unix_seconds: i64) Error!i32 {
     if (!isSafeTimeZoneName(name)) return Error.UnsupportedTimeZone;
 
     const roots = [_][]const u8{
