@@ -39,6 +39,7 @@ pub fn residualize(
         .tree = &program.ast,
         .override = overrideNode,
         .override_ctx = @ptrCast(&ctx),
+        .absolute_names = program.env.container != null and program.env.container.?.len != 0,
     };
     errdefer writer.buffer.deinit(allocator);
     try writer.writeNode(program.ast.root.?, 0, .none);
@@ -66,12 +67,6 @@ const ResidualCtx = struct {
     bindings: *const static_bool.Bindings,
     state: *const eval.EvalState,
 
-    /// The call that gives an expression the type `dyn`. Absolute in a
-    /// container, so that no function of the container takes its place.
-    fn dynCall(self: *const ResidualCtx) []const u8 {
-        const container = self.program.env.container;
-        return if (container != null and container.?.len != 0) ".dyn(" else "dyn(";
-    }
 };
 
 /// Writes `known` as text whose static type is exactly `ty`, the type of the
@@ -91,7 +86,7 @@ fn writeTyped(
     const spec = ctx.program.typeSpec(ty);
     const written = switch (spec) {
         .dyn => blk: {
-            try writer.buffer.appendSlice(writer.allocator, ctx.dynCall());
+            try writer.appendName("dyn(");
             if (!try writer.appendValueLiteral(known)) break :blk false;
             try writer.buffer.append(writer.allocator, ')');
             break :blk true;
@@ -122,12 +117,14 @@ fn writeTyped(
             if (abstract.params.len != 1 or !std.mem.eql(u8, abstract.name, "optional_type")) break :blk false;
             if (known != .optional) break :blk false;
             const inner = known.optional.value orelse break :blk false;
-            try writer.buffer.appendSlice(writer.allocator, "optional.of(");
+            try writer.appendName("optional.of(");
             if (!try writeTyped(ctx, writer, abstract.params[0], inner.*, 0, .none)) break :blk false;
             try writer.buffer.append(writer.allocator, ')');
             break :blk true;
         },
-        else => static_bool.literalHasType(spec, known) and try writer.appendValueOperand(known, parent_prec, pos),
+        // A type is written as a name, which cannot be a target.
+        else => !(pos == .target and known == .type_name) and static_bool.literalHasType(spec, known) and
+            try writer.appendValueOperand(known, parent_prec, pos),
     };
     if (!written) writer.buffer.items.len = checkpoint;
     return written;
@@ -197,13 +194,13 @@ fn overrideNode(
         .conditional => |conditional| {
             if (knownBool(ctx.state, conditional.condition)) |known| {
                 const branch = if (known) conditional.then_expr else conditional.else_expr;
-                if (try static_bool.startsDeclaredName(writer.allocator, ctx.program, ctx.bindings, branch)) return false;
+                if (pos == .target and static_bool.isName(writer.tree, branch)) return false;
                 // The branch stands for the conditional only with its type.
                 const ty = ctx.program.nodeType(index);
                 if (ctx.program.nodeType(branch) == ty) {
                     try writer.writeNode(branch, parent_prec, pos);
                 } else if (ctx.program.typeSpec(ty) == .dyn) {
-                    try writer.buffer.appendSlice(writer.allocator, ctx.dynCall());
+                    try writer.appendName("dyn(");
                     try writer.writeNode(branch, 0, .none);
                     try writer.buffer.append(writer.allocator, ')');
                 } else return false;
@@ -225,6 +222,7 @@ fn writeAlone(
     parent_prec: u8,
     pos: unparse_mod.Position,
 ) std.mem.Allocator.Error!bool {
+    if (pos == .target and static_bool.isName(writer.tree, operand)) return false;
     if (!try static_bool.isStaticBool(writer.allocator, ctx.program, ctx.bindings, operand)) return false;
     try writer.writeNode(operand, parent_prec, pos);
     return true;
@@ -1699,6 +1697,140 @@ test "a container function named dyn does not take the place of dyn" {
     defer activation.deinit();
     try activation.addUnknownVariable("q");
     try expectResidual(&environment, &activation, "[y, q]", "[.dyn(\"no\"), q]");
+}
+
+test "a rewrite joins no two parts into a declared message or function" {
+    const Functions = struct {
+        fn yes(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return .{ .bool = true };
+        }
+        fn no(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return .{ .bool = false };
+        }
+    };
+    const allocator = std.testing.allocator;
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    const map = try environment.types.mapOf(b.string_type, b.int_type);
+    try environment.addVarTyped("a", map);
+    try environment.addVarTyped("m", map);
+    try environment.addVarTyped("p", b.bool_type);
+    _ = try environment.addMessage("a.b");
+    _ = try environment.addFunction("a.f", false, &.{b.int_type}, b.bool_type, Functions.yes);
+    _ = try environment.addFunction("f", true, &.{ map, b.int_type }, b.bool_type, Functions.no);
+
+    var entries = [_]value.MapEntry{.{ .key = .{ .string = @constCast("b") }, .value = .{ .int = 1 } }};
+    var full = eval.Activation.init(allocator);
+    defer full.deinit();
+    try full.put("a", .{ .map = .fromOwnedSlice(&entries) });
+    try full.put("m", .{ .map = .fromOwnedSlice(&entries) });
+    try full.put("p", .{ .bool = true });
+    var partly = eval.Activation.init(allocator);
+    defer partly.deinit();
+    try partly.addUnknownVariable("a");
+
+    for ([_][]const u8{
+        "(true ? a : m).b == 1",
+        "(true ? (false ? m : a) : m).b == 1",
+        "(true ? a : m).f(1)",
+    }) |source| {
+        errdefer std.debug.print("expression: {s}\n", .{source});
+        var program = try checker.compile(allocator, &environment, source);
+        defer program.deinit();
+        try expectDecides(&environment, source, &program, &full, &partly);
+    }
+}
+
+test "a written literal keeps its meaning in a container and under a binding" {
+    const Functions = struct {
+        fn early(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return .{ .timestamp = .{ .seconds = 0, .nanos = 0 } };
+        }
+        fn none(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return .{ .duration = .{ .seconds = 0, .nanos = 0 } };
+        }
+        fn absent(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return .{ .optional = .{ .value = null } };
+        }
+    };
+    const allocator = std.testing.allocator;
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    environment.setEnumMode(.strong);
+    try environment.setContainer("acme");
+    const b = environment.types.builtins;
+    _ = try environment.addMessage("Msg");
+    try environment.addMessageField("Msg", "x", b.int_type);
+    _ = try environment.addMessage("acme.Msg");
+    try environment.addEnumValue("Color", "RED", 1);
+    try environment.addEnumValue("acme.Color", "RED", 1);
+    _ = try environment.addFunction("acme.timestamp", false, &.{b.string_type}, b.timestamp_type, Functions.early);
+    _ = try environment.addFunction("acme.duration", false, &.{b.string_type}, b.duration_type, Functions.none);
+    _ = try environment.addFunction("acme.optional.of", false, &.{b.string_type}, try environment.types.optionalOf(b.string_type), Functions.absent);
+    try environment.addVarTyped("t", b.timestamp_type);
+    try environment.addVarTyped("d", b.duration_type);
+    try environment.addVarTyped("w", b.string_type);
+    try environment.addVarTyped("n", b.int_type);
+
+    var full = eval.Activation.init(allocator);
+    defer full.deinit();
+    try full.put("t", .{ .timestamp = .{ .seconds = 1_000_000_000, .nanos = 0 } });
+    try full.put("d", .{ .duration = .{ .seconds = 100, .nanos = 0 } });
+    try full.put("w", .{ .string = @constCast("2001-09-09T01:46:40Z") });
+    try full.put("n", .{ .int = 0 });
+
+    // Each expression, and the variable that is unknown: every other one is
+    // written as a literal where its name would have another meaning.
+    for ([_][2][]const u8{
+        .{ "t > timestamp(w)", "w" },
+        .{ "d > duration(w)", "w" },
+        .{ "type([.Msg{x: 1}][n]) == .Msg", "n" },
+        .{ "cel.bind(int, 5, dyn(type(n)) == dyn(type(size(w))))", "w" },
+        .{ "dyn(.Color(1)) == dyn(.Color(size(w) - size(w) + 1))", "w" },
+        .{ "[.optional.of(w)][n].hasValue()", "n" },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case[0]});
+        var program = try checker.compile(allocator, &environment, case[0]);
+        defer program.deinit();
+        var partly = eval.Activation.init(allocator);
+        defer partly.deinit();
+        for ([_][]const u8{ "t", "d", "n", "w" }) |name| {
+            if (std.mem.eql(u8, name, case[1])) {
+                try partly.addUnknownVariable(name);
+            } else try partly.put(name, full.get(name).?);
+        }
+        try expectDecides(&environment, case[0], &program, &full, &partly);
+    }
+}
+
+/// The optimized program and the residual of `partly` both compile and decide
+/// as `program` does under `full`.
+fn expectDecides(
+    environment: *env.Env,
+    source: []const u8,
+    program: *const compiler_program.Program,
+    full: *const eval.Activation,
+    partly: *const eval.Activation,
+) !void {
+    const allocator = std.testing.allocator;
+    var want = Outcome.of(program, full);
+    defer want.deinit();
+
+    var optimized = try @import("../cel.zig").compileOptimized(allocator, environment, source);
+    defer optimized.deinit();
+    var folded = Outcome.of(&optimized, full);
+    defer folded.deinit();
+    try want.expectEqual(folded);
+
+    var partial_result = try partialEvaluate(allocator, program, partly);
+    defer partial_result.deinit();
+    errdefer std.debug.print("residual: {s}\n", .{partial_result.residual});
+    var residual = try checker.compile(allocator, environment, partial_result.residual);
+    defer residual.deinit();
+    var got = Outcome.of(&residual, full);
+    defer got.deinit();
+    try want.expectEqual(got);
 }
 
 test "bindings that read the one before twice are residualized in linear time" {

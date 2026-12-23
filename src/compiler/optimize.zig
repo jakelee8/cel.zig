@@ -121,10 +121,14 @@ pub fn constantFolding(
     var iterations: u32 = 0;
     while (iterations < 100) : (iterations += 1) {
         var changed = false;
-        _ = try foldNode(allocator, program, &bindings, root, &changed);
+        _ = try foldNode(allocator, program, &bindings, root, .other, &changed);
         if (!changed) break;
     }
 }
+
+/// Where a node stands: `target` is what a select or a receiver call reads
+/// from, where no name may move, see `static_bool.isName`.
+const Place = enum { target, other };
 
 /// Returns true when a node is all-constant (scalar literal or aggregate
 /// whose children are all constant). The `changed` flag is set whenever
@@ -134,6 +138,7 @@ fn foldNode(
     program: *Program,
     bindings: *static_bool.Bindings,
     index: ast.Index,
+    place: Place,
     changed: *bool,
 ) anyerror!bool {
     const node = program.ast.node(index);
@@ -169,7 +174,7 @@ fn foldNode(
         },
 
         .unary => |u| {
-            const child_is_lit = try foldNode(allocator, program, bindings, u.expr, changed);
+            const child_is_lit = try foldNode(allocator, program, bindings, u.expr, .other, changed);
             if (child_is_lit) {
                 return tryEvalAndReplace(allocator, program, index, changed);
             }
@@ -177,8 +182,8 @@ fn foldNode(
         },
 
         .binary => |b| {
-            const left_is_lit = try foldNode(allocator, program, bindings, b.left, changed);
-            const right_is_lit = try foldNode(allocator, program, bindings, b.right, changed);
+            const left_is_lit = try foldNode(allocator, program, bindings, b.left, .other, changed);
+            const right_is_lit = try foldNode(allocator, program, bindings, b.right, .other, changed);
 
             // Both literal: evaluate whole expression.
             if (left_is_lit and right_is_lit) {
@@ -197,16 +202,16 @@ fn foldNode(
 
             // Partial folding for logical operators.
             if (b.op == .logical_and or b.op == .logical_or) {
-                return tryFoldLogical(allocator, program, bindings, index, b, changed);
+                return tryFoldLogical(allocator, program, bindings, index, b, place, changed);
             }
 
             return false;
         },
 
         .conditional => |c| {
-            const cond_is_lit = try foldNode(allocator, program, bindings, c.condition, changed);
-            _ = try foldNode(allocator, program, bindings, c.then_expr, changed);
-            _ = try foldNode(allocator, program, bindings, c.else_expr, changed);
+            const cond_is_lit = try foldNode(allocator, program, bindings, c.condition, .other, changed);
+            _ = try foldNode(allocator, program, bindings, c.then_expr, .other, changed);
+            _ = try foldNode(allocator, program, bindings, c.else_expr, .other, changed);
 
             if (cond_is_lit) {
                 const cond_node = program.ast.node(c.condition);
@@ -215,7 +220,7 @@ fn foldNode(
                     // A branch of another type would let the unparsed text
                     // resolve a function around it differently.
                     if (program.nodeType(kept) == program.nodeType(index) and
-                        !try static_bool.startsDeclaredName(allocator, program, bindings, kept))
+                        !(place == .target and static_bool.isName(&program.ast, kept)))
                     {
                         replaceWithNode(program, bindings, index, kept);
                         changed.* = true;
@@ -233,16 +238,16 @@ fn foldNode(
                 // `has` reads the form of its argument, so only what is inside
                 // that select or index may become a literal.
                 for (arg_indices) |arg_idx| switch (program.ast.node(arg_idx).data) {
-                    .select => |sel| all_lit = try foldNode(allocator, program, bindings, sel.target, changed) and all_lit,
+                    .select => |sel| all_lit = try foldNode(allocator, program, bindings, sel.target, .target, changed) and all_lit,
                     .index => |acc| {
-                        const target_is_lit = try foldNode(allocator, program, bindings, acc.target, changed);
-                        const idx_is_lit = try foldNode(allocator, program, bindings, acc.index, changed);
+                        const target_is_lit = try foldNode(allocator, program, bindings, acc.target, .other, changed);
+                        const idx_is_lit = try foldNode(allocator, program, bindings, acc.index, .other, changed);
                         all_lit = all_lit and target_is_lit and idx_is_lit;
                     },
                     else => all_lit = false,
                 };
             } else for (arg_indices) |arg_idx| {
-                const is_lit = try foldNode(allocator, program, bindings, arg_idx, changed);
+                const is_lit = try foldNode(allocator, program, bindings, arg_idx, .other, changed);
                 if (!is_lit) all_lit = false;
             }
             if (all_lit) {
@@ -254,11 +259,11 @@ fn foldNode(
         .receiver_call => |call| {
             // A namespace such as `math` or `cel` is not an expression.
             const target_is_lit = targetIsValue(program, index) and
-                try foldNode(allocator, program, bindings, call.target, changed);
+                try foldNode(allocator, program, bindings, call.target, .target, changed);
             var all_lit = target_is_lit;
             const arg_indices = program.ast.expr_ranges.items[call.args.start..][0..call.args.len];
             for (arg_indices) |arg_idx| {
-                const is_lit = try foldNode(allocator, program, bindings, arg_idx, changed);
+                const is_lit = try foldNode(allocator, program, bindings, arg_idx, .other, changed);
                 if (!is_lit) all_lit = false;
             }
             if (all_lit) {
@@ -279,7 +284,7 @@ fn foldNode(
         .select => |sel| {
             // `a.b` can be one declared name; its `a` is then no expression.
             if (!sel.optional and try namesDeclaration(allocator, program, bindings, index)) return false;
-            const target_is_lit = try foldNode(allocator, program, bindings, sel.target, changed);
+            const target_is_lit = try foldNode(allocator, program, bindings, sel.target, .target, changed);
             if (target_is_lit) {
                 return tryEvalAndReplace(allocator, program, index, changed);
             }
@@ -287,8 +292,8 @@ fn foldNode(
         },
 
         .index => |acc| {
-            const target_is_lit = try foldNode(allocator, program, bindings, acc.target, changed);
-            const idx_is_lit = try foldNode(allocator, program, bindings, acc.index, changed);
+            const target_is_lit = try foldNode(allocator, program, bindings, acc.target, .other, changed);
+            const idx_is_lit = try foldNode(allocator, program, bindings, acc.index, .other, changed);
             if (target_is_lit and idx_is_lit) {
                 return tryEvalAndReplace(allocator, program, index, changed);
             }
@@ -300,7 +305,7 @@ fn foldNode(
             var all_lit = true;
             for (items) |item| {
                 if (item.optional) all_lit = false;
-                const is_lit = try foldNode(allocator, program, bindings, item.value, changed);
+                const is_lit = try foldNode(allocator, program, bindings, item.value, .other, changed);
                 if (!is_lit) all_lit = false;
             }
             return all_lit;
@@ -311,8 +316,8 @@ fn foldNode(
             var all_lit = true;
             for (entries) |entry| {
                 if (entry.optional) all_lit = false;
-                const k = try foldNode(allocator, program, bindings, entry.key, changed);
-                const v = try foldNode(allocator, program, bindings, entry.value, changed);
+                const k = try foldNode(allocator, program, bindings, entry.key, .other, changed);
+                const v = try foldNode(allocator, program, bindings, entry.value, .other, changed);
                 if (!k or !v) all_lit = false;
             }
             return all_lit;
@@ -323,7 +328,7 @@ fn foldNode(
             var all_lit = true;
             for (fields) |field| {
                 if (field.optional) all_lit = false;
-                const is_lit = try foldNode(allocator, program, bindings, field.value, changed);
+                const is_lit = try foldNode(allocator, program, bindings, field.value, .other, changed);
                 if (!is_lit) all_lit = false;
             }
             return all_lit;
@@ -521,6 +526,7 @@ fn tryFoldLogical(
     bindings: *static_bool.Bindings,
     index: ast.Index,
     b: ast.Binary,
+    place: Place,
     changed: *bool,
 ) !bool {
     // The literal that decides the result on its own.
@@ -535,6 +541,7 @@ fn tryFoldLogical(
     }
     for (sides) |side| {
         if (literalBool(program, side[0]) == !deciding and
+            !(place == .target and static_bool.isName(&program.ast, side[1])) and
             try static_bool.isStaticBool(allocator, program, bindings, side[1]))
         {
             replaceWithNode(program, bindings, index, side[1]);

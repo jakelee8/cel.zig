@@ -15,12 +15,21 @@ pub fn unparse(allocator: std.mem.Allocator, tree: *const ast.Ast) std.mem.Alloc
     return writer.buffer.toOwnedSlice(allocator);
 }
 
-pub const Position = enum { none, left, right };
+pub const Position = enum {
+    none,
+    left,
+    right,
+    /// What a select or a receiver call reads from.
+    target,
+};
 
 pub const Writer = struct {
     allocator: std.mem.Allocator,
     tree: *const ast.Ast,
     buffer: std.ArrayListUnmanaged(u8) = .empty,
+    /// Write each name of a value literal from the root, so that no container
+    /// takes it for one of its own.
+    absolute_names: bool = false,
 
     /// Optional callback invoked before writing each node. If it returns true
     /// the node was handled externally (e.g. substituted with a known value)
@@ -119,7 +128,7 @@ pub const Writer = struct {
                 try self.buffer.append(self.allocator, ')');
             },
             .receiver_call => |call| {
-                try self.writeNode(call.target, prec, .left);
+                try self.writeNode(call.target, prec, .target);
                 try self.buffer.append(self.allocator, '.');
                 try self.writeIdentifier(self.tree.strings.get(call.name));
                 try self.buffer.append(self.allocator, '(');
@@ -130,7 +139,7 @@ pub const Writer = struct {
                 try self.buffer.append(self.allocator, ')');
             },
             .select => |select| {
-                try self.writeNode(select.target, prec, .left);
+                try self.writeNode(select.target, prec, .target);
                 try self.buffer.append(self.allocator, '.');
                 if (select.optional) try self.buffer.append(self.allocator, '?');
                 try self.writeIdentifier(self.tree.strings.get(select.field));
@@ -187,6 +196,12 @@ pub const Writer = struct {
         try self.buffer.append(self.allocator, '"');
     }
 
+    /// Writes the name of a function, a message or an enum.
+    pub fn appendName(self: *Writer, name: []const u8) std.mem.Allocator.Error!void {
+        if (self.absolute_names) try self.buffer.append(self.allocator, '.');
+        try self.buffer.appendSlice(self.allocator, name);
+    }
+
     /// `appendValueLiteral` for an operand: a negative number binds like a
     /// unary minus, so the target of a select, index or call needs parentheses.
     pub fn appendValueOperand(
@@ -235,20 +250,20 @@ pub const Writer = struct {
             .timestamp => |ts| {
                 const text = try cel_time.formatTimestamp(self.allocator, ts);
                 defer self.allocator.free(text);
-                try self.buffer.appendSlice(self.allocator, "timestamp(");
+                try self.appendName("timestamp(");
                 try self.appendQuoted(text, false);
                 try self.buffer.append(self.allocator, ')');
             },
             .duration => |duration| {
                 const text = try cel_time.formatDuration(self.allocator, duration);
                 defer self.allocator.free(text);
-                try self.buffer.appendSlice(self.allocator, "duration(");
+                try self.appendName("duration(");
                 try self.appendQuoted(text, false);
                 try self.buffer.append(self.allocator, ')');
             },
             .enum_value => |enum_value| {
                 if (!isTypeLiteralName(enum_value.type_name)) return false;
-                try self.buffer.appendSlice(self.allocator, enum_value.type_name);
+                try self.appendName(enum_value.type_name);
                 try self.buffer.append(self.allocator, '(');
                 try appendFormat(&self.buffer, self.allocator, "{d}", .{enum_value.value});
                 try self.buffer.append(self.allocator, ')');
@@ -257,16 +272,18 @@ pub const Writer = struct {
             .null => try self.buffer.appendSlice(self.allocator, "null"),
             .optional => |optional| {
                 if (optional.value == null) {
-                    try self.buffer.appendSlice(self.allocator, "optional.none()");
+                    try self.appendName("optional.none()");
                     committed = true;
                     return true;
                 }
-                try self.buffer.appendSlice(self.allocator, "optional.of(");
+                try self.appendName("optional.of(");
                 if (!try self.appendValueLiteral(optional.value.?.*)) return false;
                 try self.buffer.append(self.allocator, ')');
             },
             .type_name => |name| {
                 if (!isTypeLiteralName(name)) return false;
+                // Absolute also outside a container: a macro can bind the name.
+                try self.buffer.append(self.allocator, '.');
                 try self.buffer.appendSlice(self.allocator, name);
             },
             .list => |items| {
@@ -289,7 +306,7 @@ pub const Writer = struct {
             },
             .message => |msg| {
                 if (!isTypeLiteralName(msg.name)) return false;
-                try self.buffer.appendSlice(self.allocator, msg.name);
+                try self.appendName(msg.name);
                 try self.buffer.append(self.allocator, '{');
                 for (msg.fields.items, 0..) |field, i| {
                     if (i != 0) try self.buffer.appendSlice(self.allocator, ", ");

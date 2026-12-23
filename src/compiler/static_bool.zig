@@ -184,25 +184,17 @@ const Walk = struct {
     }
 };
 
-/// Whether the expression at `index` is a name that a select around it could
-/// complete to a declared one. A rewrite that moves such an expression under
-/// a select would change what the select reads: `(true ? a : b).c` selects
-/// from `a`, and `a.c` names the variable `a.c`.
-pub fn startsDeclaredName(
-    allocator: std.mem.Allocator,
-    program: *const Program,
-    bindings: *const Bindings,
-    index: ast.Index,
-) std.mem.Allocator.Error!bool {
-    var root = index;
-    while (program.ast.node(root).data == .select) root = program.ast.node(root).data.select.target;
-    if (bindings.binds(root)) return false;
-
-    var buffer: std.ArrayListUnmanaged(u8) = .empty;
-    defer buffer.deinit(allocator);
-    var absolute = false;
-    if (!try appendQualifiedName(allocator, &program.ast, index, &buffer, &absolute)) return false;
-    return program.env.declaresMember(buffer.items);
+/// Whether the expression at `index` is a name or a chain of selects from one.
+/// A select or a receiver call around such text reads as one dotted name, which
+/// can be declared: `(true ? a : b).c` selects from `a`, and `a.c` names the
+/// variable `a.c`. So a rewrite puts no name where one of them has another
+/// expression as its target.
+pub fn isName(tree: *const ast.Ast, index: ast.Index) bool {
+    return switch (tree.node(index).data) {
+        .ident => true,
+        .select => |select| !select.optional and isName(tree, select.target),
+        else => false,
+    };
 }
 
 /// Appends the dotted name that a chain of plain selects spells. False when

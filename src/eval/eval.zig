@@ -213,6 +213,7 @@ const Evaluator = struct {
     deadline: ?u64 = null,
     node_counter: u64 = 0,
     exhaustive: bool = false,
+
     const CapturedAttribute = struct {
         absolute: bool,
         root_name: []u8,
