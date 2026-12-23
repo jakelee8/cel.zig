@@ -107,39 +107,47 @@ pub fn newTypeVar(comptime ErrorType: type, self: anytype) ErrorType!types.TypeR
 }
 
 pub fn substituteType(comptime ErrorType: type, self: anytype, ty: types.TypeRef, type_param_to_dyn: bool) ErrorType!types.TypeRef {
-    return substituteWithin(ErrorType, self, ty, type_param_to_dyn, types.max_derived_type_depth - 1);
+    var budget: u32 = types.max_derived_type_size;
+    return substituteWithin(ErrorType, self, ty, type_param_to_dyn, types.max_derived_type_depth - 1, &budget);
 }
 
 /// `room` is the number of types that may still nest in one another above a
-/// leaf. The overlay limits the depth of a type that it holds, but a chain of
-/// mappings from one type parameter to a list of the next is as long as the
-/// expression makes it, so the recursion through it has to stop too.
-fn substituteWithin(comptime ErrorType: type, self: anytype, ty: types.TypeRef, type_param_to_dyn: bool, room: u32) ErrorType!types.TypeRef {
+/// leaf, and `budget` the number of types with children that the walk may
+/// still enter. The overlay limits the types that it holds, but the walk goes
+/// through the mappings before it builds one: a chain of them is as long as the
+/// expression makes it, and a parameter in two places doubles the walk at each
+/// level. No type within the limits runs out of either.
+fn substituteWithin(comptime ErrorType: type, self: anytype, ty: types.TypeRef, type_param_to_dyn: bool, room: u32, budget: *u32) ErrorType!types.TypeRef {
     const target = try self.type_mappings.resolve(self.allocator, ty);
     const spec = self.env.types.spec(target);
-    if (room == 0) switch (spec) {
-        // A declared type holds no type parameter of this compile.
-        .list, .map, .abstract, .wrapper => return if (self.env.types.isDeclared(target)) target else self.env.types.builtins.dyn_type,
+    switch (spec) {
+        .list, .map, .abstract, .wrapper => {
+            if (room == 0 or budget.* == 0) {
+                // A declared type holds no type parameter of this compile.
+                return if (self.env.types.isDeclared(target)) target else self.env.types.builtins.dyn_type;
+            }
+            budget.* -= 1;
+        },
         else => {},
-    };
+    }
 
     return switch (spec) {
         .type_param => if (type_param_to_dyn) self.env.types.builtins.dyn_type else target,
-        .list => |elem| self.env.types.listOf(try substituteWithin(ErrorType, self, elem, type_param_to_dyn, room - 1)),
+        .list => |elem| self.env.types.listOf(try substituteWithin(ErrorType, self, elem, type_param_to_dyn, room - 1, budget)),
         .map => |pair| self.env.types.mapOf(
-            try substituteWithin(ErrorType, self, pair.key, type_param_to_dyn, room - 1),
-            try substituteWithin(ErrorType, self, pair.value, type_param_to_dyn, room - 1),
+            try substituteWithin(ErrorType, self, pair.key, type_param_to_dyn, room - 1, budget),
+            try substituteWithin(ErrorType, self, pair.value, type_param_to_dyn, room - 1, budget),
         ),
         .abstract => |abstract_ty| blk: {
             var params: std.ArrayListUnmanaged(types.TypeRef) = .empty;
             defer params.deinit(self.allocator);
             try params.ensureTotalCapacity(self.allocator, abstract_ty.params.len);
             for (abstract_ty.params) |param| {
-                params.appendAssumeCapacity(try substituteWithin(ErrorType, self, param, type_param_to_dyn, room - 1));
+                params.appendAssumeCapacity(try substituteWithin(ErrorType, self, param, type_param_to_dyn, room - 1, budget));
             }
             break :blk try self.env.types.abstractOfParams(abstract_ty.name, params.items);
         },
-        .wrapper => |inner| self.env.types.wrapperOf(try substituteWithin(ErrorType, self, inner, type_param_to_dyn, room - 1)),
+        .wrapper => |inner| self.env.types.wrapperOf(try substituteWithin(ErrorType, self, inner, type_param_to_dyn, room - 1, budget)),
         else => target,
     };
 }

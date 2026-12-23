@@ -100,7 +100,7 @@ fn compileParsedMode(
     // borrows all else from `environment`.
     var overlay = environment.types.extend(analysis_allocator);
     defer overlay.deinit();
-    overlay.max_depth = types.max_derived_type_depth;
+    overlay.bounded = true;
     var view = environment.*;
     view.types = &overlay;
 
@@ -1898,6 +1898,7 @@ test "compile returns OutOfMemory for each failed allocation" {
     var environment = try env.Env.initDefault(std.testing.allocator);
     defer environment.deinit();
     try environment.addLibrary(@import("../library/list_ext.zig").list_library);
+    try environment.addLibrary(@import("../library/comprehensions_ext.zig").two_var_comprehensions_library);
     try environment.setContainer(&@as([300]u8, @splat('a')));
     const message = try environment.addMessage("Msg");
     try environment.addMessageField("Msg", "name", environment.types.builtins.string_type);
@@ -1913,6 +1914,10 @@ test "compile returns OutOfMemory for each failed allocation" {
         "Msg{name: 'a'}.name == m.name",
         "[[1]].flatten().first().hasValue() && [1, 2].sortBy(x, x) == []",
         "has(m.name) && [m.name].all(x, x in [] || [[], {}] != [])",
+        "[1].zip(['a']) == [] && [[1u]].first().hasValue()",
+        // A receiver call on a name joins it, to look up a qualified function.
+        "optional.of([1]).optMap(q, [q]).hasValue() && m.name.size() > 0",
+        "[1].transformMap(k, v, [v]) == {}",
     };
     for ([_]CompileMode{ .checked, .unchecked }) |mode| {
         for (sources) |source| {
@@ -1923,9 +1928,10 @@ test "compile returns OutOfMemory for each failed allocation" {
     }
 }
 
+/// The CPU time of this thread, which a loaded host does not stretch.
 fn nanoseconds() u64 {
     var ts: std.c.timespec = undefined;
-    std.debug.assert(std.c.clock_gettime(.MONOTONIC, &ts) == 0);
+    std.debug.assert(std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts) == 0);
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
@@ -2080,6 +2086,49 @@ test "compile widens a type that would nest too deep to dyn" {
     const name = try program.outputType(std.testing.allocator);
     defer std.testing.allocator.free(name);
     try std.testing.expect(name.len <= types.max_derived_type_depth * "list()".len);
+}
+
+/// `pair(x)` has the type `pair(T, T)` for the type `T` of `x`.
+fn addPair(environment: *env.Env) !void {
+    const param = try environment.types.typeParamOf("P");
+    const pair = try environment.types.abstractOfParams("pair", &.{ param, param });
+    _ = try environment.addFunction("pair", false, &.{param}, pair, unusedImpl);
+}
+
+test "compile widens a type that doubles at each level" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    try addPair(&environment);
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(std.testing.allocator);
+
+    // Each operand binds the type of one empty list to a list of maps whose
+    // key and value are the type of the next.
+    const levels = 100;
+    try source.appendSlice(std.testing.allocator, "cel.block([");
+    for (0..levels + 1) |_| try source.appendSlice(std.testing.allocator, "[],");
+    try source.appendSlice(std.testing.allocator, "], ");
+    for (0..levels) |i| {
+        try @import("../util/fmt.zig").appendFormat(&source, std.testing.allocator, "[cel.index({d}), [{{cel.index({d})[0]: cel.index({d})[0]}}]] == [] && ", .{ i, i + 1, i + 1 });
+    }
+    try source.appendSlice(std.testing.allocator, "true ? cel.index(0) : [])");
+
+    const maps = try source.toOwnedSlice(std.testing.allocator);
+    defer std.testing.allocator.free(maps);
+    // A host's type with two parameters branches in the same way.
+    for (0..levels) |_| try source.appendSlice(std.testing.allocator, "pair(");
+    try source.append(std.testing.allocator, '1');
+    for (0..levels) |_| try source.append(std.testing.allocator, ')');
+
+    for ([_][]const u8{ maps, source.items }) |text| {
+        const start = nanoseconds();
+        var program = try compile(std.testing.allocator, &environment, text);
+        defer program.deinit();
+        try std.testing.expect(nanoseconds() - start < std.time.ns_per_s);
+        const name = try program.outputType(std.testing.allocator);
+        defer std.testing.allocator.free(name);
+        try std.testing.expect(name.len <= types.max_derived_type_size * "optional_type".len);
+    }
 }
 
 test "compile widens a long chain of type parameters from the top" {

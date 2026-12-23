@@ -100,13 +100,16 @@ pub const EnumValueDecl = struct {
     value: i32,
 };
 
-/// The deepest type that a compile derives: a list, map, abstract or wrapper
-/// type that would nest deeper is `dyn` instead. It equals the depth of value
-/// above which the evaluator returns Overflow, so no value of a deeper type
-/// exists. Without it, expression text can nest a type tens of thousands deep,
-/// and the functions that recurse over a type exhaust the stack or take time
-/// quadratic in the depth.
+/// The deepest and the largest type that a compile derives: a list, map,
+/// abstract or wrapper type that would be deeper, or would hold more types, is
+/// `dyn` instead. The size counts a type once per place that it takes, which is
+/// what a walk over the type and its printed name cost. Expression text can
+/// otherwise nest a type tens of thousands deep, or double its size at each
+/// level with a map whose key and value are one type parameter. Below a `dyn`
+/// the static check is lost and `Program.outputType` shows `dyn`; the
+/// expression still compiles and evaluates.
 pub const max_derived_type_depth: u32 = 256;
+pub const max_derived_type_size: u32 = 1024;
 
 // -------------------------------------------------------------------------
 // High-level type descriptor (resolved lazily against a TypeProvider)
@@ -187,12 +190,13 @@ pub const TypeProvider = struct {
     /// Finds the type of each entry of `items`. A key borrows the slices of
     /// its entry.
     index: std.HashMapUnmanaged(TypeSpec, u32, SpecContext, std.hash_map.default_max_load_percentage) = .empty,
-    /// The nesting depth of each entry of `items`.
-    depths: std.ArrayListUnmanaged(u32) = .empty,
-    /// A type that would nest deeper than this is not added: its constructor
-    /// returns `dyn`. A compile sets it on the overlay that it derives types
-    /// in. Types that a host declares have no limit.
-    max_depth: u32 = std.math.maxInt(u32),
+    /// The extent of each entry of `items`.
+    extents: std.ArrayListUnmanaged(Extent) = .empty,
+    /// Whether a type above `max_derived_type_depth` or `max_derived_type_size`
+    /// is not added, so that its constructor returns `dyn`. A compile sets it
+    /// on the overlay that it derives types in. Types that a host declares have
+    /// no limit.
+    bounded: bool = false,
     /// Set when an allocation for a type fails. A `DynamicMatcher` returns
     /// `?TypeRef`, so it can only turn that failure into "no such overload".
     /// The checker reads this field to report OutOfMemory instead.
@@ -235,7 +239,7 @@ pub const TypeProvider = struct {
         for (self.items.items) |item| freeSpec(self.allocator, item);
         self.items.deinit(self.allocator);
         self.index.deinit(self.allocator);
-        self.depths.deinit(self.allocator);
+        self.extents.deinit(self.allocator);
         for (self.messages.items) |*msg| msg.deinit();
         self.messages.deinit(self.allocator);
         self.message_index.deinit(self.allocator);
@@ -394,8 +398,10 @@ pub const TypeProvider = struct {
     fn intern(self: *TypeProvider, candidate: TypeSpec) !TypeRef {
         if (self.find(candidate)) |existing| return existing;
 
-        const depth = self.depthOfNew(candidate);
-        if (depth > self.max_depth) return self.builtins.dyn_type;
+        const extent = self.extentOfNew(candidate);
+        if (self.bounded and (extent.depth > max_derived_type_depth or extent.size > max_derived_type_size)) {
+            return self.builtins.dyn_type;
+        }
 
         errdefer self.alloc_failed = true;
         const owned = try dupeSpec(self.allocator, candidate);
@@ -403,32 +409,33 @@ pub const TypeProvider = struct {
         const idx = self.len();
         try self.items.append(self.allocator, owned);
         errdefer _ = self.items.pop();
-        try self.depths.append(self.allocator, depth);
-        errdefer _ = self.depths.pop();
+        try self.extents.append(self.allocator, extent);
+        errdefer _ = self.extents.pop();
         try self.index.put(self.allocator, owned, idx);
         return @enumFromInt(idx);
     }
 
-    fn depthOfNew(self: *const TypeProvider, candidate: TypeSpec) u32 {
-        return switch (candidate) {
-            .list, .wrapper => |child| 1 + self.depthOf(child),
-            .map => |m| 1 + @max(self.depthOf(m.key), self.depthOf(m.value)),
-            .abstract => |abstract_ty| blk: {
-                var deepest: u32 = 0;
-                for (abstract_ty.params) |param| deepest = @max(deepest, self.depthOf(param));
-                break :blk 1 + deepest;
+    fn extentOfNew(self: *const TypeProvider, candidate: TypeSpec) Extent {
+        var extent: Extent = .{ .depth = 1, .size = 1 };
+        switch (candidate) {
+            .list, .wrapper => |child| extent.add(self.extentOf(child)),
+            .map => |m| {
+                extent.add(self.extentOf(m.key));
+                extent.add(self.extentOf(m.value));
             },
-            else => 1,
-        };
+            .abstract => |abstract_ty| for (abstract_ty.params) |param| extent.add(self.extentOf(param)),
+            else => {},
+        }
+        return extent;
     }
 
-    fn depthOf(self: *const TypeProvider, ref: TypeRef) u32 {
+    fn extentOf(self: *const TypeProvider, ref: TypeRef) Extent {
         const idx = @intFromEnum(ref);
         if (self.parent) |parent| {
-            if (idx < self.parent_len) return parent.depthOf(ref);
-            return self.depths.items[idx - self.parent_len];
+            if (idx < self.parent_len) return parent.extentOf(ref);
+            return self.extents.items[idx - self.parent_len];
         }
-        return self.depths.items[idx];
+        return self.extents.items[idx];
     }
 
     fn find(self: *const TypeProvider, ty_spec: TypeSpec) ?TypeRef {
@@ -740,6 +747,17 @@ fn freeSpec(allocator: std.mem.Allocator, owned: TypeSpec) void {
         else => {},
     }
 }
+
+/// How deep a type nests, and how many types it holds, itself included.
+const Extent = struct {
+    depth: u32,
+    size: u32,
+
+    fn add(self: *Extent, child: Extent) void {
+        self.depth = @max(self.depth, child.depth +| 1);
+        self.size +|= child.size;
+    }
+};
 
 const SpecContext = struct {
     pub fn hash(_: SpecContext, key: TypeSpec) u64 {
