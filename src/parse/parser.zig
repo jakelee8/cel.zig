@@ -23,12 +23,18 @@ pub fn parse(allocator: std.mem.Allocator, source: []const u8) Error!ast.Ast {
     var p = try Parser.init(allocator, source);
     errdefer p.deinit();
 
+    // A node takes at least one token of its own, so one weight per token is
+    // enough. A short expression needs no allocation for them.
+    var small_weights: [128]u32 = undefined;
+    const tokens = p.tokens.items.len;
+    p.weights = if (tokens <= small_weights.len) &small_weights else try allocator.alloc(u32, tokens);
+    defer if (tokens > small_weights.len) allocator.free(p.weights);
+
     const root = try p.parseExpr();
     _ = try p.expectTag(.eof);
     p.ast.root = root;
 
     p.tokens.deinit(allocator);
-    allocator.free(p.weights);
     return p.releaseAst();
 }
 
@@ -129,8 +135,7 @@ const Parser = struct {
     depth: u32 = 0,
     ast: ast.Ast,
     /// The stack weight of each node: the weight of its kind plus the largest
-    /// weight of a child. A node takes at least one token of its own, so one
-    /// entry per token is enough.
+    /// weight of a child. `parse` owns the memory.
     weights: []u32 = &.{},
 
     fn init(allocator: std.mem.Allocator, source: []const u8) !Parser {
@@ -143,14 +148,11 @@ const Parser = struct {
         errdefer result.ast.deinit();
 
         result.tokens = try lexer.tokenize(allocator, source, &result.ast.strings);
-        errdefer result.tokens.deinit(allocator);
-        result.weights = try allocator.alloc(u32, result.tokens.items.len);
         return result;
     }
 
     fn deinit(self: *Parser) void {
         self.tokens.deinit(self.allocator);
-        self.allocator.free(self.weights);
         self.ast.deinit();
     }
 

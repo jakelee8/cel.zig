@@ -1788,6 +1788,24 @@ test "checker checks each node of nested has and receiver calls once" {
         defer program.deinit();
         try std.testing.expectEqual(levels, counted_matches);
     }
+
+    // The expressions that the doubled checks made exponential.
+    const triggers = [_]struct { open: []const u8, core: []const u8, close: []const u8 }{
+        .{ .open = "has({'a': ", .core = "true", .close = "}.a)" },
+        .{ .open = "s.contains(", .core = "true", .close = " ? 'a' : 'b')" },
+    };
+    for (triggers) |trigger| {
+        var source: std.ArrayListUnmanaged(u8) = .empty;
+        defer source.deinit(std.testing.allocator);
+        for (0..100) |_| try source.appendSlice(std.testing.allocator, trigger.open);
+        try source.appendSlice(std.testing.allocator, trigger.core);
+        for (0..100) |_| try source.appendSlice(std.testing.allocator, trigger.close);
+
+        const start = nanoseconds();
+        var program = try compile(std.testing.allocator, &environment, source.items);
+        defer program.deinit();
+        try std.testing.expect(nanoseconds() - start < std.time.ns_per_s);
+    }
 }
 
 test "checker keeps the errors of a has argument" {
