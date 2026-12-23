@@ -2088,6 +2088,31 @@ test "compile widens a type that would nest too deep to dyn" {
     try std.testing.expect(name.len <= types.max_derived_type_depth * "list()".len);
 }
 
+test "checker joins deep types in time linear in their depth" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(std.testing.allocator);
+
+    // `t` and `u` are maps 240 deep that differ at the leaf, and each `[t, u]`
+    // joins them.
+    const depth = 240;
+    for ([_][2][]const u8{ .{ "cel.bind(t, ", "1" }, .{ "cel.bind(u, ", "'a'" } }) |binding| {
+        try source.appendSlice(std.testing.allocator, binding[0]);
+        for (0..depth) |_| try source.appendSlice(std.testing.allocator, "{1: ");
+        try source.appendSlice(std.testing.allocator, binding[1]);
+        for (0..depth) |_| try source.append(std.testing.allocator, '}');
+        try source.appendSlice(std.testing.allocator, ", ");
+    }
+    for (0..200) |_| try source.appendSlice(std.testing.allocator, "[t, u] == [] || ");
+    try source.appendSlice(std.testing.allocator, "true))");
+
+    const start = nanoseconds();
+    var program = try compile(std.testing.allocator, &environment, source.items);
+    defer program.deinit();
+    try std.testing.expect(nanoseconds() - start < std.time.ns_per_s);
+}
+
 /// `pair(x)` has the type `pair(T, T)` for the type `T` of `x`.
 fn addPair(environment: *env.Env) !void {
     const param = try environment.types.typeParamOf("P");

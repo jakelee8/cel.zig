@@ -241,6 +241,18 @@ pub fn bindTypeParam(comptime ErrorType: type, self: anytype, param: types.TypeR
 pub fn isAssignableType(comptime ErrorType: type, self: anytype, expected: types.TypeRef, actual: types.TypeRef) ErrorType!bool {
     const resolved_expected = try substituteType(ErrorType, self, expected, false);
     const resolved_actual = try substituteType(ErrorType, self, actual, false);
+    return isAssignableSubstituted(ErrorType, self, resolved_expected, resolved_actual, self.type_mappings.mark());
+}
+
+/// `isAssignableType` for two types that are parts of types substituted when
+/// the log of mappings ended at `mark`. Only a later mapping can change them: a
+/// substitution at each level would take time quadratic in their depth.
+fn isAssignablePart(comptime ErrorType: type, self: anytype, expected: types.TypeRef, actual: types.TypeRef, mark: usize) ErrorType!bool {
+    if (self.type_mappings.mark() != mark) return isAssignableType(ErrorType, self, expected, actual);
+    return isAssignableSubstituted(ErrorType, self, expected, actual, mark);
+}
+
+fn isAssignableSubstituted(comptime ErrorType: type, self: anytype, resolved_expected: types.TypeRef, resolved_actual: types.TypeRef, mark: usize) ErrorType!bool {
     if (resolved_expected == resolved_actual) return true;
 
     const expected_spec = self.env.types.spec(resolved_expected);
@@ -253,12 +265,12 @@ pub fn isAssignableType(comptime ErrorType: type, self: anytype, expected: types
 
     return switch (expected_spec) {
         .list => |expected_elem| switch (actual_spec) {
-            .list => |actual_elem| try isAssignableType(ErrorType, self, expected_elem, actual_elem),
+            .list => |actual_elem| try isAssignablePart(ErrorType, self, expected_elem, actual_elem, mark),
             else => false,
         },
         .map => |expected_map| switch (actual_spec) {
-            .map => |actual_map| (try isAssignableType(ErrorType, self, expected_map.key, actual_map.key)) and
-                (try isAssignableType(ErrorType, self, expected_map.value, actual_map.value)),
+            .map => |actual_map| (try isAssignablePart(ErrorType, self, expected_map.key, actual_map.key, mark)) and
+                (try isAssignablePart(ErrorType, self, expected_map.value, actual_map.value, mark)),
             else => false,
         },
         .abstract => |expected_opaque| switch (actual_spec) {
@@ -266,15 +278,15 @@ pub fn isAssignableType(comptime ErrorType: type, self: anytype, expected: types
                 if (!std.mem.eql(u8, expected_opaque.name, actual_opaque.name)) break :blk false;
                 if (expected_opaque.params.len != actual_opaque.params.len) break :blk false;
                     for (expected_opaque.params, actual_opaque.params) |expected_param, actual_param| {
-                        if (!(try isAssignableType(ErrorType, self, expected_param, actual_param))) break :blk false;
+                        if (!(try isAssignablePart(ErrorType, self, expected_param, actual_param, mark))) break :blk false;
                     }
                     break :blk true;
                 },
                 else => false,
             },
         .wrapper => |expected_inner| switch (actual_spec) {
-            .wrapper => |actual_inner| try isAssignableType(ErrorType, self, expected_inner, actual_inner),
-            else => try isAssignableType(ErrorType, self, expected_inner, resolved_actual),
+            .wrapper => |actual_inner| try isAssignablePart(ErrorType, self, expected_inner, actual_inner, mark),
+            else => try isAssignablePart(ErrorType, self, expected_inner, resolved_actual, mark),
         },
         else => false,
     };
