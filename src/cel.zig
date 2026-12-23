@@ -157,7 +157,10 @@ pub fn compileOptimized(
     compiler.optimize.optimize(allocator, &program, environment, &.{
         compiler.optimize.constantFolding,
         compiler.optimize.precompileArguments,
-    }) catch return error.OptimizationFailed;
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.OptimizationFailed,
+    };
     return program;
 }
 

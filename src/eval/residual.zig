@@ -6,6 +6,7 @@ const checker = @import("../checker/check.zig");
 const env = @import("../env/env.zig");
 const eval = @import("eval.zig");
 const static_bool = @import("../compiler/static_bool.zig");
+const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
 
 pub const PartialEvaluation = struct {
@@ -1360,5 +1361,94 @@ test "every allocation failure in partial evaluation is returned and leaves noth
         for ([_]*const eval.Activation{ &corpus.activation, &corpus.unknown }) |activation| {
             try std.testing.checkAllAllocationFailures(std.testing.allocator, partialEvaluateAndUnparse, .{ &program, activation });
         }
+    }
+}
+
+test "an optimized program and its unparsed text decide as the original" {
+    const compileOptimized = @import("../cel.zig").compileOptimized;
+    var environment = try equivalenceEnvironment();
+    defer environment.deinit();
+    for (equivalence_cases ++ [_][]const u8{
+        "r.matches('a') || true",
+        "true && y && (false || y)",
+        "(true ? y : q) || false",
+        "1.0 / 0.0 > 1.0 && p",
+        "(0 - 5).plus(n) < (1 - 6).abs()",
+    }) |expr| {
+        errdefer std.debug.print("expression: {s}\n", .{expr});
+        var program = try checker.compile(std.testing.allocator, &environment, expr);
+        defer program.deinit();
+        var optimized = try compileOptimized(std.testing.allocator, &environment, expr);
+        defer optimized.deinit();
+        try expectEquivalent(&program, &optimized);
+
+        const text = try unparse_mod.unparse(std.testing.allocator, &optimized.ast);
+        defer std.testing.allocator.free(text);
+        errdefer std.debug.print("unparsed: {s}\n", .{text});
+        var again = try checker.compile(std.testing.allocator, &environment, text);
+        defer again.deinit();
+        try expectEquivalent(&program, &again);
+    }
+}
+
+/// Fails each allocation that `compileOptimized` makes after those of
+/// `compile`, which is each allocation of the optimizer passes.
+fn expectOptimizerReturnsOutOfMemory(environment: *env.Env, expr: []const u8) !void {
+    const cel = @import("../cel.zig");
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var compiled = try cel.compile(counting.allocator(), environment, expr);
+    compiled.deinit();
+
+    var fail_index = counting.alloc_index;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        if (cel.compileOptimized(failing.allocator(), environment, expr)) |program| {
+            var finished = program;
+            finished.deinit();
+            try std.testing.expect(!failing.has_induced_failure);
+            return;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        }
+    }
+}
+
+/// A function whose argument preparation allocates and frees cleanly.
+const Prepared = struct {
+    fn match(environment: *const env.Env, params: []const types.TypeRef) ?types.TypeRef {
+        return if (params.len == 1) environment.types.builtins.bool_type else null;
+    }
+    fn prepare(allocator: std.mem.Allocator, _: []const ?value.Value) anyerror!*anyopaque {
+        return @ptrCast(try allocator.create(u64));
+    }
+    fn call(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+        return .{ .bool = true };
+    }
+    fn callPrepared(allocator: std.mem.Allocator, _: *anyopaque, args: []const value.Value) env.EvalError!value.Value {
+        return call(allocator, args);
+    }
+    fn destroy(allocator: std.mem.Allocator, ptr: *anyopaque) void {
+        allocator.destroy(@as(*u64, @ptrCast(@alignCast(ptr))));
+    }
+};
+
+test "every allocation failure in the optimizer is returned and leaves nothing behind" {
+    const corpus = try eval.Corpus.init();
+    defer corpus.deinit();
+    _ = try corpus.environment.addDynamicFunctionEx("prepared", false, Prepared.match, Prepared.call, .{
+        .prepare = Prepared.prepare,
+        .eval = Prepared.callPrepared,
+        .destroy = Prepared.destroy,
+    });
+    for (eval.Corpus.expressions ++ [_][]const u8{
+        "1 + 2 == 3 && prepared(s)",
+        "true && prepared('a')",
+        "[1, 2].map(i, i * 2)[0] + size('ab' + 'c')",
+        "true ? {'a': b'x'}.a : b'y'",
+        "true && b && Color.RED == Color.RED",
+    }) |expr| {
+        errdefer std.debug.print("expression: {s}\n", .{expr});
+        try expectOptimizerReturnsOutOfMemory(&corpus.environment, expr);
     }
 }
