@@ -24,6 +24,11 @@ pub fn checkHasMacro(comptime ErrorType: type, self: anytype, index: ast.Index, 
                 .map, .dyn, .type_param => {},
                 else => return ErrorType.InvalidMacro,
             }
+            // The argument's own type rules, without a second check of its
+            // target: that doubles the work at each level of nested has().
+            if (try self.qualifiedSelectType(arg_index, select) == null) {
+                _ = try self.selectType(target_ty, select);
+            }
         },
         .index => |access| {
             const target_ty = try self.check(access.target);
@@ -32,10 +37,10 @@ pub fn checkHasMacro(comptime ErrorType: type, self: anytype, index: ast.Index, 
                 .list, .map, .dyn, .type_param => {},
                 else => return ErrorType.InvalidMacro,
             }
+            _ = try self.indexType(target_ty, try self.check(access.index), access.optional);
         },
         else => return ErrorType.InvalidMacro,
     }
-    _ = try self.check(arg_index);
 
     self.resolutions[@intFromEnum(index)] = .{ .macro = .has };
     return self.env.types.builtins.bool_type;
@@ -159,7 +164,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
 
     if (std.mem.eql(u8, macro_name, "optMap") or std.mem.eql(u8, macro_name, "optFlatMap")) {
         if (call.args.len != 2) return ErrorType.InvalidMacro;
-        const binding_name = self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
+        const binding_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
         const binding_ty = target_optional_inner orelse switch (target_spec) {
             .dyn, .type_param => self.env.types.builtins.dyn_type,
             else => return ErrorType.InvalidMacro,
@@ -186,7 +191,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
 
     if (has_list_library and std.mem.eql(u8, macro_name, "sortBy")) {
         if (call.args.len != 2) return ErrorType.InvalidMacro;
-        const iter_name = self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
+        const iter_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
         const element_ty = switch (target_spec) {
             .list => |elem_ty| elem_ty,
             .dyn => self.env.types.builtins.dyn_type,
@@ -214,7 +219,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
         std.mem.eql(u8, macro_name, "existsOne"))
     {
         if (call.args.len == 2) {
-            const iter_name = self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
+            const iter_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
             const element_ty = switch (target_spec) {
                 .list => |elem_ty| elem_ty,
                 .map => |m| m.key,
@@ -241,8 +246,8 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
         }
 
         if (call.args.len != 3) return ErrorType.InvalidMacro;
-        const first_name = self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
-        const second_name = self.extractBindingRef(self.ast.expr_ranges.items[call.args.start + 1]) orelse return ErrorType.InvalidMacro;
+        const first_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
+        const second_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start + 1]) orelse return ErrorType.InvalidMacro;
         const bindings = switch (target_spec) {
             .list => |elem_ty| BindingPair{
                 .first = self.env.types.builtins.int_type,
@@ -284,7 +289,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
 
     if (std.mem.eql(u8, macro_name, "filter")) {
         if (call.args.len != 2) return ErrorType.InvalidMacro;
-        const iter_name = self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
+        const iter_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
         const element_ty = switch (target_spec) {
             .list => |elem_ty| elem_ty,
             .map => |m| m.key,
@@ -312,7 +317,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
 
     if (std.mem.eql(u8, macro_name, "map")) {
         if (call.args.len < 2 or call.args.len > 3) return ErrorType.InvalidMacro;
-        const iter_name = self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
+        const iter_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
         const element_ty = switch (target_spec) {
             .list => |elem_ty| elem_ty,
             .map => |m| m.key,
@@ -345,8 +350,8 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
         const expects_map = std.mem.eql(u8, macro_name, "transformMap") or std.mem.eql(u8, macro_name, "transformMapEntry");
         const entry_map = std.mem.eql(u8, macro_name, "transformMapEntry");
         if (call.args.len < 3 or call.args.len > 4) return ErrorType.InvalidMacro;
-        const first_name = self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
-        const second_name = self.extractBindingRef(self.ast.expr_ranges.items[call.args.start + 1]) orelse return ErrorType.InvalidMacro;
+        const first_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
+        const second_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start + 1]) orelse return ErrorType.InvalidMacro;
         const bindings = switch (target_spec) {
             .list => |elem_ty| BindingPair{
                 .first = self.env.types.builtins.int_type,

@@ -100,6 +100,17 @@ pub const EnumValueDecl = struct {
     value: i32,
 };
 
+/// The deepest and the largest type that a compile derives: a list, map,
+/// abstract or wrapper type that would be deeper, or would hold more types, is
+/// `dyn` instead. The size counts a type once per place that it takes, which is
+/// what a walk over the type and its printed name cost. Expression text can
+/// otherwise nest a type tens of thousands deep, or double its size at each
+/// level with a map whose key and value are one type parameter. Below a `dyn`
+/// the static check is lost and `Program.outputType` shows `dyn`; the
+/// expression still compiles and evaluates.
+pub const max_derived_type_depth: u32 = 256;
+pub const max_derived_type_size: u32 = 1024;
+
 // -------------------------------------------------------------------------
 // High-level type descriptor (resolved lazily against a TypeProvider)
 // -------------------------------------------------------------------------
@@ -176,6 +187,20 @@ pub const TypeProvider = struct {
     parent: ?*const TypeProvider = null,
     parent_len: u32 = 0,
     items: std.ArrayListUnmanaged(TypeSpec) = .empty,
+    /// Finds the type of each entry of `items`. A key borrows the slices of
+    /// its entry.
+    index: std.HashMapUnmanaged(TypeSpec, u32, SpecContext, std.hash_map.default_max_load_percentage) = .empty,
+    /// The extent of each entry of `items`.
+    extents: std.ArrayListUnmanaged(Extent) = .empty,
+    /// Whether a type above `max_derived_type_depth` or `max_derived_type_size`
+    /// is not added, so that its constructor returns `dyn`. A compile sets it
+    /// on the overlay that it derives types in. Types that a host declares have
+    /// no limit.
+    bounded: bool = false,
+    /// Set when an allocation for a type fails. A `DynamicMatcher` returns
+    /// `?TypeRef`, so it can only turn that failure into "no such overload".
+    /// The checker reads this field to report OutOfMemory instead.
+    alloc_failed: bool = false,
     builtins: Builtins = undefined,
     messages: std.ArrayListUnmanaged(schema.MessageDecl) = .empty,
     message_index: std.StringHashMapUnmanaged(u32) = .empty,
@@ -184,18 +209,19 @@ pub const TypeProvider = struct {
 
     pub fn init(allocator: std.mem.Allocator) !TypeProvider {
         var arena = TypeProvider{ .allocator = allocator };
+        errdefer arena.deinit();
         arena.builtins = .{
-            .dyn_type = try arena.addCanonical(.dyn),
-            .null_type = try arena.addCanonical(.null_type),
-            .bool_type = try arena.addCanonical(.bool),
-            .int_type = try arena.addCanonical(.int),
-            .uint_type = try arena.addCanonical(.uint),
-            .double_type = try arena.addCanonical(.double),
-            .string_type = try arena.addCanonical(.string),
-            .bytes_type = try arena.addCanonical(.bytes),
-            .type_type = try arena.addCanonical(.type_type),
-            .timestamp_type = try arena.addNamed(.message, "google.protobuf.Timestamp"),
-            .duration_type = try arena.addNamed(.message, "google.protobuf.Duration"),
+            .dyn_type = try arena.intern(.dyn),
+            .null_type = try arena.intern(.null_type),
+            .bool_type = try arena.intern(.bool),
+            .int_type = try arena.intern(.int),
+            .uint_type = try arena.intern(.uint),
+            .double_type = try arena.intern(.double),
+            .string_type = try arena.intern(.string),
+            .bytes_type = try arena.intern(.bytes),
+            .type_type = try arena.intern(.type_type),
+            .timestamp_type = try arena.messageOf("google.protobuf.Timestamp"),
+            .duration_type = try arena.messageOf("google.protobuf.Duration"),
         };
         return arena;
     }
@@ -210,17 +236,10 @@ pub const TypeProvider = struct {
     }
 
     pub fn deinit(self: *TypeProvider) void {
-        for (self.items.items) |item| {
-            switch (item) {
-                .abstract => |abstract_ty| {
-                    self.allocator.free(abstract_ty.name);
-                    self.allocator.free(abstract_ty.params);
-                },
-                .enum_type, .message, .host_scalar, .type_param => |text| self.allocator.free(text),
-                else => {},
-            }
-        }
+        for (self.items.items) |item| freeSpec(self.allocator, item);
         self.items.deinit(self.allocator);
+        self.index.deinit(self.allocator);
+        self.extents.deinit(self.allocator);
         for (self.messages.items) |*msg| msg.deinit();
         self.messages.deinit(self.allocator);
         self.message_index.deinit(self.allocator);
@@ -238,27 +257,32 @@ pub const TypeProvider = struct {
         return self.items.items[idx];
     }
 
+    /// Whether `ref` is a type of the provider that this one extends.
+    pub fn isDeclared(self: *const TypeProvider, ref: TypeRef) bool {
+        return self.parent != null and @intFromEnum(ref) < self.parent_len;
+    }
+
     pub fn dynType(self: *const TypeProvider) TypeRef {
         return self.builtins.dyn_type;
     }
 
     pub fn listOf(self: *TypeProvider, child: TypeRef) !TypeRef {
-        return self.addCanonical(.{ .list = child });
+        return self.intern(.{ .list = child });
     }
 
     pub fn mapOf(self: *TypeProvider, key: TypeRef, value: TypeRef) !TypeRef {
-        return self.addCanonical(.{ .map = .{
+        return self.intern(.{ .map = .{
             .key = key,
             .value = value,
         } });
     }
 
     pub fn messageOf(self: *TypeProvider, text: []const u8) !TypeRef {
-        return self.addNamed(.message, text);
+        return self.intern(.{ .message = text });
     }
 
     pub fn enumOf(self: *TypeProvider, text: []const u8) !TypeRef {
-        return self.addNamed(.enum_type, text);
+        return self.intern(.{ .enum_type = text });
     }
 
     pub fn abstractOf(self: *TypeProvider, text: []const u8) !TypeRef {
@@ -266,38 +290,20 @@ pub const TypeProvider = struct {
     }
 
     pub fn abstractOfParams(self: *TypeProvider, text: []const u8, params: []const TypeRef) !TypeRef {
-        const owned_name = try self.allocator.dupe(u8, text);
-        errdefer self.allocator.free(owned_name);
-        const owned_params = try self.allocator.dupe(TypeRef, params);
-        errdefer self.allocator.free(owned_params);
-
-        const abstract_spec: TypeSpec = .{
-            .abstract = .{
-                .name = owned_name,
-                .params = owned_params,
-            },
-        };
-        if (self.find(abstract_spec)) |existing| {
-            self.allocator.free(owned_name);
-            self.allocator.free(owned_params);
-            return existing;
-        }
-
-        const idx = self.len();
-        try self.items.append(self.allocator, abstract_spec);
-        return @enumFromInt(idx);
+        // `intern` copies the slices and does not write through them.
+        return self.intern(.{ .abstract = .{ .name = text, .params = @constCast(params) } });
     }
 
     pub fn hostScalarOf(self: *TypeProvider, text: []const u8) !TypeRef {
-        return self.addNamed(.host_scalar, text);
+        return self.intern(.{ .host_scalar = text });
     }
 
     pub fn typeParamOf(self: *TypeProvider, text: []const u8) !TypeRef {
-        return self.addNamed(.type_param, text);
+        return self.intern(.{ .type_param = text });
     }
 
     pub fn wrapperOf(self: *TypeProvider, inner: TypeRef) !TypeRef {
-        return self.addCanonical(.{ .wrapper = inner });
+        return self.intern(.{ .wrapper = inner });
     }
 
     pub fn optionalOf(self: *TypeProvider, inner: TypeRef) !TypeRef {
@@ -386,46 +392,83 @@ pub const TypeProvider = struct {
         };
     }
 
-    fn addNamed(self: *TypeProvider, comptime tag: std.meta.Tag(TypeSpec), text: []const u8) !TypeRef {
-        var idx: u32 = 0;
-        while (idx < self.len()) : (idx += 1) {
-            switch (self.spec(@enumFromInt(idx))) {
-                .enum_type => |existing| if (tag == .enum_type and std.mem.eql(u8, existing, text)) return @enumFromInt(idx),
-                .message => |existing| if (tag == .message and std.mem.eql(u8, existing, text)) return @enumFromInt(idx),
-                .host_scalar => |existing| if (tag == .host_scalar and std.mem.eql(u8, existing, text)) return @enumFromInt(idx),
-                .type_param => |existing| if (tag == .type_param and std.mem.eql(u8, existing, text)) return @enumFromInt(idx),
-                else => {},
-            }
+    /// Returns the type that `candidate` describes, and adds it when neither
+    /// this provider nor a parent holds it. The slices of `candidate` are
+    /// borrowed for the call.
+    fn intern(self: *TypeProvider, candidate: TypeSpec) !TypeRef {
+        if (self.find(candidate)) |existing| return existing;
+
+        const extent = self.extentOfNew(candidate);
+        if (self.bounded and (extent.depth > max_derived_type_depth or extent.size > max_derived_type_size)) {
+            return self.builtins.dyn_type;
         }
 
-        const owned = try self.allocator.dupe(u8, text);
-        const new_spec: TypeSpec = switch (tag) {
-            .enum_type => .{ .enum_type = owned },
-            .message => .{ .message = owned },
-            .host_scalar => .{ .host_scalar = owned },
-            .type_param => .{ .type_param = owned },
-            else => unreachable,
-        };
-        const new_idx = self.len();
-        try self.items.append(self.allocator, new_spec);
-        return @enumFromInt(new_idx);
-    }
-
-    fn addCanonical(self: *TypeProvider, ty_spec: TypeSpec) !TypeRef {
-        if (self.find(ty_spec)) |existing| {
-            return existing;
-        }
+        errdefer self.alloc_failed = true;
+        const owned = try dupeSpec(self.allocator, candidate);
+        errdefer freeSpec(self.allocator, owned);
         const idx = self.len();
-        try self.items.append(self.allocator, ty_spec);
+        try self.items.append(self.allocator, owned);
+        errdefer _ = self.items.pop();
+        try self.extents.append(self.allocator, extent);
+        errdefer _ = self.extents.pop();
+        try self.index.put(self.allocator, owned, idx);
         return @enumFromInt(idx);
     }
 
-    fn find(self: *const TypeProvider, ty_spec: TypeSpec) ?TypeRef {
-        var idx: u32 = 0;
-        while (idx < self.len()) : (idx += 1) {
-            if (typeSpecEql(self.spec(@enumFromInt(idx)), ty_spec)) return @enumFromInt(idx);
+    fn extentOfNew(self: *const TypeProvider, candidate: TypeSpec) Extent {
+        var extent: Extent = .{ .depth = 1, .size = 1 };
+        switch (candidate) {
+            .list, .wrapper => |child| extent.add(self.extentOf(child)),
+            .map => |m| {
+                extent.add(self.extentOf(m.key));
+                extent.add(self.extentOf(m.value));
+            },
+            .abstract => |abstract_ty| for (abstract_ty.params) |param| extent.add(self.extentOf(param)),
+            else => {},
         }
-        return null;
+        return extent;
+    }
+
+    fn extentOf(self: *const TypeProvider, ref: TypeRef) Extent {
+        const idx = @intFromEnum(ref);
+        if (self.parent) |parent| {
+            if (idx < self.parent_len) return parent.extentOf(ref);
+            return self.extents.items[idx - self.parent_len];
+        }
+        return self.extents.items[idx];
+    }
+
+    fn find(self: *const TypeProvider, ty_spec: TypeSpec) ?TypeRef {
+        var provider = self;
+        // A parent may have grown after `extend`. Those entries are not ours.
+        var limit = self.len();
+        while (true) {
+            if (provider.index.get(ty_spec)) |idx| {
+                if (idx < limit) return @enumFromInt(idx);
+            }
+            const parent = provider.parent orelse return null;
+            limit = @min(limit, provider.parent_len);
+            provider = parent;
+        }
+    }
+
+    /// Returns the type of this provider that equals `ref` of `overlay`, a
+    /// provider that `extend` made from this one.
+    pub fn adopt(self: *TypeProvider, overlay: *const TypeProvider, ref: TypeRef) !TypeRef {
+        std.debug.assert(overlay.parent == self);
+        if (@intFromEnum(ref) < overlay.parent_len) return ref;
+        return switch (overlay.spec(ref)) {
+            .list => |child| self.listOf(try self.adopt(overlay, child)),
+            .map => |m| self.mapOf(try self.adopt(overlay, m.key), try self.adopt(overlay, m.value)),
+            .wrapper => |inner| self.wrapperOf(try self.adopt(overlay, inner)),
+            .abstract => |abstract_ty| blk: {
+                const params = try self.allocator.alloc(TypeRef, abstract_ty.params.len);
+                defer self.allocator.free(params);
+                for (params, abstract_ty.params) |*out, param| out.* = try self.adopt(overlay, param);
+                break :blk try self.abstractOfParams(abstract_ty.name, params);
+            },
+            else => |leaf| self.intern(leaf),
+        };
     }
 
     fn len(self: *const TypeProvider) u32 {
@@ -678,6 +721,67 @@ pub fn isBuiltinTypeDenotation(name: []const u8) bool {
         std.mem.eql(u8, name, "type") or
         std.mem.eql(u8, name, "uint");
 }
+
+fn dupeSpec(allocator: std.mem.Allocator, source: TypeSpec) !TypeSpec {
+    return switch (source) {
+        .abstract => |abstract_ty| blk: {
+            const name = try allocator.dupe(u8, abstract_ty.name);
+            errdefer allocator.free(name);
+            break :blk .{ .abstract = .{ .name = name, .params = try allocator.dupe(TypeRef, abstract_ty.params) } };
+        },
+        .enum_type => |text| .{ .enum_type = try allocator.dupe(u8, text) },
+        .message => |text| .{ .message = try allocator.dupe(u8, text) },
+        .host_scalar => |text| .{ .host_scalar = try allocator.dupe(u8, text) },
+        .type_param => |text| .{ .type_param = try allocator.dupe(u8, text) },
+        else => source,
+    };
+}
+
+fn freeSpec(allocator: std.mem.Allocator, owned: TypeSpec) void {
+    switch (owned) {
+        .abstract => |abstract_ty| {
+            allocator.free(abstract_ty.name);
+            allocator.free(abstract_ty.params);
+        },
+        .enum_type, .message, .host_scalar, .type_param => |text| allocator.free(text),
+        else => {},
+    }
+}
+
+/// How deep a type nests, and how many types it holds, itself included.
+const Extent = struct {
+    depth: u32,
+    size: u32,
+
+    fn add(self: *Extent, child: Extent) void {
+        self.depth = @max(self.depth, child.depth +| 1);
+        self.size +|= child.size;
+    }
+};
+
+const SpecContext = struct {
+    pub fn hash(_: SpecContext, key: TypeSpec) u64 {
+        var hasher = std.hash.Wyhash.init(@intFromEnum(key));
+        switch (key) {
+            .dyn, .null_type, .bool, .int, .uint, .double, .string, .bytes, .type_type => {},
+            .list, .wrapper => |child| hasher.update(std.mem.asBytes(&child)),
+            .map => |m| {
+                hasher.update(std.mem.asBytes(&m.key));
+                hasher.update(std.mem.asBytes(&m.value));
+            },
+            .abstract => |abstract_ty| {
+                hasher.update(abstract_ty.name);
+                hasher.update(std.mem.sliceAsBytes(abstract_ty.params));
+            },
+            .enum_type, .message, .host_scalar, .type_param => |text| hasher.update(text),
+        }
+        return hasher.final();
+    }
+
+    pub fn eql(_: SpecContext, a: TypeSpec, b: TypeSpec) bool {
+        return typeSpecEql(a, b);
+    }
+};
 
 fn typeSpecEql(a: TypeSpec, b: TypeSpec) bool {
     const ta = std.meta.activeTag(a);
@@ -966,4 +1070,19 @@ test "child arena extend shares parent builtins" {
     try std.testing.expectEqual(base.builtins.int_type, child.builtins.int_type);
     try std.testing.expectEqual(base.builtins.string_type, child.builtins.string_type);
     try std.testing.expectEqual(base.builtins.timestamp_type, child.builtins.timestamp_type);
+}
+
+test "extended provider does not see entries that its parent adds later" {
+    var base = try TypeProvider.init(std.testing.allocator);
+    defer base.deinit();
+    var child = base.extend(std.testing.allocator);
+    defer child.deinit();
+
+    const in_child = try child.listOf(child.builtins.string_type);
+    const in_base = try base.listOf(base.builtins.int_type);
+    // `in_base` took the index that `in_child` has in the child.
+    try std.testing.expectEqual(in_child, in_base);
+    const own = try child.listOf(child.builtins.int_type);
+    try std.testing.expect(own != in_base);
+    try std.testing.expectEqual(child.builtins.int_type, child.spec(own).list);
 }
