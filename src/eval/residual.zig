@@ -66,7 +66,6 @@ const ResidualCtx = struct {
     program: *const compiler_program.Program,
     bindings: *const static_bool.Bindings,
     state: *const eval.EvalState,
-
 };
 
 /// Writes `known` as text whose static type is exactly `ty`, the type of the
@@ -1254,7 +1253,6 @@ const equivalence_cases = [_][]const u8{
     "size([r, r]) + size(r) + int('1') > n && q",
 };
 
-
 fn equivalenceEnvironment() !env.Env {
     const Receivers = struct {
         fn abs(_: std.mem.Allocator, args: []const value.Value) env.EvalError!value.Value {
@@ -1801,6 +1799,47 @@ test "a written literal keeps its meaning in a container and under a binding" {
             } else try partly.put(name, full.get(name).?);
         }
         try expectDecides(&environment, case[0], &program, &full, &partly);
+    }
+}
+
+test "a type name stands for the full name of the message it finds" {
+    const allocator = std.testing.allocator;
+    for ([_]bool{ false, true }) |root_message| {
+        var environment = try env.Env.initDefault(allocator);
+        defer environment.deinit();
+        try environment.setContainer("acme.v1");
+        const b = environment.types.builtins;
+        for ([_][]const u8{ "acme.v1.Msg", "acme.v1.sub.Msg" }) |name| {
+            _ = try environment.addMessage(name);
+            try environment.addMessageField(name, "x", b.int_type);
+        }
+        if (root_message) _ = try environment.addMessage("Msg");
+        try environment.addVarTyped("w", b.int_type);
+        try environment.addVarTyped("u", b.bool_type);
+
+        var full = eval.Activation.init(allocator);
+        defer full.deinit();
+        try full.put("w", .{ .int = 0 });
+        try full.put("u", .{ .bool = false });
+        var partly = eval.Activation.init(allocator);
+        defer partly.deinit();
+        try partly.addUnknownVariable("w");
+        try partly.addUnknownVariable("u");
+
+        for ([_][]const u8{
+            "type(Msg{}) == Msg || u",
+            "type(Msg{x: w}) == Msg || u",
+            "type(sub.Msg{x: w}) == sub.Msg || u",
+            "[Msg, int][w] == Msg",
+        }) |source| {
+            errdefer std.debug.print("expression: {s}\n", .{source});
+            var program = try checker.compile(allocator, &environment, source);
+            defer program.deinit();
+            var want = Outcome.of(&program, &full);
+            defer want.deinit();
+            try std.testing.expect(want.value.bool);
+            try expectDecides(&environment, source, &program, &full, &partly);
+        }
     }
 }
 

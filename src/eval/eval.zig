@@ -366,9 +366,7 @@ const Evaluator = struct {
         if (try self.program.env.lookupConstScoped(self.allocator, joined, name_ref.absolute)) |constant| {
             return self.cloneValue(constant.value);
         }
-        if (types.isBuiltinTypeDenotation(joined) or (try self.program.env.lookupMessageScoped(self.allocator, joined, name_ref.absolute)) != null) {
-            return value.typeNameValue(self.allocator, joined);
-        }
+        if (try self.typeNamed(joined, name_ref.absolute)) |type_value| return type_value;
         return error.UndefinedVariable;
     }
 
@@ -1511,6 +1509,14 @@ const Evaluator = struct {
         };
     }
 
+    /// The type that `name` denotes, under the full name of the message that it
+    /// finds, so that the value does not depend on the container.
+    fn typeNamed(self: *Evaluator, name: []const u8, absolute: bool) env.EvalError!?value.Value {
+        if (types.isBuiltinTypeDenotation(name)) return try value.typeNameValue(self.allocator, name);
+        const message = try self.program.env.lookupMessageScoped(self.allocator, name, absolute) orelse return null;
+        return try value.typeNameValue(self.allocator, message.name);
+    }
+
     /// The value of the dotted name that a root name and the plain selects
     /// around it spell, `links` from the outer one inward. Null when a link is
     /// no plain select or nothing has the name.
@@ -1537,10 +1543,7 @@ const Evaluator = struct {
         if (try self.program.env.lookupConstScoped(self.allocator, name, root.absolute)) |constant| {
             return try self.cloneValue(constant.value);
         }
-        if (types.isBuiltinTypeDenotation(name) or (try self.program.env.lookupMessageScoped(self.allocator, name, root.absolute)) != null) {
-            return try value.typeNameValue(self.allocator, name);
-        }
-        return null;
+        return self.typeNamed(name, root.absolute);
     }
 
     fn joinNameRefInto(
