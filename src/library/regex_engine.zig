@@ -69,6 +69,7 @@ pub const Program = struct {
             .arena = arena.allocator(),
             .pattern = pattern,
             .ranges = &ranges,
+            .last_posix_end = std.mem.lastIndexOf(u8, pattern, ":]") orelse 0,
         };
         const root = try parser.parseAlternation();
         // Only an unmatched `)` stops the parser before the end.
@@ -181,6 +182,8 @@ const Parser = struct {
     arena: std.mem.Allocator,
     pattern: []const u8,
     ranges: *std.ArrayList(Range),
+    /// Where the last `:]` of the pattern starts, or 0.
+    last_posix_end: usize,
     pos: usize = 0,
     flags: Flags = .{},
     depth: u32 = 0,
@@ -262,6 +265,7 @@ const Parser = struct {
             after_repeat = false;
             try self.parseAtom(&items);
         }
+        dropEmptyLast(&items);
 
         if (items.items.len == 1) return items.items[0];
         var size: u64 = 0;
@@ -311,6 +315,15 @@ const Parser = struct {
         return if (self.pos == start) null else count;
     }
 
+    /// Appends an item to a sequence. An item that writes no instruction is
+    /// kept only while it is last, where a repeat can still apply to it. So
+    /// `emit` never walks the same empty items again for each copy of a
+    /// counted repeat.
+    fn appendItem(self: *Parser, items: *std.ArrayList(*const Node), item: *const Node) Error!void {
+        dropEmptyLast(items);
+        try items.append(self.arena, item);
+    }
+
     /// Appends the items of one atom: none for a flag group, and one for each
     /// character of `\Q..\E`.
     fn parseAtom(self: *Parser, items: *std.ArrayList(*const Node)) Error!void {
@@ -333,7 +346,7 @@ const Parser = struct {
                 'Q' => {
                     self.pos += 1;
                     while (self.pos < self.pattern.len and !self.eat("\\E")) {
-                        try items.append(self.arena, try self.literal(try self.nextRune()));
+                        try self.appendItem(items, try self.literal(try self.nextRune()));
                     }
                     return;
                 },
@@ -341,7 +354,7 @@ const Parser = struct {
             },
             else => |rune| try self.literal(rune),
         };
-        try items.append(self.arena, item);
+        try self.appendItem(items, item);
     }
 
     fn escapedLeaf(self: *Parser, inst: Inst) Error!*const Node {
@@ -491,7 +504,10 @@ const Parser = struct {
     fn parsePosixClass(self: *Parser, set: *std.ArrayList(Range)) Error!bool {
         const rest = self.pattern[self.pos..];
         if (!std.mem.startsWith(u8, rest, "[:")) return false;
-        const end = std.mem.indexOfPos(u8, rest, 2, ":]") orelse return false;
+        // Without this test, each `[:` of a pattern with no `:]` after it
+        // would scan to the end.
+        if (self.pos + 2 > self.last_posix_end) return false;
+        const end = std.mem.indexOfPos(u8, rest, 2, ":]").?;
         var name = rest[2..end];
         const negated = std.mem.startsWith(u8, name, "^");
         if (negated) name = name[1..];
@@ -548,6 +564,10 @@ const Parser = struct {
         set.shrinkRetainingCapacity(len);
     }
 };
+
+fn dropEmptyLast(items: *std.ArrayList(*const Node)) void {
+    if (items.items.len != 0 and items.items[items.items.len - 1].size == 0) items.items.len -= 1;
+}
 
 /// Adds the ASCII case folds, and U+017F and U+212A to `s` and `k` as RE2
 /// does. `reachesUnknownFold` keeps every other fold out of a set.

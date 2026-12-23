@@ -30,8 +30,8 @@ fn programMatches(allocator: std.mem.Allocator, program: *const Program, text: [
 // Compile-time precompile interface for the matches() builtin.
 //
 // Allows the optimizer to compile a literal regex pattern once at program
-// creation time. The compiled Program is stored on the Program as an
-// opaque artifact and reused on every eval call, skipping re-parsing.
+// creation time. The CEL program keeps the compiled `engine.Program` as an
+// opaque artifact and every eval call reuses it, skipping re-parsing.
 // ---------------------------------------------------------------------------
 
 /// Called at compile time. args[0] is the receiver text (typically
@@ -603,6 +603,46 @@ test "regex limits on group depth, repeat counts and program size" {
     try std.testing.expect(try matches(gpa, "x", "((((?:){1000}){1000}){1000}){1000}x"));
 }
 
+test "regex compile time does not multiply the length by the program size" {
+    const gpa = std.testing.allocator;
+    var pattern: std.ArrayList(u8) = .empty;
+    defer pattern.deinit(gpa);
+    const started = std.Io.Clock.awake.now(std.testing.io);
+
+    // Items that write no instruction, inside repeats that copy 9,000 times.
+    for ([_][]const u8{ "()", "(?:)", "a{0}", "(()(){0})" }) |empty| {
+        pattern.clearRetainingCapacity();
+        try pattern.appendSlice(gpa, "(?:(?:");
+        for (0..50_000) |_| try pattern.appendSlice(gpa, empty);
+        try pattern.appendSlice(gpa, "a){1000}){9}");
+        try std.testing.expect(try matches(gpa, repeated("a", 9000), pattern.items));
+    }
+
+    // `[:` with no `:]` after it is two members, in one class and in many.
+    for ([_][3][]const u8{ .{ "[", "[:", "x]" }, .{ "", "[[:x]", "" } }) |shape| {
+        pattern.clearRetainingCapacity();
+        try pattern.appendSlice(gpa, shape[0]);
+        for (0..50_000) |_| try pattern.appendSlice(gpa, shape[1]);
+        try pattern.appendSlice(gpa, shape[2]);
+        _ = matches(gpa, "x", pattern.items) catch |err| switch (err) {
+            // The many classes are above the program size.
+            error.InvalidPattern => {},
+            error.OutOfMemory => return err,
+        };
+    }
+
+    try std.testing.expect(started.untilNow(std.testing.io, .awake).toMilliseconds() < 5000);
+}
+
+test "regex empty items keep their meaning" {
+    const gpa = std.testing.allocator;
+    // A repeat applies to an empty group that ends a sequence.
+    for ([_][]const u8{ "^()*a$", "^a()(){0}b{0}$", "^(?:){2}a()?$" }) |pattern| {
+        errdefer std.debug.print("pattern {s}\n", .{pattern});
+        try std.testing.expect(try matches(gpa, "a", pattern));
+    }
+}
+
 test "a repeat count may have leading zeros" {
     try std.testing.expect(try matches(std.testing.allocator, "aa", "^a{02}$"));
 }
@@ -662,7 +702,7 @@ fn prepareAndEval(allocator: std.mem.Allocator, pattern: []const u8) !void {
     _ = try evalMatchesPrepared(allocator, prepared, &.{.{ .string = @constCast("abab") }});
 }
 
-fn replaceAndFree(allocator: std.mem.Allocator) !void {
+fn libraryCallsAndFree(allocator: std.mem.Allocator) !void {
     for ([_]*const fn (std.mem.Allocator, []const value_mod.Value) cel_env.EvalError!value_mod.Value{
         evalFind,
         evalFindAllMatches,
@@ -679,5 +719,5 @@ test "regex functions report each allocation failure as OutOfMemory" {
     const pattern = "(?i)[^x]\\W*(a|b){2,}";
     try std.testing.checkAllAllocationFailures(gpa, searchAndFree, .{ "abab ab!ab", pattern });
     try std.testing.checkAllAllocationFailures(gpa, prepareAndEval, .{pattern});
-    try std.testing.checkAllAllocationFailures(gpa, replaceAndFree, .{});
+    try std.testing.checkAllAllocationFailures(gpa, libraryCallsAndFree, .{});
 }
