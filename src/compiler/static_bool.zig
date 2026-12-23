@@ -18,6 +18,9 @@ pub const Bindings = struct {
     /// Nodes that read a name from outside their own subtree: a binding of
     /// an enclosing macro or, with `variables`, a declared variable.
     open: std.DynamicBitSetUnmanaged = .{},
+    /// The expression that gives the value of each identifier that
+    /// `cel.bind` binds and of each `cel.index` call.
+    sources: std.AutoHashMapUnmanaged(ast.Index, ast.Index) = .empty,
 
     /// `variables` also marks the reads of variables in `open`, which costs a
     /// lookup per name.
@@ -28,6 +31,7 @@ pub const Bindings = struct {
         self.open = try .initEmpty(allocator, program.ast.nodes.items.len);
         var walk: Walk = .{ .allocator = allocator, .program = program, .out = &self, .variables = variables };
         defer walk.names.deinit(allocator);
+        defer walk.blocks.deinit(allocator);
         defer walk.qualified.deinit(allocator);
         if (program.ast.root) |root| _ = try walk.node(root);
         return self;
@@ -36,6 +40,7 @@ pub const Bindings = struct {
     pub fn deinit(self: *Bindings, allocator: std.mem.Allocator) void {
         self.bound.deinit(allocator);
         self.open.deinit(allocator);
+        self.sources.deinit(allocator);
     }
 
     pub fn binds(self: *const Bindings, index: ast.Index) bool {
@@ -63,7 +68,9 @@ const Walk = struct {
     program: *const Program,
     out: *Bindings,
     variables: bool,
-    names: std.ArrayListUnmanaged(strings.StringTable.Id) = .empty,
+    names: std.ArrayListUnmanaged(Name) = .empty,
+    /// The binding lists of the `cel.block` calls around the node.
+    blocks: std.ArrayListUnmanaged(ast.Range) = .empty,
     qualified: std.ArrayListUnmanaged(u8) = .empty,
 
     fn node(self: *Walk, index: ast.Index) std.mem.Allocator.Error!usize {
@@ -121,8 +128,10 @@ const Walk = struct {
             var i = self.names.items.len;
             while (i > 0) {
                 i -= 1;
-                if (self.names.items[i] == id) {
+                const name = self.names.items[i];
+                if (name.id == id) {
                     self.out.bound.set(@backingInt(index));
+                    if (name.source) |source| try self.out.sources.put(self.allocator, index, source);
                     return i + 1;
                 }
             }
@@ -149,8 +158,18 @@ const Walk = struct {
         // position of the first argument that sees them.
         var names: usize = 0;
         var body: usize = 0;
+        const blocks_mark = self.blocks.items.len;
+        defer self.blocks.shrinkRetainingCapacity(blocks_mark);
+        switch (self.program.call_resolution.items[@backingInt(index)]) {
+            .block_index => |resolved| {
+                const list = self.blocks.items[resolved.depth];
+                try self.out.sources.put(self.allocator, index, tree.list_items.items[list.start + resolved.index].value);
+            },
+            else => {},
+        }
         if (macroOf(self.program, index)) |macro| switch (macro) {
-            .has, .block => {},
+            .has => {},
+            .block => try self.blocks.append(self.allocator, tree.node(args[0]).data.list),
             .bind => {
                 names = 1;
                 body = 2;
@@ -173,7 +192,10 @@ const Walk = struct {
             self.out.bound.set(@backingInt(arg));
             switch (tree.node(arg).data) {
                 .ident => |name_ref| if (name_ref.segments.len == 1) {
-                    try self.names.append(self.allocator, tree.name_segments.items[name_ref.segments.start]);
+                    try self.names.append(self.allocator, .{
+                        .id = tree.name_segments.items[name_ref.segments.start],
+                        .source = if (macroOf(self.program, index) == .bind) args[1] else null,
+                    });
                 },
                 else => {},
             }
@@ -181,6 +203,11 @@ const Walk = struct {
         for (args[body..]) |arg| low = @min(low, try self.node(arg));
         return low;
     }
+};
+
+const Name = struct {
+    id: strings.StringTable.Id,
+    source: ?ast.Index,
 };
 
 /// The macro that the call at `index` resolved to.

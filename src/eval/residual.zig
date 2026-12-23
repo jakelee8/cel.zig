@@ -46,10 +46,6 @@ pub fn residualize(
 }
 
 /// Evaluates what the activation knows and writes the rest as an expression.
-///
-/// Limit: a known value is written as a literal of its own type. Where it
-/// replaces an expression whose static type is `dyn`, or an empty list whose
-/// element type the context set, the residual can fail to compile.
 pub fn partialEvaluate(
     allocator: std.mem.Allocator,
     program: *const compiler_program.Program,
@@ -65,11 +61,236 @@ pub fn partialEvaluate(
     };
 }
 
+/// Writes `dyn(literal)`, which the checker accepts wherever the expression
+/// that the literal replaces compiled. False, and nothing written, for a value
+/// without a literal form.
+fn appendDynLiteral(ctx: *const ResidualCtx, writer: *unparse_mod.Writer, known: value.Value) std.mem.Allocator.Error!bool {
+    const checkpoint = writer.buffer.items.len;
+    // Absolute, so that no function of the container takes its place.
+    const container = ctx.program.env.container;
+    try writer.buffer.appendSlice(writer.allocator, if (container != null and container.?.len != 0) ".dyn(" else "dyn(");
+    if (!try writer.appendValueLiteral(known)) {
+        writer.buffer.items.len = checkpoint;
+        return false;
+    }
+    try writer.buffer.append(writer.allocator, ')');
+    return true;
+}
+
 const ResidualCtx = struct {
     program: *const compiler_program.Program,
     bindings: *const static_bool.Bindings,
     state: *const eval.EvalState,
+
+    /// Whether the tree shows that the checker gives the node at `index` the
+    /// type that it gives a literal of `known`. A plain literal then compiles
+    /// there and resolves every function as the node did.
+    fn showsType(
+        self: *const ResidualCtx,
+        allocator: std.mem.Allocator,
+        index: ast.Index,
+        known: value.Value,
+    ) std.mem.Allocator.Error!bool {
+        if (try self.declaredType(allocator, index)) |ty| return hasType(self.program.env, ty, known);
+        const tree = &self.program.ast;
+        return switch (tree.node(index).data) {
+            // Written as the source has it, when every element is shown.
+            .list => |range| {
+                if (known != .list or known.list.items.len != range.len) return false;
+                for (tree.list_items.items[range.start..][0..range.len], known.list.items) |item, element| {
+                    if (item.optional or !try self.showsType(allocator, item.value, element)) return false;
+                }
+                return true;
+            },
+            .map => |range| {
+                if (known != .map or known.map.items.len != range.len) return false;
+                for (tree.map_entries.items[range.start..][0..range.len], known.map.items) |entry, element| {
+                    if (entry.optional or !try self.showsType(allocator, entry.key, element.key) or
+                        !try self.showsType(allocator, entry.value, element.value)) return false;
+                }
+                return true;
+            },
+            // Operands of a shown type give a result of a shown type.
+            .binary => |binary| try self.operandShowsType(allocator, binary.left) and
+                try self.operandShowsType(allocator, binary.right),
+            .unary => |unary| self.operandShowsType(allocator, unary.expr),
+            .conditional => |conditional| try self.showsType(allocator, conditional.then_expr, known) and
+                try self.showsType(allocator, conditional.else_expr, known),
+            // A type such as `int` names itself.
+            .ident, .select => known == .type_name,
+            else => false,
+        };
+    }
+
+    fn operandShowsType(self: *const ResidualCtx, allocator: std.mem.Allocator, index: ast.Index) std.mem.Allocator.Error!bool {
+        const known = self.state.get(index) orelse return false;
+        return self.showsType(allocator, index, known.*);
+    }
+
+    /// The type that the checker gave the node, when a declaration or a
+    /// literal states it. Null when only the checker's inference knows it.
+    fn declaredType(self: *const ResidualCtx, allocator: std.mem.Allocator, index: ast.Index) std.mem.Allocator.Error!?types.TypeRef {
+        const environment = self.program.env;
+        const builtins = environment.types.builtins;
+        const tree = &self.program.ast;
+        if (self.bindings.sources.get(index)) |source| return self.declaredType(allocator, source);
+        switch (tree.node(index).data) {
+            .literal_int => return builtins.int_type,
+            .literal_uint => return builtins.uint_type,
+            .literal_double => return builtins.double_type,
+            .literal_string => return builtins.string_type,
+            .literal_bytes => return builtins.bytes_type,
+            .literal_bool => return builtins.bool_type,
+            .literal_null => return builtins.null_type,
+            .ident => |name_ref| {
+                if (self.bindings.binds(index)) return null;
+                if (name_ref.segments.len != 1) return null;
+                const name = tree.strings.get(tree.name_segments.items[name_ref.segments.start]);
+                return self.nameType(allocator, name, name_ref.absolute);
+            },
+            .select => |select| {
+                var qualified: std.ArrayListUnmanaged(u8) = .empty;
+                defer qualified.deinit(allocator);
+                var absolute = false;
+                if (!select.optional and try eval.appendQualifiedName(allocator, tree, index, &qualified, &absolute)) {
+                    if (try self.nameType(allocator, qualified.items, absolute)) |ty| return ty;
+                }
+                if (select.optional) return null;
+                const target = try self.declaredType(allocator, select.target) orelse return null;
+                return switch (environment.types.spec(target)) {
+                    .map => |map| map.value,
+                    .message => |name| {
+                        const desc = environment.lookupMessage(name) orelse return null;
+                        const field = desc.lookupField(tree.strings.get(select.field)) orelse return null;
+                        return field.ty;
+                    },
+                    .dyn => builtins.dyn_type,
+                    else => null,
+                };
+            },
+            .index => |access| {
+                if (access.optional) return null;
+                const target = try self.declaredType(allocator, access.target) orelse return null;
+                return switch (environment.types.spec(target)) {
+                    .list => |element| element,
+                    .map => |map| map.value,
+                    .dyn => builtins.dyn_type,
+                    else => null,
+                };
+            },
+            .unary => |unary| {
+                if (self.program.operator_resolution.items[@intFromEnum(index)]) |ref| return environment.overloadAt(ref).result;
+                return if (unary.op == .logical_not) builtins.bool_type else self.declaredType(allocator, unary.expr);
+            },
+            .binary => |binary| {
+                if (self.program.operator_resolution.items[@intFromEnum(index)]) |ref| return environment.overloadAt(ref).result;
+                switch (binary.op) {
+                    .logical_or, .logical_and, .less, .less_equal, .greater, .greater_equal, .equal, .not_equal, .in_set => return builtins.bool_type,
+                    .add, .subtract, .multiply, .divide, .remainder => return null,
+                }
+            },
+            .conditional => |conditional| {
+                const then_type = try self.declaredType(allocator, conditional.then_expr) orelse return null;
+                const else_type = try self.declaredType(allocator, conditional.else_expr) orelse return null;
+                return if (then_type == else_type) then_type else builtins.dyn_type;
+            },
+            .call => |call| return self.callType(allocator, index, null, call.args),
+            .receiver_call => |call| return self.callType(allocator, index, call.target, call.args),
+            .list, .map, .message => return null,
+        }
+    }
+
+    fn nameType(
+        self: *const ResidualCtx,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        absolute: bool,
+    ) std.mem.Allocator.Error!?types.TypeRef {
+        const environment = self.program.env;
+        if (try environment.lookupVarScoped(allocator, name, absolute)) |ty| return ty;
+        const constant = try environment.lookupConstScoped(allocator, name, absolute) orelse return null;
+        return constant.ty;
+    }
+
+    fn callType(
+        self: *const ResidualCtx,
+        allocator: std.mem.Allocator,
+        index: ast.Index,
+        target: ?ast.Index,
+        range: ast.Range,
+    ) std.mem.Allocator.Error!?types.TypeRef {
+        const environment = self.program.env;
+        switch (self.program.call_resolution.items[@intFromEnum(index)]) {
+            .custom => |resolved| return environment.overloadAt(resolved.ref).result,
+            .enum_ctor => |ty| return ty,
+            .macro => |macro| {
+                const args = self.program.ast.expr_ranges.items[range.start..][0..range.len];
+                return switch (macro) {
+                    .has, .all, .exists, .exists_one => environment.types.builtins.bool_type,
+                    // The body gives the type.
+                    .bind, .block => self.declaredType(allocator, args[args.len - 1]),
+                    else => null,
+                };
+            },
+            // The matcher gets the argument types that the tree states and
+            // `dyn` for the others, which fixes the result of a conversion.
+            .dynamic => |resolved| {
+                var params: std.ArrayListUnmanaged(types.TypeRef) = .empty;
+                defer params.deinit(allocator);
+                if (resolved.receiver_style) {
+                    const receiver = target orelse return null;
+                    try params.append(allocator, try self.declaredType(allocator, receiver) orelse environment.types.builtins.dyn_type);
+                }
+                for (self.program.ast.expr_ranges.items[range.start..][0..range.len]) |arg| {
+                    try params.append(allocator, try self.declaredType(allocator, arg) orelse environment.types.builtins.dyn_type);
+                }
+                return environment.dynamicFunctionAt(resolved.ref).match(environment, params.items);
+            },
+            .none, .iter_var, .block_index => return null,
+        }
+    }
 };
+
+/// Whether the checker gives a literal of `known` a type that fits `ty`. An
+/// empty list or map has no element type, and `dyn` is no literal's type.
+fn hasType(environment: *const env.Env, ty: types.TypeRef, known: value.Value) bool {
+    return switch (environment.types.spec(ty)) {
+        .null_type => known == .null,
+        .bool => known == .bool,
+        .int => known == .int,
+        .uint => known == .uint,
+        .double => known == .double,
+        .string => known == .string,
+        .bytes => known == .bytes,
+        .type_type => known == .type_name,
+        .list => |element| {
+            if (known != .list or known.list.items.len == 0) return false;
+            for (known.list.items) |item| if (!hasType(environment, element, item)) return false;
+            return true;
+        },
+        .map => |map| {
+            if (known != .map or known.map.items.len == 0) return false;
+            for (known.map.items) |entry| {
+                if (!hasType(environment, map.key, entry.key) or !hasType(environment, map.value, entry.value)) return false;
+            }
+            return true;
+        },
+        .wrapper => |inner| hasType(environment, inner, known),
+        .message => |name| switch (known) {
+            .message => |message| std.mem.eql(u8, name, message.name),
+            .timestamp => ty == environment.types.builtins.timestamp_type,
+            .duration => ty == environment.types.builtins.duration_type,
+            else => false,
+        },
+        .enum_type => |name| known == .enum_value and std.mem.eql(u8, name, known.enum_value.type_name),
+        .abstract => |abstract| {
+            if (abstract.params.len != 1 or known != .optional) return false;
+            const inner = known.optional.value orelse return false;
+            return hasType(environment, abstract.params[0], inner.*);
+        },
+        .dyn, .type_param, .host_scalar => false,
+    };
+}
 
 fn overrideNode(
     ctx_ptr: *anyopaque,
@@ -82,7 +303,9 @@ fn overrideNode(
 
     // If we have a known value for this node, emit it as a literal.
     if (ctx.state.get(index)) |known| {
-        if (try writer.appendValueOperand(known.*, parent_prec, pos)) return true;
+        if (try ctx.showsType(writer.allocator, index, known.*)) {
+            if (try writer.appendValueOperand(known.*, parent_prec, pos)) return true;
+        } else if (try appendDynLiteral(ctx, writer, known.*)) return true;
     }
 
     // Try simplification rewrites.
@@ -1170,15 +1393,17 @@ const equivalence_cases = [_][]const u8{
     "cel.block([users[r]], q)",
     "cel.block([users[r], cel.index(0)], n > 0)",
     "r.startsWith(string([0 - 2, 0].filter(e, p)[0 + n]))",
+    "p || y == 'no'",
+    "p || y + 'x' == r",
+    "[n, n].filter(e, p)[0 - 2] in [n]",
+    "[[n].filter(e, p), [n]][0].size() == 0 && q",
+    "{r: n}.filter(k, p).size() == 0 || [q].filter(e, e)[n]",
+    "cel.bind(dyn, 1, y == 'no' || p)",
+    "cel.bind(k, n, k + 1) > 0 || p",
+    "cel.block([n], cel.index(0) + 1) > 0 || p",
+    "size([r, r]) + size(r) + int('1') > n && q",
 };
 
-/// Cases that meet the limit of `partialEvaluate`: under some assignments the
-/// residual does not compile.
-const untyped_residual_cases = [_][]const u8{
-    "p && y",
-    "!y || p",
-    "r.startsWith(string([0 - 2, 0].filter(e, p)[0 + n]))",
-};
 
 fn equivalenceEnvironment() !env.Env {
     const Receivers = struct {
@@ -1254,12 +1479,9 @@ test "a residual decides as the original under every assignment of the unknowns"
     defer environment.deinit();
 
     for (equivalence_cases) |expr| {
+        errdefer std.debug.print("expression: {s}\n", .{expr});
         var program = try checker.compile(allocator, &environment, expr);
         defer program.deinit();
-        const limited = for (untyped_residual_cases) |case| {
-            if (std.mem.eql(u8, case, expr)) break true;
-        } else false;
-        var met_limit = false;
         for (Assignment.all()) |assignment| {
             for (1..1 << Assignment.variables.len) |unknown| {
                 errdefer std.debug.print("expression: {s}, unknown mask: {d}, {any}\n", .{ expr, unknown, assignment });
@@ -1280,19 +1502,13 @@ test "a residual decides as the original under every assignment of the unknowns"
                 defer partial_result.deinit();
                 errdefer std.debug.print("residual: {s}\n", .{partial_result.residual});
 
-                var residual = checker.compile(allocator, &environment, partial_result.residual) catch |err| {
-                    if (!limited) return err;
-                    met_limit = true;
-                    continue;
-                };
+                var residual = try checker.compile(allocator, &environment, partial_result.residual);
                 defer residual.deinit();
                 var got = Outcome.of(&residual, &full);
                 defer got.deinit();
                 try want.expectEqual(got);
             }
         }
-        errdefer std.debug.print("expression: {s}\n", .{expr});
-        try std.testing.expectEqual(limited, met_limit);
     }
 }
 
@@ -1359,6 +1575,61 @@ test "a comprehension body keeps the values that differ between iterations" {
         "!roles.exists(r, r == 'contractor' && restricted)",
         "![\"eng\", \"contractor\"].exists(r, r == \"contractor\" && restricted)",
     );
+}
+
+test "a literal whose type the tree does not show is written as dyn" {
+    const Pick = struct {
+        fn ofString(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return .{ .bool = false };
+        }
+        fn ofInt(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return .{ .bool = true };
+        }
+        fn join(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return .{ .bool = true };
+        }
+    };
+    var environment = try equivalenceEnvironment();
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    _ = try environment.addFunction("pick", false, &.{b.string_type}, b.bool_type, Pick.ofString);
+    _ = try environment.addFunction("pick", false, &.{b.int_type}, b.bool_type, Pick.ofInt);
+    _ = try environment.addFunction("@op_add", false, &.{ b.string_type, b.int_type }, b.bool_type, Pick.join);
+    _ = try environment.addFunction("@op_add", false, &.{ b.string_type, b.bool_type }, b.bool_type, Pick.join);
+    _ = try environment.addFunction("pair", false, &.{ b.string_type, b.bool_type }, b.bool_type, Pick.ofString);
+    _ = try environment.addFunction("pair", false, &.{ b.int_type, b.bool_type }, b.bool_type, Pick.ofInt);
+    var activation = eval.Activation.init(std.testing.allocator);
+    defer activation.deinit();
+    try activation.put("p", .{ .bool = false });
+    try activation.put("n", .{ .int = 3 });
+    try activation.putString("r", "a");
+    try activation.putString("y", "no");
+    try activation.addUnknownVariable("q");
+
+    for ([_][2][]const u8{
+        .{ "[y == 'x', y, q]", "[false, dyn(\"no\"), q]" },
+        .{ "[[n].filter(e, p).size(), q]", "[0, q]" },
+        .{ "[[n].filter(e, p), q]", "[dyn([]), q]" },
+        // The overload that the checker resolved stays the one it resolves.
+        .{ "[pick(n), r + n, q]", "[true, true, q]" },
+        .{ "[n + 0, pick(q ? 1 : n)]", "[3, pick(q ? 1 : n)]" },
+        .{ "[cel.bind(k, n, k), pick(q ? 1 : n)]", "[3, pick(q ? 1 : n)]" },
+        .{ "cel.bind(k, n, [pick(k), k + 1, q])", "cel.bind(k, 3, [true, 4, q])" },
+        .{ "cel.bind(dyn, 1, [y, q])", "cel.bind(dyn, 1, [dyn(\"no\"), q])" },
+        .{ "[[n].filter(e, p), {r: n}.filter(k, p), size(r), q]", "[dyn([]), dyn([]), 1, q]" },
+        // A dyn argument resolves as the original did, and a shown type keeps
+        // its overload and its custom operator.
+        .{ "pair(y, q)", "pair(dyn(\"no\"), q)" },
+        .{ "pair(n, q)", "pair(3, q)" },
+        .{ "pair(size(r), q)", "pair(1, q)" },
+        .{ "r + q", "\"a\" + q" },
+        .{ "y + q", "dyn(\"no\") + q" },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case[0]});
+        try expectResidual(&environment, &activation, case[0], case[1]);
+        var program = try checker.compile(std.testing.allocator, &environment, case[1]);
+        program.deinit();
+    }
 }
 
 test "a value without a literal form stays an expression" {
