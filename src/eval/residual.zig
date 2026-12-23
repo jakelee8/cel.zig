@@ -45,6 +45,11 @@ pub fn residualize(
     return writer.buffer.toOwnedSlice(allocator);
 }
 
+/// Evaluates what the activation knows and writes the rest as an expression.
+///
+/// Limit: a known value is written as a literal of its own type. Where it
+/// replaces an expression whose static type is `dyn`, or an empty list whose
+/// element type the context set, the residual can fail to compile.
 pub fn partialEvaluate(
     allocator: std.mem.Allocator,
     program: *const compiler_program.Program,
@@ -116,7 +121,9 @@ fn overrideNode(
                     return writeAlone(ctx, writer, binary.left, parent_prec, pos);
                 }
             },
-            .in_set => if (ctx.program.operator_resolution.items[@intFromEnum(index)] == null and knownEmptyList(ctx.state, binary.right)) {
+            .in_set => if (ctx.program.operator_resolution.items[@intFromEnum(index)] == null and knownEmptyList(ctx.state, binary.right) and
+                try static_bool.cannotFail(writer.allocator, ctx.program, ctx.bindings, binary.left))
+            {
                 try writer.buffer.appendSlice(writer.allocator, "false");
                 return true;
             },
@@ -1155,6 +1162,22 @@ const equivalence_cases = [_][]const u8{
     "optional.of(n).optMap(v, v - (0 - n)).value() > 0 || p",
     "p || 1 / (n - n) > 0",
     "[r, 'é\\n'].exists(e, e == 'é\\n') && q",
+    // `users` holds no 'b', so these fail for half of the assignments.
+    "!(users[r] in [])",
+    "!(users[r] in [true].filter(e, false))",
+    "cel.bind(v, users[r], q)",
+    "cel.bind(v, users[r], q) && p",
+    "cel.block([users[r]], q)",
+    "cel.block([users[r], cel.index(0)], n > 0)",
+    "r.startsWith(string([0 - 2, 0].filter(e, p)[0 + n]))",
+};
+
+/// Cases that meet the limit of `partialEvaluate`: under some assignments the
+/// residual does not compile.
+const untyped_residual_cases = [_][]const u8{
+    "p && y",
+    "!y || p",
+    "r.startsWith(string([0 - 2, 0].filter(e, p)[0 + n]))",
 };
 
 fn equivalenceEnvironment() !env.Env {
@@ -1174,6 +1197,12 @@ fn equivalenceEnvironment() !env.Env {
     try environment.addVarTyped("r", b.string_type);
     try environment.addVarTyped("n", b.int_type);
     try environment.addVarTyped("y", b.dyn_type);
+    var users = [_]value.MapEntry{.{ .key = .{ .string = @constCast("a") }, .value = .{ .bool = true } }};
+    try environment.addConst(
+        "users",
+        try environment.types.mapOf(b.string_type, b.bool_type),
+        try (value.Value{ .map = .fromOwnedSlice(&users) }).clone(std.testing.allocator),
+    );
     _ = try environment.addFunction("abs", true, &.{b.int_type}, b.int_type, Receivers.abs);
     _ = try environment.addFunction("plus", true, &.{ b.int_type, b.int_type }, b.int_type, Receivers.plus);
     return environment;
@@ -1227,11 +1256,12 @@ test "a residual decides as the original under every assignment of the unknowns"
     for (equivalence_cases) |expr| {
         var program = try checker.compile(allocator, &environment, expr);
         defer program.deinit();
+        const limited = for (untyped_residual_cases) |case| {
+            if (std.mem.eql(u8, case, expr)) break true;
+        } else false;
+        var met_limit = false;
         for (Assignment.all()) |assignment| {
             for (1..1 << Assignment.variables.len) |unknown| {
-                // A known `y` that is no bool becomes a literal of that type,
-                // which the checker then rejects as an operand.
-                if (assignment.y != .bool and unknown & (1 << 4) == 0) continue;
                 errdefer std.debug.print("expression: {s}, unknown mask: {d}, {any}\n", .{ expr, unknown, assignment });
                 var full = eval.Activation.init(allocator);
                 defer full.deinit();
@@ -1250,13 +1280,19 @@ test "a residual decides as the original under every assignment of the unknowns"
                 defer partial_result.deinit();
                 errdefer std.debug.print("residual: {s}\n", .{partial_result.residual});
 
-                var residual = try checker.compile(allocator, &environment, partial_result.residual);
+                var residual = checker.compile(allocator, &environment, partial_result.residual) catch |err| {
+                    if (!limited) return err;
+                    met_limit = true;
+                    continue;
+                };
                 defer residual.deinit();
                 var got = Outcome.of(&residual, &full);
                 defer got.deinit();
                 try want.expectEqual(got);
             }
         }
+        errdefer std.debug.print("expression: {s}\n", .{expr});
+        try std.testing.expectEqual(limited, met_limit);
     }
 }
 

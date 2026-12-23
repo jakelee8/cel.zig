@@ -33,7 +33,13 @@ pub const HostValueVTable = struct {
     clone: *const fn (allocator: std.mem.Allocator, ptr: *const anyopaque) std.mem.Allocator.Error!*anyopaque,
     deinit: *const fn (allocator: std.mem.Allocator, ptr: *anyopaque) void,
     eql: *const fn (lhs: *const anyopaque, rhs: *const anyopaque) bool,
-    getField: ?*const fn (allocator: std.mem.Allocator, ptr: *const anyopaque, field: []const u8) RuntimeError!?Value = null,
+    /// A getter that cannot allocate returns `OutOfMemory`, which the
+    /// evaluator passes on. Every `RuntimeError` reads as `NoSuchField`.
+    getField: ?*const fn (
+        allocator: std.mem.Allocator,
+        ptr: *const anyopaque,
+        field: []const u8,
+    ) (RuntimeError || std.mem.Allocator.Error)!?Value = null,
 };
 
 pub const HostValue = struct {

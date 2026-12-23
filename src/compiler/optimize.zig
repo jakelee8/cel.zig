@@ -105,7 +105,7 @@ fn destroyPrepared(program: *Program, i: usize) void {
 /// - Logical short-circuit: `true || x` -> `true`, `false && x` -> `false`
 /// - Identity elimination: `true && x` -> `x`, `false || x` -> `x`
 /// - Dead branch elimination: `true ? a : b` -> `a`, `false ? a : b` -> `b`
-/// - `x in []` -> `false` (empty-list membership always false)
+/// - `x in []` -> `false`, for an `x` that cannot fail
 /// - Aggregate literal propagation: `[1,2,3].size()` -> `3`
 /// - Field access on literal maps/messages: `{"a":1}.a` -> `1`
 pub fn constantFolding(
@@ -182,8 +182,11 @@ fn foldNode(
                 return tryEvalAndReplace(allocator, program, index, changed);
             }
 
-            // `x in []` is always false regardless of x.
-            if (b.op == .in_set and program.operator_resolution.items[@intFromEnum(index)] == null and isEmptyAggregate(program, b.right)) {
+            // `x in []` is false for every x, so only an x that can fail
+            // keeps the operator.
+            if (b.op == .in_set and program.operator_resolution.items[@intFromEnum(index)] == null and
+                isEmptyAggregate(program, b.right) and try static_bool.cannotFail(allocator, program, bindings, b.left))
+            {
                 replaceWithLiteral(program, index, .{ .literal_bool = false });
                 changed.* = true;
                 return true;
@@ -460,7 +463,6 @@ fn isEmptyAggregate(program: *const Program, index: ast.Index) bool {
         else => false,
     };
 }
-
 
 /// Try to evaluate a sub-expression rooted at `index` and replace the node
 /// with the resulting literal. Returns true on success.
@@ -978,7 +980,6 @@ test "comprehension folding on literal iterables" {
     try expectFolded(&environment, "[1, 2].map(x, x * 2).size()", 2, null, null, null, null);
 }
 
-
 fn optimized(environment: *Env, expr: []const u8, passes: []const OptimizationPass) !Program {
     var program = try compile_mod.compile(testing.allocator, environment, expr);
     errdefer program.deinit();
@@ -1049,6 +1050,8 @@ test "a rewrite keeps the bool check and the resolutions of the node it keeps" {
         "true && (true ? name + 1 : name) == 'admin1'",
         "1 == 2 || claim == 'no'",
         "claim in []",
+        "!((1 / 0) in [])",
+        "!({'a': 1}[claim] in [])",
     }) |expr| try expectSameOutcome(&environment, &activation, expr, &.{constantFolding});
 
     // The kept operand is statically bool, so the operator goes away.

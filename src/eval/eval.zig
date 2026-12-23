@@ -730,12 +730,7 @@ const Evaluator = struct {
     }
 
     fn evalHasMacro(self: *Evaluator, args_range: ast.Range) env.EvalError!value.Value {
-        const arg_index = self.program.ast.expr_ranges.items[args_range.start];
-        switch (self.program.ast.node(arg_index).data) {
-            .select, .index => {},
-            else => return value.RuntimeError.NoMatchingOverload,
-        }
-        return self.evalPresenceValue(arg_index);
+        return self.evalPresenceValue(self.program.ast.expr_ranges.items[args_range.start]);
     }
 
     fn evalBindMacro(self: *Evaluator, args_range: ast.Range) env.EvalError!value.Value {
@@ -745,8 +740,29 @@ const Evaluator = struct {
         };
         const binding_expr = self.program.ast.expr_ranges.items[args_range.start + 1];
         const body_expr = self.program.ast.expr_ranges.items[args_range.start + 2];
-        const binding_value = try self.evalNode(binding_expr);
-        return self.withBinding(binding_id, binding_value, body_expr);
+        var bound = try self.evalNode(binding_expr);
+        var pending_unknown: ?value.Value = null;
+        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
+        mergePendingUnknown(self.allocator, &pending_unknown, bound) catch |err| {
+            bound.deinit(self.allocator);
+            return err;
+        };
+        return self.orPendingUnknown(&pending_unknown, try self.withBinding(binding_id, bound, body_expr));
+    }
+
+    /// `cel.bind` and `cel.block` evaluate their bindings whether or not the
+    /// body reads them, so an unknown binding, which can still turn into an
+    /// error, makes the macro unknown.
+    fn orPendingUnknown(
+        self: *Evaluator,
+        pending: *?value.Value,
+        result: value.Value,
+    ) env.EvalError!value.Value {
+        if (pending.* == null) return result;
+        var owned = result;
+        defer owned.deinit(self.allocator);
+        try mergePendingUnknown(self.allocator, pending, owned);
+        return takeValue(pending).?;
     }
 
     fn evalBlockMacro(self: *Evaluator, args_range: ast.Range) env.EvalError!value.Value {
@@ -765,15 +781,22 @@ const Evaluator = struct {
         const mark = self.local_bindings.items.len;
         defer while (self.local_bindings.items.len > mark) self.popBinding();
 
+        var pending_unknown: ?value.Value = null;
+        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
         for (0..bindings_range.len) |i| {
             const item = self.program.ast.list_items.items[bindings_range.start + i];
+            var bound = try self.evalNode(item.value);
+            mergePendingUnknown(self.allocator, &pending_unknown, bound) catch |err| {
+                bound.deinit(self.allocator);
+                return err;
+            };
             try self.pushBinding(.{ .block_index = .{
                 .depth = depth,
                 .index = @intCast(i),
-            } }, try self.evalNode(item.value));
+            } }, bound);
         }
 
-        return self.evalNode(body_index);
+        return self.orPendingUnknown(&pending_unknown, try self.evalNode(body_index));
     }
 
     fn evalReceiverMacro(
@@ -1226,7 +1249,10 @@ const Evaluator = struct {
             },
             .host => |host| {
                 if (host.vtable.getField) |getter| {
-                    const result = getter(self.allocator, host.ptr, field_name) catch return value.RuntimeError.NoSuchField;
+                    const result = getter(self.allocator, host.ptr, field_name) catch |err| {
+                        if (env.isResourceError(err)) return err;
+                        return value.RuntimeError.NoSuchField;
+                    };
                     if (result) |val| return val;
                     return switch (mode) {
                         .presence => null,
@@ -1312,15 +1338,7 @@ const Evaluator = struct {
                 defer if (maybe) |*found| found.deinit(self.allocator);
                 break :blk .{ .bool = maybe != null };
             },
-            else => blk: {
-                var evaluated = try self.evalNode(index);
-                if (evaluated == .unknown) break :blk evaluated;
-                defer evaluated.deinit(self.allocator);
-                break :blk switch (evaluated) {
-                    .optional => |optional| .{ .bool = optional.value != null },
-                    else => .{ .bool = true },
-                };
-            },
+            else => value.RuntimeError.NoMatchingOverload,
         };
     }
 
@@ -4079,8 +4097,12 @@ pub const Corpus = struct {
         fn eql(_: *const anyopaque, _: *const anyopaque) bool {
             return true;
         }
-        fn getField(allocator: std.mem.Allocator, _: *const anyopaque, field: []const u8) value.RuntimeError!?value.Value {
-            _ = allocator;
+        fn getField(
+            allocator: std.mem.Allocator,
+            _: *const anyopaque,
+            field: []const u8,
+        ) (value.RuntimeError || std.mem.Allocator.Error)!?value.Value {
+            if (std.mem.eql(u8, field, "name")) return try value.string(allocator, "host");
             return if (std.mem.eql(u8, field, "size")) .{ .int = 1 } else null;
         }
         const vtable: value.HostValueVTable = .{
@@ -4115,6 +4137,7 @@ pub const Corpus = struct {
         "[l[x], n['k'][s], n[s], optional.of(m)[s].hasValue()]",
         "[a.b.c, a.b.c + s, int, Account, type(1)]",
         "[s.size(), size(l), mark(s), h.size, has(dyn(h).size), dyn(h) == h]",
+        "dyn(h).name == s || true",
         "[Color(1), Color('RED'), Color.RED]",
         "cel.bind(v, l, v + v)",
         "cel.block([s, [cel.index(0)]], cel.index(1) + [cel.index(0)])",

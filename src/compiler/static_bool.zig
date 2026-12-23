@@ -191,6 +191,33 @@ pub fn macroOf(program: *const Program, index: ast.Index) ?program_mod.MacroCall
     };
 }
 
+/// Whether evaluating the node gives no error, so that a rewrite may leave it
+/// out. False when the tree does not show it.
+pub fn cannotFail(
+    allocator: std.mem.Allocator,
+    program: *const Program,
+    bindings: *const Bindings,
+    index: ast.Index,
+) std.mem.Allocator.Error!bool {
+    return switch (program.ast.node(index).data) {
+        .literal_int,
+        .literal_uint,
+        .literal_double,
+        .literal_string,
+        .literal_bytes,
+        .literal_bool,
+        .literal_null,
+        => true,
+        .ident => |name_ref| {
+            if (bindings.binds(index)) return true;
+            if (name_ref.segments.len != 1) return false;
+            const id = program.ast.name_segments.items[name_ref.segments.start];
+            return try program.env.lookupVarScoped(allocator, program.ast.strings.get(id), name_ref.absolute) != null;
+        },
+        else => false,
+    };
+}
+
 /// Whether every value of the node is a bool or an error, so that dropping the
 /// bool check of `&&` or `||` around it changes nothing. False when the tree
 /// does not show it.
