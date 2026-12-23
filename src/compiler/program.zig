@@ -69,12 +69,30 @@ pub const Program = struct {
     call_resolution: std.ArrayListUnmanaged(CallResolution) = .empty,
     operator_resolution: std.ArrayListUnmanaged(?env.ResolutionRef) = .empty,
     result_type: types.TypeRef,
+    /// The static type of each node, read through `nodeType`. A rewrite of a
+    /// node moves or keeps it with the node.
+    node_types: []types.TypeRef = &.{},
+    /// Holds the node types that the compile derived and `env` does not have.
+    type_overlay: ?types.TypeProvider = null,
     /// Precompiled data for dynamic function calls, indexed by AST node.
     /// Populated by the precompileArguments optimizer pass. null means no
     /// precompiled data for that node.
     prepared: std.ArrayListUnmanaged(?env.PreparedContext) = .empty,
 
+    /// The static type of the node at `index`, `dyn` where the compile knows
+    /// none. It may only exist for this program: read it with `typeSpec`, not
+    /// with `env.types`.
+    pub fn nodeType(self: *const Program, index: ast.Index) types.TypeRef {
+        return self.node_types[@intFromEnum(index)];
+    }
+
+    pub fn typeSpec(self: *const Program, ref: types.TypeRef) types.TypeSpec {
+        return if (self.type_overlay) |*overlay| overlay.spec(ref) else self.env.types.spec(ref);
+    }
+
     pub fn deinit(self: *Program) void {
+        self.analysis_allocator.free(self.node_types);
+        if (self.type_overlay) |*overlay| overlay.deinit();
         for (self.prepared.items) |maybe| {
             if (maybe) |ctx| ctx.destroy(self.analysis_allocator, ctx.ptr);
         }

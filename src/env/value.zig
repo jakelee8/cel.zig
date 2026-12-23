@@ -33,7 +33,13 @@ pub const HostValueVTable = struct {
     clone: *const fn (allocator: std.mem.Allocator, ptr: *const anyopaque) std.mem.Allocator.Error!*anyopaque,
     deinit: *const fn (allocator: std.mem.Allocator, ptr: *anyopaque) void,
     eql: *const fn (lhs: *const anyopaque, rhs: *const anyopaque) bool,
-    getField: ?*const fn (allocator: std.mem.Allocator, ptr: *const anyopaque, field: []const u8) RuntimeError!?Value = null,
+    /// A getter that cannot allocate returns `OutOfMemory`, which the
+    /// evaluator passes on. Every `RuntimeError` reads as `NoSuchField`.
+    getField: ?*const fn (
+        allocator: std.mem.Allocator,
+        ptr: *const anyopaque,
+        field: []const u8,
+    ) (RuntimeError || std.mem.Allocator.Error)!?Value = null,
 };
 
 pub const HostValue = struct {
@@ -147,6 +153,29 @@ pub const Value = union(enum) {
     }
 
     pub fn clone(self: Value, allocator: std.mem.Allocator) !Value {
+        return self.cloneBody(false, allocator, {});
+    }
+
+    /// `clone` that returns `Overflow` for a value with more than `max_depth`
+    /// nested lists, maps, messages and optionals.
+    pub fn cloneBounded(
+        self: Value,
+        allocator: std.mem.Allocator,
+        max_depth: u32,
+    ) (std.mem.Allocator.Error || error{Overflow})!Value {
+        return self.cloneBody(true, allocator, max_depth);
+    }
+
+    fn cloneBody(
+        self: Value,
+        comptime bounded: bool,
+        allocator: std.mem.Allocator,
+        remaining: if (bounded) u32 else void,
+    ) (if (bounded) std.mem.Allocator.Error || error{Overflow} else std.mem.Allocator.Error)!Value {
+        const inside = if (bounded) switch (self) {
+            .optional, .list, .map, .message => if (remaining == 0) return error.Overflow else remaining - 1,
+            else => remaining,
+        } else {};
         return switch (self) {
             .int, .uint, .double, .bool, .timestamp, .duration, .null => self,
             .string => |text| .{ .string = try allocator.dupe(u8, text) },
@@ -164,7 +193,7 @@ pub const Value = union(enum) {
                 if (opt.value == null) break :blk optionalNone();
                 const inner = try allocator.create(Value);
                 errdefer allocator.destroy(inner);
-                inner.* = try opt.value.?.*.clone(allocator);
+                inner.* = try opt.value.?.*.cloneBody(bounded, allocator, inside);
                 break :blk .{ .optional = .{ .value = inner } };
             },
             .type_name => |name| .{ .type_name = try allocator.dupe(u8, name) },
@@ -179,7 +208,7 @@ pub const Value = union(enum) {
                     out.appendSliceAssumeCapacity(items.items);
                 } else {
                     for (items.items) |item| {
-                        out.appendAssumeCapacity(try item.clone(allocator));
+                        out.appendAssumeCapacity(try item.cloneBody(bounded, allocator, inside));
                     }
                 }
                 break :blk .{ .list = out };
@@ -198,9 +227,11 @@ pub const Value = union(enum) {
                     out.appendSliceAssumeCapacity(entries.items);
                 } else {
                     for (entries.items) |entry| {
+                        var key = try entry.key.cloneBody(bounded, allocator, inside);
+                        errdefer key.deinit(allocator);
                         out.appendAssumeCapacity(.{
-                            .key = try entry.key.clone(allocator),
-                            .value = try entry.value.clone(allocator),
+                            .key = key,
+                            .value = try entry.value.cloneBody(bounded, allocator, inside),
                         });
                     }
                 }
@@ -220,9 +251,11 @@ pub const Value = union(enum) {
                 }
                 try out.fields.ensureTotalCapacity(allocator, msg.fields.items.len);
                 for (msg.fields.items) |field| {
+                    const name = try allocator.dupe(u8, field.name);
+                    errdefer allocator.free(name);
                     out.fields.appendAssumeCapacity(.{
-                        .name = try allocator.dupe(u8, field.name),
-                        .value = try field.value.clone(allocator),
+                        .name = name,
+                        .value = try field.value.cloneBody(bounded, allocator, inside),
                     });
                 }
                 break :blk .{ .message = out };
@@ -732,4 +765,29 @@ test "typeName returns correct names" {
     try std.testing.expectEqualStrings("null_type", null_val.typeName());
     try std.testing.expectEqualStrings("list", (Value{ .list = .empty }).typeName());
     try std.testing.expectEqualStrings("map", (Value{ .map = .empty }).typeName());
+}
+
+test "a failed clone of a map or message leaves nothing behind" {
+    const cloneAndFree = @import("../util/alloc_check.zig").cloneAndFree;
+    var entries = [_]MapEntry{.{ .key = .{ .string = @constCast("k") }, .value = .{ .string = @constCast("v") } }};
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneAndFree, .{Value{ .map = .fromOwnedSlice(&entries) }});
+    var fields = [_]MessageField{.{ .name = @constCast("f"), .value = .{ .string = @constCast("v") } }};
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneAndFree, .{Value{ .message = .{
+        .name = @constCast("M"),
+        .fields = .fromOwnedSlice(&fields),
+    } }});
+}
+
+test "cloneBounded counts nested containers and clone does not" {
+    const allocator = std.testing.allocator;
+    var items = [_]Value{.{ .int = 1 }};
+    // An optional around a list: two containers.
+    var inner: Value = .{ .list = .fromOwnedSlice(&items) };
+    const nested: Value = .{ .optional = .{ .value = &inner } };
+
+    try std.testing.expectError(error.Overflow, nested.cloneBounded(allocator, 1));
+    var bounded = try nested.cloneBounded(allocator, 2);
+    bounded.deinit(allocator);
+    var unbounded = try nested.clone(allocator);
+    unbounded.deinit(allocator);
 }

@@ -91,7 +91,9 @@ pub const AttributePattern = struct {
     }
 
     pub fn qualString(self: *AttributePattern, allocator: std.mem.Allocator, value: []const u8) !void {
-        try self.qualifiers.append(allocator, .{ .string = try allocator.dupe(u8, value) });
+        const text = try allocator.dupe(u8, value);
+        errdefer allocator.free(text);
+        try self.qualifiers.append(allocator, .{ .string = text });
     }
 
     pub fn qualInt(self: *AttributePattern, allocator: std.mem.Allocator, value: i64) !void {
@@ -145,7 +147,9 @@ pub const AttributeTrail = struct {
     }
 
     pub fn append(self: *AttributeTrail, allocator: std.mem.Allocator, qualifier: Qualifier) !void {
-        try self.qualifiers.append(allocator, try qualifier.clone(allocator));
+        var owned = try qualifier.clone(allocator);
+        errdefer owned.deinit(allocator);
+        try self.qualifiers.append(allocator, owned);
     }
 
     pub fn eql(a: *const AttributeTrail, b: *const AttributeTrail) bool {
@@ -200,7 +204,9 @@ pub const UnknownSet = struct {
 
     pub fn merge(self: *UnknownSet, allocator: std.mem.Allocator, other: *const UnknownSet) !void {
         for (other.causes.items) |cause| {
-            try self.add(allocator, cause.expr_id, try cause.trail.clone(allocator));
+            var trail = try cause.trail.clone(allocator);
+            errdefer trail.deinit(allocator);
+            try self.add(allocator, cause.expr_id, trail);
         }
     }
 

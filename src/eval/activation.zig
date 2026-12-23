@@ -66,7 +66,9 @@ pub const Activation = struct {
     }
 
     pub fn addUnknownPattern(self: *Activation, pattern: *const partial.AttributePattern) !void {
-        try self.unknown_patterns.append(self.allocator, try pattern.clone(self.allocator));
+        var owned = try pattern.clone(self.allocator);
+        errdefer owned.deinit(self.allocator);
+        try self.unknown_patterns.append(self.allocator, owned);
     }
 
     pub fn addUnknownVariable(self: *Activation, name: []const u8) !void {

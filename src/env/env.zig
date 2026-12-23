@@ -11,6 +11,15 @@ pub const EvalError = std.mem.Allocator.Error || value.RuntimeError || error{
     DeadlineExceeded,
 };
 
+/// Whether `err` says that the host could not compute, not that the expression
+/// is wrong. Such an error never becomes a value or a CEL error.
+pub fn isResourceError(err: anyerror) bool {
+    return switch (err) {
+        error.OutOfMemory, error.CostBudgetExceeded, error.DeadlineExceeded => true,
+        else => false,
+    };
+}
+
 pub const FunctionImpl = *const fn (
     allocator: std.mem.Allocator,
     args: []const value.Value,
