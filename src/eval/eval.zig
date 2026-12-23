@@ -3965,6 +3965,44 @@ test "each link of an index chain is a node of the evaluation" {
     try std.testing.expect(unknown == .unknown);
 }
 
+test "a chain over an unknown root gives an error of its indexes before the root" {
+    const allocator = std.testing.allocator;
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    const map = try environment.types.mapOf(b.string_type, b.dyn_type);
+    try environment.addVarTyped("m", map);
+    try environment.addVarTyped("i", b.string_type);
+    try environment.addVarTyped("a", map);
+    try environment.addVarTyped("a.b", b.int_type);
+
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+    try activation.put("a.b", .{ .int = 1 });
+    try activation.addUnknownVariable("m");
+    try activation.addUnknownVariable("i");
+    try activation.addUnknownVariable("a");
+
+    for ([_]struct { source: []const u8, err: ?env.EvalError }{
+        .{ .source = "m[i][1/0]", .err = null },
+        // The indexes of a named root are evaluated to match the patterns.
+        .{ .source = "m['a'][1/0]", .err = value.RuntimeError.DivisionByZero },
+        // The select is matched as `a` with a field before it is a name.
+        .{ .source = "a.b", .err = null },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case.source});
+        var program = try checker.compile(allocator, &environment, case.source);
+        defer program.deinit();
+        if (case.err) |err| {
+            try std.testing.expectError(err, eval(allocator, &program, &activation));
+            continue;
+        }
+        var result = try eval(allocator, &program, &activation);
+        defer result.deinit(allocator);
+        try std.testing.expect(result == .unknown);
+    }
+}
+
 test "partial evaluation frees an index target on every exit" {
     var environment = try env.Env.initDefault(std.testing.allocator);
     defer environment.deinit();

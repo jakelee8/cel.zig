@@ -318,6 +318,25 @@ pub const Env = struct {
         return self.variables.get(name) orelse if (self.parent) |parent| parent.lookupVar(name) else null;
     }
 
+    /// Whether a variable or a constant is named `prefix.something`, in any
+    /// container.
+    pub fn declaresMember(self: *const Env, prefix: []const u8) bool {
+        var variables = self.variables.keyIterator();
+        while (variables.next()) |name| if (isMemberName(name.*, prefix)) return true;
+        var constants = self.constants.keyIterator();
+        while (constants.next()) |name| if (isMemberName(name.*, prefix)) return true;
+        return if (self.parent) |parent| parent.declaresMember(prefix) else false;
+    }
+
+    fn isMemberName(name: []const u8, prefix: []const u8) bool {
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, name, from, prefix)) |at| : (from = at + 1) {
+            const end = at + prefix.len;
+            if ((at == 0 or name[at - 1] == '.') and end < name.len and name[end] == '.') return true;
+        }
+        return false;
+    }
+
     pub fn addConst(self: *Env, name: []const u8, ty: types.TypeRef, constant: value.Value) !void {
         const owned = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(owned);

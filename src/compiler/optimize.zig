@@ -214,7 +214,9 @@ fn foldNode(
                     const kept = if (cond_node.data.literal_bool) c.then_expr else c.else_expr;
                     // A branch of another type would let the unparsed text
                     // resolve a function around it differently.
-                    if (program.nodeType(kept) == program.nodeType(index)) {
+                    if (program.nodeType(kept) == program.nodeType(index) and
+                        !try static_bool.startsDeclaredName(allocator, program, bindings, kept))
+                    {
                         replaceWithNode(program, bindings, index, kept);
                         changed.* = true;
                         return isLiteral(program.ast.node(index).tag());

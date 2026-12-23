@@ -197,6 +197,7 @@ fn overrideNode(
         .conditional => |conditional| {
             if (knownBool(ctx.state, conditional.condition)) |known| {
                 const branch = if (known) conditional.then_expr else conditional.else_expr;
+                if (try static_bool.startsDeclaredName(writer.allocator, ctx.program, ctx.bindings, branch)) return false;
                 // The branch stands for the conditional only with its type.
                 const ty = ctx.program.nodeType(index);
                 if (ctx.program.nodeType(branch) == ty) {
@@ -1360,6 +1361,141 @@ test "a residual decides as the original under every assignment of the unknowns"
                 try want.expectEqual(got);
             }
         }
+    }
+}
+
+test "residuals of select and index chains decide as the original" {
+    const allocator = std.testing.allocator;
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    const map = try environment.types.mapOf(b.string_type, b.dyn_type);
+    try environment.addVarTyped("a", map);
+    try environment.addVarTyped("a.b", map);
+    try environment.addVarTyped("m", map);
+    try environment.addVarTyped("l", try environment.types.listOf(b.dyn_type));
+    try environment.addVarTyped("i", b.string_type);
+    try environment.addVarTyped("n", b.int_type);
+
+    // `{'a': {'a': 1}, 'b': [1], 'c': 'a'}` and values that hold it.
+    var one = [_]value.Value{.{ .int = 1 }};
+    var inner = [_]value.MapEntry{.{ .key = .{ .string = @constCast("a") }, .value = .{ .int = 1 } }};
+    var entries = [_]value.MapEntry{
+        .{ .key = .{ .string = @constCast("a") }, .value = .{ .map = .fromOwnedSlice(&inner) } },
+        .{ .key = .{ .string = @constCast("b") }, .value = .{ .list = .fromOwnedSlice(&one) } },
+        .{ .key = .{ .string = @constCast("c") }, .value = .{ .string = @constCast("a") } },
+    };
+    const nested: value.Value = .{ .map = .fromOwnedSlice(&entries) };
+    var items = [_]value.Value{ nested, .{ .string = @constCast("a") } };
+    const variables = [_]struct { []const u8, value.Value }{
+        .{ "a", nested },
+        .{ "a.b", nested },
+        .{ "m", nested },
+        .{ "l", .{ .list = .fromOwnedSlice(&items) } },
+        .{ "i", .{ .string = @constCast("a") } },
+        .{ "n", .{ .int = 0 } },
+    };
+
+    const roots = [_][]const u8{ "a", "m", "l", "a.b", "{'a': m}", "[m, a]", "optional.of(m)", "optional.none()", "dyn(m)", "(n == 0 ? a : m)" };
+    const links = [_][]const u8{
+        ".a",     ".b",    ".c",            ".?a",       ".?z",  "['a']", "['b']",    "[?'a']",     "[?'z']", "[0]",
+        "[n]",    "[i]",   "[?i]",          "[1/0]",     "[m]",  "[l]",   "[m['c']]", "[a[i]]",     "[l[0]]", "[string(1/0)]",
+        "[a.b.c]", "[m.c]",
+    };
+    var prng = std.Random.DefaultPrng.init(0);
+    const random = prng.random();
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(allocator);
+    var checked: usize = 0;
+    for (0..600) |_| {
+        source.clearRetainingCapacity();
+        const has = random.uintLessThan(u8, 4) == 0;
+        if (has) try source.appendSlice(allocator, "has(");
+        try source.appendSlice(allocator, roots[random.uintLessThan(usize, roots.len)]);
+        for (0..random.intRangeAtMost(usize, 1, 3)) |_| {
+            try source.appendSlice(allocator, links[random.uintLessThan(usize, links.len)]);
+        }
+        if (has) try source.appendSlice(allocator, ")");
+        errdefer std.debug.print("expression: {s}\n", .{source.items});
+        // The checker rejects a part of the generated chains.
+        var program = checker.compile(allocator, &environment, source.items) catch continue;
+        defer program.deinit();
+        checked += 1;
+
+        var full = eval.Activation.init(allocator);
+        defer full.deinit();
+        for (variables) |variable| try full.put(variable[0], variable[1]);
+        var want = Outcome.of(&program, &full);
+        defer want.deinit();
+
+        for (0..variables.len) |unknown| {
+            // An unknown pattern on the dotted name `a.b` does not apply to
+            // the expression `a.b`, which evaluates it as a select of `a`.
+            if (std.mem.eql(u8, variables[unknown][0], "a.b")) continue;
+            errdefer std.debug.print("unknown: {s}\n", .{variables[unknown][0]});
+            var partly = eval.Activation.init(allocator);
+            defer partly.deinit();
+            for (variables, 0..) |variable, i| {
+                if (i == unknown) {
+                    try partly.addUnknownVariable(variable[0]);
+                } else try partly.put(variable[0], variable[1]);
+            }
+            var partial_result = partialEvaluate(allocator, &program, &partly) catch |err| {
+                try want.expectEqual(.{ .err = err });
+                continue;
+            };
+            defer partial_result.deinit();
+            errdefer std.debug.print("residual: {s}\n", .{partial_result.residual});
+            var residual = try checker.compile(allocator, &environment, partial_result.residual);
+            defer residual.deinit();
+            var got = Outcome.of(&residual, &full);
+            defer got.deinit();
+            try want.expectEqual(got);
+        }
+    }
+    try std.testing.expect(checked > 200);
+}
+
+test "pruning a conditional does not form a declared name" {
+    const allocator = std.testing.allocator;
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    const map = try environment.types.mapOf(b.string_type, b.int_type);
+    try environment.addVarTyped("a", map);
+    try environment.addVarTyped("m", map);
+    try environment.addVarTyped("a.b", b.int_type);
+
+    var entries = [_]value.MapEntry{.{ .key = .{ .string = @constCast("b") }, .value = .{ .int = 1 } }};
+    var full = eval.Activation.init(allocator);
+    defer full.deinit();
+    try full.put("a", .{ .map = .fromOwnedSlice(&entries) });
+    try full.put("m", .{ .map = .fromOwnedSlice(&entries) });
+    try full.put("a.b", .{ .int = 2 });
+    var partly = eval.Activation.init(allocator);
+    defer partly.deinit();
+    try partly.addUnknownVariable("a");
+
+    for ([_][]const u8{ "(true ? a : m).b", "(false ? m : a).b" }) |source| {
+        var program = try checker.compile(allocator, &environment, source);
+        defer program.deinit();
+        var want = Outcome.of(&program, &full);
+        defer want.deinit();
+        try std.testing.expectEqual(1, want.value.int);
+
+        var optimized = try @import("../cel.zig").compileOptimized(allocator, &environment, source);
+        defer optimized.deinit();
+        var folded = Outcome.of(&optimized, &full);
+        defer folded.deinit();
+        try want.expectEqual(folded);
+
+        var partial_result = try partialEvaluate(allocator, &program, &partly);
+        defer partial_result.deinit();
+        var residual = try checker.compile(allocator, &environment, partial_result.residual);
+        defer residual.deinit();
+        var got = Outcome.of(&residual, &full);
+        defer got.deinit();
+        try want.expectEqual(got);
     }
 }
 
