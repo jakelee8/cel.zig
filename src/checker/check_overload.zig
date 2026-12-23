@@ -55,7 +55,7 @@ pub fn resolveStaticOverloadIn(comptime ErrorType: type, self: anytype, scope: *
         }
         const candidate_result = try instantiateType(ErrorType, self, overload.result, &instantiations);
 
-        const mark = self.type_mappings.items.len;
+        const mark = self.type_mappings.mark();
         var matched = true;
         for (candidate_params.items(), params) |expected, actual| {
             if (!(try self.isAssignableType(expected, actual))) {
@@ -64,7 +64,7 @@ pub fn resolveStaticOverloadIn(comptime ErrorType: type, self: anytype, scope: *
             }
         }
         if (!matched) {
-            self.type_mappings.items.len = mark;
+            self.type_mappings.rollback(mark);
             continue;
         }
 

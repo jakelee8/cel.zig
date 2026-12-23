@@ -175,6 +175,26 @@ pub fn build(b: *std.Build) void {
     const perf_step = b.step("perf", "Run perf harness");
     perf_step.dependOn(&b.addRunArtifact(perf_exe).step);
 
+    // The stack weights of the parser are of Debug frames, whatever
+    // `-Doptimize` says.
+    const stack_probe_exe = b.addExecutable(.{
+        .name = "cel-stack-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/stack_probe.zig"),
+            .target = target,
+            .optimize = .Debug,
+            .link_libc = true,
+        }),
+    });
+    stack_probe_exe.root_module.addImport("cel", b.createModule(.{
+        .root_source_file = b.path("src/cel.zig"),
+        .target = target,
+        .optimize = .Debug,
+        .link_libc = true,
+    }));
+    const stack_probe_step = b.step("stack-probe", "Measure the stack weight of each expression node kind");
+    stack_probe_step.dependOn(&b.addRunArtifact(stack_probe_exe).step);
+
     const example_step = b.step("example", "Run simple usage example");
     example_step.dependOn(&b.addRunArtifact(example_exe).step);
 
