@@ -7,6 +7,8 @@ const ast = @import("../parse/ast.zig");
 const eval_mod = @import("../eval/eval.zig");
 const program_mod = @import("program.zig");
 const strings = @import("../parse/string_table.zig");
+const types = @import("../env/types.zig");
+const value = @import("../env/value.zig");
 
 const Program = program_mod.Program;
 
@@ -18,9 +20,6 @@ pub const Bindings = struct {
     /// Nodes that read a name from outside their own subtree: a binding of
     /// an enclosing macro or, with `variables`, a declared variable.
     open: std.DynamicBitSetUnmanaged = .{},
-    /// The expression that gives the value of each identifier that
-    /// `cel.bind` binds and of each `cel.index` call.
-    sources: std.AutoHashMapUnmanaged(ast.Index, ast.Index) = .empty,
 
     /// `variables` also marks the reads of variables in `open`, which costs a
     /// lookup per name.
@@ -31,7 +30,6 @@ pub const Bindings = struct {
         self.open = try .initEmpty(allocator, program.ast.nodes.items.len);
         var walk: Walk = .{ .allocator = allocator, .program = program, .out = &self, .variables = variables };
         defer walk.names.deinit(allocator);
-        defer walk.blocks.deinit(allocator);
         defer walk.qualified.deinit(allocator);
         if (program.ast.root) |root| _ = try walk.node(root);
         return self;
@@ -40,7 +38,6 @@ pub const Bindings = struct {
     pub fn deinit(self: *Bindings, allocator: std.mem.Allocator) void {
         self.bound.deinit(allocator);
         self.open.deinit(allocator);
-        self.sources.deinit(allocator);
     }
 
     pub fn binds(self: *const Bindings, index: ast.Index) bool {
@@ -68,9 +65,7 @@ const Walk = struct {
     program: *const Program,
     out: *Bindings,
     variables: bool,
-    names: std.ArrayListUnmanaged(Name) = .empty,
-    /// The binding lists of the `cel.block` calls around the node.
-    blocks: std.ArrayListUnmanaged(ast.Range) = .empty,
+    names: std.ArrayListUnmanaged(strings.StringTable.Id) = .empty,
     qualified: std.ArrayListUnmanaged(u8) = .empty,
 
     fn node(self: *Walk, index: ast.Index) std.mem.Allocator.Error!usize {
@@ -128,10 +123,8 @@ const Walk = struct {
             var i = self.names.items.len;
             while (i > 0) {
                 i -= 1;
-                const name = self.names.items[i];
-                if (name.id == id) {
+                if (self.names.items[i] == id) {
                     self.out.bound.set(@backingInt(index));
-                    if (name.source) |source| try self.out.sources.put(self.allocator, index, source);
                     return i + 1;
                 }
             }
@@ -158,18 +151,8 @@ const Walk = struct {
         // position of the first argument that sees them.
         var names: usize = 0;
         var body: usize = 0;
-        const blocks_mark = self.blocks.items.len;
-        defer self.blocks.shrinkRetainingCapacity(blocks_mark);
-        switch (self.program.call_resolution.items[@backingInt(index)]) {
-            .block_index => |resolved| {
-                const list = self.blocks.items[resolved.depth];
-                try self.out.sources.put(self.allocator, index, tree.list_items.items[list.start + resolved.index].value);
-            },
-            else => {},
-        }
         if (macroOf(self.program, index)) |macro| switch (macro) {
-            .has => {},
-            .block => try self.blocks.append(self.allocator, tree.node(args[0]).data.list),
+            .has, .block => {},
             .bind => {
                 names = 1;
                 body = 2;
@@ -192,10 +175,7 @@ const Walk = struct {
             self.out.bound.set(@backingInt(arg));
             switch (tree.node(arg).data) {
                 .ident => |name_ref| if (name_ref.segments.len == 1) {
-                    try self.names.append(self.allocator, .{
-                        .id = tree.name_segments.items[name_ref.segments.start],
-                        .source = if (macroOf(self.program, index) == .bind) args[1] else null,
-                    });
+                    try self.names.append(self.allocator, tree.name_segments.items[name_ref.segments.start]);
                 },
                 else => {},
             }
@@ -205,16 +185,35 @@ const Walk = struct {
     }
 };
 
-const Name = struct {
-    id: strings.StringTable.Id,
-    source: ?ast.Index,
-};
-
 /// The macro that the call at `index` resolved to.
 pub fn macroOf(program: *const Program, index: ast.Index) ?program_mod.MacroCall {
     return switch (program.call_resolution.items[@backingInt(index)]) {
         .macro => |macro| macro,
         else => null,
+    };
+}
+
+/// Whether the checker gives a literal of `known` the type `spec`. False for a
+/// list, a map and an optional, whose type their elements decide, and for
+/// every type that no literal has, `dyn` among them.
+pub fn literalHasType(spec: types.TypeSpec, known: value.Value) bool {
+    return switch (spec) {
+        .null_type => known == .null,
+        .bool => known == .bool,
+        .int => known == .int,
+        .uint => known == .uint,
+        .double => known == .double,
+        .string => known == .string,
+        .bytes => known == .bytes,
+        .type_type => known == .type_name,
+        .message => |name| switch (known) {
+            .message => |message| std.mem.eql(u8, name, message.name),
+            .timestamp => std.mem.eql(u8, name, "google.protobuf.Timestamp"),
+            .duration => std.mem.eql(u8, name, "google.protobuf.Duration"),
+            else => false,
+        },
+        .enum_type => |name| known == .enum_value and std.mem.eql(u8, name, known.enum_value.type_name),
+        .dyn, .list, .map, .abstract, .wrapper, .host_scalar, .type_param => false,
     };
 }
 
@@ -248,6 +247,11 @@ pub fn cannotFail(
 /// Whether every value of the node is a bool or an error, so that dropping the
 /// bool check of `&&` or `||` around it changes nothing. False when the tree
 /// does not show it.
+///
+/// This is about values at run time. The node's static type does not answer
+/// it: a generic result such as
+/// `optional.ofNonZeroValue(false).orValue(claim)` has the type bool and can
+/// give the string that a `dyn` claim holds.
 pub fn isStaticBool(
     allocator: std.mem.Allocator,
     program: *const Program,

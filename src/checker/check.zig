@@ -114,6 +114,12 @@ fn compileParsedMode(
     try operator_resolutions.resize(analysis_allocator, tree.nodes.items.len);
     @memset(operator_resolutions.items, null);
 
+    // The static type of each node, `dyn` for one that is no expression of
+    // its own, such as the name that a macro binds.
+    const node_types = try analysis_allocator.alloc(types.TypeRef, tree.nodes.items.len);
+    errdefer analysis_allocator.free(node_types);
+    @memset(node_types, environment.types.builtins.dyn_type);
+
     const derived_type = switch (mode) {
         .checked => blk: {
             var typed_checker = Checker{
@@ -122,18 +128,17 @@ fn compileParsedMode(
                 .ast = &tree,
                 .resolutions = resolutions.items,
                 .operator_resolutions = operator_resolutions.items,
+                .node_types = node_types,
             };
             defer {
                 typed_checker.local_bindings.deinit(analysis_allocator);
                 typed_checker.type_mappings.deinit(analysis_allocator);
             }
             const raw_result = try typed_checker.check(tree.root.?);
+            try typed_checker.substituteNodeTypes();
             break :blk try typed_checker.substituteType(raw_result, true);
         },
         .unchecked => blk: {
-            const node_types = try analysis_allocator.alloc(types.TypeRef, tree.nodes.items.len);
-            defer analysis_allocator.free(node_types);
-            @memset(node_types, environment.types.builtins.dyn_type);
             var untyped = UncheckedCompiler{
                 .allocator = analysis_allocator,
                 .env = &view,
@@ -150,6 +155,12 @@ fn compileParsedMode(
         .enum_ctor => |*ty| ty.* = try environment.types.adopt(&overlay, ty.*),
         else => {},
     };
+    // The program keeps the overlay only when a node type lives in it.
+    const keeps_overlay = for (node_types) |ty| {
+        if (@intFromEnum(ty) >= overlay.parent_len) break true;
+    } else false;
+    const type_overlay = if (keeps_overlay) overlay else null;
+    if (keeps_overlay) overlay = environment.types.extend(analysis_allocator);
     return .{
         .env = environment,
         .ast = tree,
@@ -157,6 +168,8 @@ fn compileParsedMode(
         .call_resolution = resolutions,
         .operator_resolution = operator_resolutions,
         .result_type = result_type,
+        .node_types = node_types,
+        .type_overlay = type_overlay,
     };
 }
 
@@ -508,6 +521,7 @@ const Checker = struct {
     type_mappings: typing.TypeMappings = .{},
     free_type_var_counter: u32 = 0,
     block_depth: u32 = 0,
+    node_types: []types.TypeRef,
 
     const LocalBinding = struct {
         name: BindingRef,
@@ -522,7 +536,7 @@ const Checker = struct {
 
     pub fn check(self: *Checker, index: ast.Index) Error!types.TypeRef {
         const node = self.ast.node(index);
-        return switch (node.data) {
+        const ty = try switch (node.data) {
             .literal_int => self.env.types.builtins.int_type,
             .literal_uint => self.env.types.builtins.uint_type,
             .literal_double => self.env.types.builtins.double_type,
@@ -542,6 +556,24 @@ const Checker = struct {
             .receiver_call => |call| self.checkReceiverCall(index, call),
             .message => |msg| self.checkMessage(msg),
         };
+        self.node_types[@intFromEnum(index)] = ty;
+        return ty;
+    }
+
+    /// Replaces the type variables of the node types with what the whole
+    /// expression bound them to. A variable that nothing bound is `dyn`.
+    fn substituteNodeTypes(self: *Checker) Error!void {
+        var done: std.AutoHashMapUnmanaged(types.TypeRef, types.TypeRef) = .empty;
+        defer done.deinit(self.allocator);
+        for (self.node_types) |*ty| {
+            switch (self.env.types.spec(ty.*)) {
+                .list, .map, .abstract, .wrapper, .type_param => {},
+                else => continue,
+            }
+            const entry = try done.getOrPut(self.allocator, ty.*);
+            if (!entry.found_existing) entry.value_ptr.* = try self.substituteType(ty.*, true);
+            ty.* = entry.value_ptr.*;
+        }
     }
 
     fn checkIdent(self: *Checker, name_ref: ast.NameRef) Error!types.TypeRef {

@@ -72,13 +72,15 @@ fn replaceWithLiteral(program: *Program, index: ast.Index, data: ast.Data) void 
 }
 
 /// Puts the descendant at `source` in place of the node at `index`, with
-/// everything that the program keeps per node.
+/// everything that the program keeps per node. The caller checks that the two
+/// have one type.
 fn replaceWithNode(program: *Program, bindings: *static_bool.Bindings, index: ast.Index, source: ast.Index) void {
     const i = @intFromEnum(index);
     const from = @intFromEnum(source);
     program.ast.nodes.items[i].data = program.ast.nodes.items[from].data;
     program.call_resolution.items[i] = program.call_resolution.items[from];
     program.operator_resolution.items[i] = program.operator_resolution.items[from];
+    program.node_types[i] = program.node_types[from];
     destroyPrepared(program, i);
     if (from < program.prepared.items.len) {
         // Owned, so it moves.
@@ -155,6 +157,7 @@ fn foldNode(
                 const name = program.ast.strings.get(id);
                 if (try program.env.lookupVarScoped(allocator, name, false) != null) return false;
                 if (try program.env.lookupConstScoped(allocator, name, false)) |constant| {
+                    if (!static_bool.literalHasType(program.typeSpec(program.nodeType(index)), constant.value)) return false;
                     if (try valueToData(&program.ast, constant.value)) |data| {
                         replaceWithLiteral(program, index, data);
                         changed.* = true;
@@ -209,9 +212,13 @@ fn foldNode(
                 const cond_node = program.ast.node(c.condition);
                 if (cond_node.data == .literal_bool) {
                     const kept = if (cond_node.data.literal_bool) c.then_expr else c.else_expr;
-                    replaceWithNode(program, bindings, index, kept);
-                    changed.* = true;
-                    return isLiteral(program.ast.node(index).tag());
+                    // A branch of another type would let the unparsed text
+                    // resolve a function around it differently.
+                    if (program.nodeType(kept) == program.nodeType(index)) {
+                        replaceWithNode(program, bindings, index, kept);
+                        changed.* = true;
+                        return isLiteral(program.ast.node(index).tag());
+                    }
                 }
             }
             return false;
@@ -485,6 +492,10 @@ fn tryEvalAndReplace(
     };
     defer result.deinit(allocator);
 
+    // The unparsed program compiles the literal again: one of another type,
+    // such as the `8` of `dyn(8)`, can resolve a function around it
+    // differently.
+    if (!static_bool.literalHasType(program.typeSpec(program.nodeType(index)), result)) return false;
     const new_data = try valueToData(&program.ast, result);
     if (new_data) |data| {
         replaceWithLiteral(program, index, data);
