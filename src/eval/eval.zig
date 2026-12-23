@@ -3970,25 +3970,37 @@ test "each link of an index chain is a node of the evaluation" {
     var outer = [_]value.MapEntry{.{ .key = .{ .string = @constCast("a") }, .value = .{ .map = .fromOwnedSlice(&inner) } }};
     try activation.put("m", .{ .map = .fromOwnedSlice(&outer) });
 
-    var program = try checker.compile(allocator, &environment, "m['a']['b']");
-    defer program.deinit();
-    var hooks: Hooks = .{};
-    const decorators = [_]Decorator{.{ .context = &hooks, .before_eval = Hooks.before, .after_eval = Hooks.after }};
-    var result = try evalWithOptions(allocator, &program, &activation, .{ .budget = 5, .decorators = &decorators });
-    try std.testing.expectEqual(7, result.int);
-    try std.testing.expectEqual(5, hooks.entered);
-    try std.testing.expectEqual(5, hooks.left);
-    try std.testing.expectError(error.CostBudgetExceeded, evalWithBudget(allocator, &program, &activation, 4));
+    // Once as single links, and once as a whole chain, which any pattern makes
+    // of it.
+    for ([_]bool{ false, true }) |patterns| {
+        if (patterns) try activation.addUnknownVariable("d");
+        var program = try checker.compile(allocator, &environment, "m['a']['b']");
+        defer program.deinit();
+        var hooks: Hooks = .{};
+        const decorators = [_]Decorator{.{ .context = &hooks, .before_eval = Hooks.before, .after_eval = Hooks.after }};
+        var result = try evalWithOptions(allocator, &program, &activation, .{ .budget = 5, .decorators = &decorators });
+        try std.testing.expectEqual(7, result.int);
+        try std.testing.expectEqual(5, hooks.entered);
+        try std.testing.expectEqual(5, hooks.left);
+        try std.testing.expectError(error.CostBudgetExceeded, evalWithBudget(allocator, &program, &activation, 4));
+        var tracked = try evalTracked(allocator, &program, &activation);
+        defer tracked.deinit();
+        // The inner link holds the map it gave.
+        const inner_link = program.ast.node(program.ast.root.?).data.index.target;
+        try std.testing.expect(tracked.state.get(inner_link).?.* == .map);
 
-    // A hook's value for an inner link is what the chain reads from then on.
-    var replacing = try checker.compile(allocator, &environment, "m['a'][0]");
-    defer replacing.deinit();
-    hooks = .{ .replaced = replacing.ast.node(replacing.ast.root.?).data.index.target };
-    result = try evalWithOptions(allocator, &replacing, &activation, .{ .decorators = &decorators });
-    try std.testing.expectEqual(9, result.int);
-    // The outer node, the replaced link and the index of the outer one.
-    try std.testing.expectEqual(3, hooks.entered);
-    try std.testing.expectEqual(3, hooks.left);
+        // A hook's value for an inner link is what the chain reads from then on.
+        var replacing = try checker.compile(allocator, &environment, "m['a'][0]");
+        defer replacing.deinit();
+        hooks = .{ .replaced = replacing.ast.node(replacing.ast.root.?).data.index.target };
+        result = try evalWithOptions(allocator, &replacing, &activation, .{ .decorators = &decorators });
+        try std.testing.expectEqual(9, result.int);
+        // The outer node, the replaced link and the index of the outer one. To
+        // match patterns, the index of the replaced link is evaluated as well.
+        const nodes: usize = if (patterns) 4 else 3;
+        try std.testing.expectEqual(nodes, hooks.entered);
+        try std.testing.expectEqual(nodes, hooks.left);
+    }
 
     // The evaluation stops at the first unknown, also when a later index
     // would fail, and also when the chain reads from no name.
