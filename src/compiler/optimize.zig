@@ -353,7 +353,7 @@ fn namesDeclaration(
     var buffer: std.ArrayListUnmanaged(u8) = .empty;
     defer buffer.deinit(allocator);
     var absolute = false;
-    if (!try eval_mod.appendQualifiedName(allocator, &program.ast, index, &buffer, &absolute)) return false;
+    if (!try static_bool.appendQualifiedName(allocator, &program.ast, index, &buffer, &absolute)) return false;
     return try program.env.lookupVarScoped(allocator, buffer.items, absolute) != null or
         try program.env.lookupConstScoped(allocator, buffer.items, absolute) != null;
 }

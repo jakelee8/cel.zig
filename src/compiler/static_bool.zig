@@ -4,7 +4,6 @@
 
 const std = @import("std");
 const ast = @import("../parse/ast.zig");
-const eval_mod = @import("../eval/eval.zig");
 const program_mod = @import("program.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
@@ -138,7 +137,7 @@ const Walk = struct {
         if (!self.variables) return none;
         self.qualified.clearRetainingCapacity();
         var absolute = false;
-        if (!try eval_mod.appendQualifiedName(self.allocator, &self.program.ast, index, &self.qualified, &absolute)) return none;
+        if (!try appendQualifiedName(self.allocator, &self.program.ast, index, &self.qualified, &absolute)) return none;
         if (try self.program.env.lookupVarScoped(self.allocator, self.qualified.items, absolute) != null) return 0;
         return none;
     }
@@ -184,6 +183,36 @@ const Walk = struct {
         return low;
     }
 };
+
+/// Appends the dotted name that a chain of plain selects spells. False when
+/// `index` is no such chain.
+pub fn appendQualifiedName(
+    allocator: std.mem.Allocator,
+    tree: *const ast.Ast,
+    index: ast.Index,
+    buffer: *std.ArrayListUnmanaged(u8),
+    absolute: *bool,
+) std.mem.Allocator.Error!bool {
+    switch (tree.node(index).data) {
+        .ident => |name_ref| {
+            absolute.* = name_ref.absolute;
+            for (0..name_ref.segments.len) |i| {
+                if (buffer.items.len > 0) try buffer.append(allocator, '.');
+                const id = tree.name_segments.items[name_ref.segments.start + i];
+                try buffer.appendSlice(allocator, tree.strings.get(id));
+            }
+            return true;
+        },
+        .select => |select| {
+            if (select.optional) return false;
+            if (!try appendQualifiedName(allocator, tree, select.target, buffer, absolute)) return false;
+            try buffer.append(allocator, '.');
+            try buffer.appendSlice(allocator, tree.strings.get(select.field));
+            return true;
+        },
+        else => return false,
+    }
+}
 
 /// The macro that the call at `index` resolved to.
 pub fn macroOf(program: *const Program, index: ast.Index) ?program_mod.MacroCall {

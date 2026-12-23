@@ -221,6 +221,8 @@ pub fn evaluateBorrowedWithScratch(
     return eval.eval.evalBorrowedWithScratch(scratch, program, activation);
 }
 
+/// Evaluates and keeps the value of each node. A node in the body of a
+/// comprehension macro has none, also when the loop ran once.
 pub fn evaluateTracked(
     allocator: std.mem.Allocator,
     program: *const Program,
