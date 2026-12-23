@@ -388,7 +388,7 @@ fn evalTimestamp(allocator: std.mem.Allocator, args: []const value.Value) cel_en
     if (args.len != 1) return value.RuntimeError.TypeMismatch;
     return switch (args[0]) {
         .timestamp => args[0].clone(allocator),
-        .int => .{ .timestamp = .{ .seconds = args[0].int, .nanos = 0 } },
+        .int => .{ .timestamp = cel_time.Timestamp.fromComponents(args[0].int, 0) catch return value.RuntimeError.Overflow },
         .string => .{ .timestamp = cel_time.parseTimestamp(args[0].string) catch return value.RuntimeError.TypeMismatch },
         else => value.RuntimeError.TypeMismatch,
     };
@@ -1086,5 +1086,26 @@ test "stdlib startsWith endsWith contains" {
     };
     inline for (cases) |c| {
         try expectCelResult(&env, c[0], c[1]);
+    }
+}
+
+test "timestamp-int-unchecked: timestamp(int) outside years 1 to 9999 is an overflow" {
+    var environment = try cel_env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    try environment.addLibrary(standard_library);
+
+    const outside = [_]i64{
+        cel_time.timestamp_min_seconds - 1,
+        cel_time.timestamp_max_seconds + 1,
+        -62200000000,
+        std.math.maxInt(i64),
+        std.math.minInt(i64),
+    };
+    for (outside) |seconds| {
+        try std.testing.expectError(value.RuntimeError.Overflow, evalTimestamp(std.testing.allocator, &.{.{ .int = seconds }}));
+    }
+    for ([_]i64{ cel_time.timestamp_min_seconds, cel_time.timestamp_max_seconds }) |seconds| {
+        const at_bound = try evalTimestamp(std.testing.allocator, &.{.{ .int = seconds }});
+        try std.testing.expectEqual(seconds, at_bound.timestamp.seconds);
     }
 }

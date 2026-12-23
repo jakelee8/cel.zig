@@ -307,10 +307,6 @@ fn parseIP(text: []const u8) value.RuntimeError!IPValue {
         };
     } else |_| {}
 
-    if (std.mem.indexOf(u8, text, "::ffff:") != null and std.mem.indexOfScalar(u8, text, '.') != null) {
-        return value.RuntimeError.TypeMismatch;
-    }
-
     const ip6 = std.Io.net.Ip6Address.parse(text, 0) catch blk: {
         // Zig's IPv6 parser fails on some valid compressed forms like
         // "::ffff:c0a8:1". Expand "::" and retry.
@@ -325,6 +321,9 @@ fn parseIP(text: []const u8) value.RuntimeError!IPValue {
         }
         return value.RuntimeError.TypeMismatch;
     };
+    // An IPv4-mapped address reaches an IPv4 host, but the IPv6 predicates and
+    // CIDRs do not see it as one. Every spelling is rejected.
+    if (isMappedIPv4(ip6.bytes)) return value.RuntimeError.TypeMismatch;
     return .{
         .family = .ipv6,
         .bytes = ip6.bytes,
@@ -446,13 +445,6 @@ fn maskedBytes(bytes: [16]u8, family: Family, prefix_len: u8) [16]u8 {
     const start: usize = if (family == .ipv4) 12 else 0;
     var remaining = prefix_len;
 
-    if (family == .ipv4 and !isMappedIPv4(out)) return out;
-    if (family == .ipv4) {
-        @memset(out[0..10], 0);
-        out[10] = 0xff;
-        out[11] = 0xff;
-    }
-
     for (0..bit_len / 8) |i| {
         const idx = start + i;
         if (remaining >= 8) {
@@ -478,16 +470,11 @@ fn maskCIDR(cidr: CIDRValue) CIDRValue {
 }
 
 fn cidrContainsIP(cidr: CIDRValue, ip: IPValue) bool {
-    switch (cidr.family) {
-        .ipv4 => {
-            if (ip.family == .ipv6 and !isMappedIPv4(ip.bytes)) return false;
-            return std.mem.eql(u8, maskedBytes(ip.bytes, .ipv4, cidr.prefix_len)[12..16], cidr.bytes[12..16]);
-        },
-        .ipv6 => {
-            if (ip.family != .ipv6) return false;
-            return std.mem.eql(u8, &maskedBytes(ip.bytes, .ipv6, cidr.prefix_len), &cidr.bytes);
-        },
-    }
+    if (ip.family != cidr.family) return false;
+    return switch (cidr.family) {
+        .ipv4 => std.mem.eql(u8, maskedBytes(ip.bytes, .ipv4, cidr.prefix_len)[12..16], cidr.bytes[12..16]),
+        .ipv6 => std.mem.eql(u8, &maskedBytes(ip.bytes, .ipv6, cidr.prefix_len), &cidr.bytes),
+    };
 }
 
 fn cidrContainsCIDR(outer: CIDRValue, inner: CIDRValue) bool {
@@ -971,4 +958,30 @@ test "cidr.masked() zeroes host bits" {
         defer std.testing.allocator.free(got);
         try std.testing.expectEqualStrings(case.expected, got);
     }
+}
+
+test "ip-mapped-ipv4-classification: every spelling of a mapped address is rejected" {
+    var environment = try setupEnv();
+    defer environment.deinit();
+    var activation = Activation.init(std.testing.allocator);
+    defer activation.deinit();
+
+    const spellings = [_][]const u8{
+        "::ffff:7f00:1",
+        "::FFFF:a9fe:a9fe",
+        "0:0:0:0:0:ffff:7f00:1",
+        "0000:0000:0000:0000:0000:FfFf:7f00:0001",
+        "::ffff:127.0.0.1",
+        "0:0:0:0:0:ffff:127.0.0.1",
+    };
+    for (spellings) |text| {
+        errdefer std.debug.print("case: {s}\n", .{text});
+        try std.testing.expectError(value.RuntimeError.TypeMismatch, parseIP(text));
+        var buffer: [64]u8 = undefined;
+        const prefixed = try std.fmt.bufPrint(&buffer, "{s}/128", .{text});
+        try std.testing.expectError(value.RuntimeError.TypeMismatch, parseCIDR(prefixed));
+    }
+    try std.testing.expect(!try evalExpectBool(&environment, &activation, "isIP('::ffff:7f00:1') || isCIDR('::ffff:a00:0/104')"));
+    try std.testing.expect(try evalExpectError(&environment, &activation, "cidr('127.0.0.0/8').containsIP('::ffff:7f00:1')"));
+    try std.testing.expect(try evalExpectBool(&environment, &activation, "ip('::fffe:7f00:1').isGlobalUnicast() && cidr('127.0.0.0/8').containsIP('127.0.0.1')"));
 }

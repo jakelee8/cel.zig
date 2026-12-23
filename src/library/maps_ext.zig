@@ -47,31 +47,35 @@ fn evalMapMerge(allocator: std.mem.Allocator, args: []const value.Value) cel_env
 
     try out.ensureTotalCapacity(allocator, args[0].map.items.len + args[1].map.items.len);
     for (args[0].map.items) |entry| {
-        try out.append(allocator, .{
-            .key = try entry.key.clone(allocator),
-            .value = try entry.value.clone(allocator),
-        });
+        try appendEntry(allocator, &out, entry);
     }
 
     for (args[1].map.items) |entry| {
         var replaced = false;
         for (out.items) |*existing| {
             if (valuesEqual(existing.key, entry.key)) {
+                const next = try entry.value.clone(allocator);
                 existing.value.deinit(allocator);
-                existing.value = try entry.value.clone(allocator);
+                existing.value = next;
                 replaced = true;
                 break;
             }
         }
-        if (!replaced) {
-            try out.append(allocator, .{
-                .key = try entry.key.clone(allocator),
-                .value = try entry.value.clone(allocator),
-            });
-        }
+        if (!replaced) try appendEntry(allocator, &out, entry);
     }
 
     return .{ .map = out };
+}
+
+/// `out` must have room for the entry.
+fn appendEntry(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(value.MapEntry),
+    entry: value.MapEntry,
+) cel_env.EvalError!void {
+    var key = try entry.key.clone(allocator);
+    errdefer key.deinit(allocator);
+    out.appendAssumeCapacity(.{ .key = key, .value = try entry.value.clone(allocator) });
 }
 
 fn valuesEqual(lhs: value.Value, rhs: value.Value) bool {
@@ -168,4 +172,27 @@ test "maps numeric equality helpers cover mixed numeric types" {
     try std.testing.expect(!valuesEqual(.{ .uint = 1 }, .{ .double = std.math.inf(f64) }));
     try std.testing.expect(numericValuesEqual(.{ .double = std.math.nan(f64) }, .{ .double = std.math.nan(f64) }));
     try std.testing.expectError(value.RuntimeError.TypeMismatch, evalMapMerge(std.testing.allocator, &.{ .{ .int = 1 }, .{ .map = .empty } }));
+}
+
+fn mergeAndFree(allocator: std.mem.Allocator, lhs: value.Value, rhs: value.Value) !void {
+    var merged = try evalMapMerge(allocator, &.{ lhs, rhs });
+    merged.deinit(allocator);
+}
+
+test "allocation-failure-double-free: map merge owns each entry once" {
+    var k = "k".*;
+    var l = "l".*;
+    var v = "v".*;
+    var left: std.ArrayListUnmanaged(value.MapEntry) = .empty;
+    defer left.deinit(std.testing.allocator);
+    try left.append(std.testing.allocator, .{ .key = .{ .string = &k }, .value = .{ .string = &v } });
+    var right: std.ArrayListUnmanaged(value.MapEntry) = .empty;
+    defer right.deinit(std.testing.allocator);
+    try right.appendSlice(std.testing.allocator, &.{
+        .{ .key = .{ .string = &k }, .value = .{ .string = &l } },
+        .{ .key = .{ .string = &l }, .value = .{ .string = &v } },
+    });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, mergeAndFree, .{
+        value.Value{ .map = left }, value.Value{ .map = right },
+    });
 }

@@ -90,20 +90,22 @@ pub fn parseDuration(text: []const u8) Error!Duration {
             std.fmt.parseInt(i128, text[number_start..whole_end], 10) catch return Error.InvalidDuration
         else
             0;
-        var component = whole_value * @as(i128, unit.nanos);
+        var component = std.math.mul(i128, whole_value, unit.nanos) catch return Error.InvalidDuration;
 
         if (fraction_start) |frac_start| {
             const frac_text = text[frac_start .. index - unit.text.len];
-            var denom: i128 = 1;
-            var frac_value: i128 = 0;
-            for (frac_text) |ch| {
-                denom *= 10;
-                frac_value = (frac_value * 10) + (ch - '0');
+            // floor(0.d1d2...dn * unit), from the last digit to the first. The
+            // value stays below `unit.nanos`, so any number of digits is exact.
+            var fraction: i128 = 0;
+            var i = frac_text.len;
+            while (i > 0) {
+                i -= 1;
+                fraction = @divTrunc(@as(i128, frac_text[i] - '0') * unit.nanos + fraction, 10);
             }
-            component += @divTrunc(@as(i128, unit.nanos) * frac_value, denom);
+            component = std.math.add(i128, component, fraction) catch return Error.InvalidDuration;
         }
 
-        total_nanos += component;
+        total_nanos = std.math.add(i128, total_nanos, component) catch return Error.InvalidDuration;
     }
 
     if (!saw_component) return Error.InvalidDuration;
@@ -1026,5 +1028,23 @@ test "timestamp and duration CEL eval integration" {
         var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
         defer result.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.expected, result.bool);
+    }
+}
+
+test "duration-parse-overflow: long input is an error or the exact value" {
+    try std.testing.expectError(Error.InvalidDuration, parseDuration("170141183460469231731687303715884105727h"));
+    try std.testing.expectError(Error.InvalidDuration, parseDuration("170141183460469231731687303715884105727ns1ns"));
+
+    const cases = [_]struct { text: []const u8, seconds: i64, nanos: i32 }{
+        .{ .text = "0.0000000001h", .seconds = 0, .nanos = 360 },
+        // Forty fraction digits.
+        .{ .text = "1.9999999999999999999999999999999999999999s", .seconds = 1, .nanos = 999_999_999 },
+        .{ .text = "0.0000000001000000000000000000000000000000h", .seconds = 0, .nanos = 360 },
+        .{ .text = "-0.9999999999999999999999999999999999999999h", .seconds = -3599, .nanos = -999_999_999 },
+    };
+    for (cases) |case| {
+        const d = try parseDuration(case.text);
+        try std.testing.expectEqual(case.seconds, d.seconds);
+        try std.testing.expectEqual(case.nanos, d.nanos);
     }
 }

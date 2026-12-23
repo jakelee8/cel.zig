@@ -14,6 +14,9 @@ pub const DecodeError = std.mem.Allocator.Error || value.RuntimeError || error{
     InvalidValue,
 };
 
+/// Deepest chain of nested messages that the decoder accepts.
+const max_decode_depth = 100;
+
 pub fn buildMessageLiteral(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
@@ -69,16 +72,28 @@ pub fn decodeMessage(
     message_name: []const u8,
     data: []const u8,
 ) DecodeError!value.Value {
+    return decodeMessageAt(allocator, environment, message_name, data, 1);
+}
+
+/// `depth` counts this message and every message around it.
+fn decodeMessageAt(
+    allocator: std.mem.Allocator,
+    environment: *const env.Env,
+    message_name: []const u8,
+    data: []const u8,
+    depth: u32,
+) DecodeError!value.Value {
+    if (depth > max_decode_depth) return error.InvalidValue;
     const desc = environment.lookupMessage(message_name) orelse return value.RuntimeError.NoSuchField;
     return switch (desc.kind) {
-        .plain => decodePlainMessage(allocator, environment, desc, data),
+        .plain => decodePlainMessage(allocator, environment, desc, data, depth),
         .timestamp => decodeTimestamp(data),
         .duration => decodeDuration(data),
-        .list_value => decodeListValue(allocator, environment, data),
-        .struct_value => decodeStruct(allocator, environment, data),
-        .value => decodeValueMessage(allocator, environment, data),
-        .any => decodeAnyMessage(allocator, environment, data),
-        else => decodeWrapperMessage(allocator, environment, desc.kind, data),
+        .list_value => decodeListValue(allocator, environment, data, depth),
+        .struct_value => decodeStruct(allocator, environment, data, depth),
+        .value => decodeValueMessage(allocator, environment, data, depth),
+        .any => decodeAnyMessage(allocator, environment, data, depth),
+        else => decodeWrapperMessage(allocator, desc.kind, data),
     };
 }
 
@@ -87,27 +102,15 @@ fn buildPlainMessageLiteral(
     desc: *const schema.MessageDecl,
     inits: []const MessageFieldInit,
 ) env.EvalError!value.Value {
-    var out = value.DynamicMessage{
-        .name = try allocator.dupe(u8, desc.name),
-    };
-    errdefer {
-        allocator.free(out.name);
-        for (out.fields.items) |*field| {
-            allocator.free(field.name);
-            field.value.deinit(allocator);
-        }
-        out.fields.deinit(allocator);
-    }
+    var out = try emptyMessageValue(allocator, desc.name);
+    errdefer out.deinit(allocator);
 
-    try out.fields.ensureTotalCapacity(allocator, inits.len);
+    try out.message.fields.ensureTotalCapacity(allocator, inits.len);
     for (inits) |init| {
-        if (findFieldIndex(out.fields.items, init.field.name) != null) return value.RuntimeError.DuplicateMessageField;
-        out.fields.appendAssumeCapacity(.{
-            .name = try allocator.dupe(u8, init.field.name),
-            .value = try init.value.clone(allocator),
-        });
+        if (findFieldIndex(out.message.fields.items, init.field.name) != null) return value.RuntimeError.DuplicateMessageField;
+        try appendField(allocator, &out.message, init.field.name, try init.value.clone(allocator));
     }
-    return .{ .message = out };
+    return out;
 }
 
 fn buildTimestampLiteral(inits: []const MessageFieldInit) env.EvalError!value.Value {
@@ -240,33 +243,26 @@ fn rawAnyMessage(
     type_url: ?[]const u8,
     payload: ?[]const u8,
 ) std.mem.Allocator.Error!value.Value {
-    var out = value.DynamicMessage{
-        .name = try allocator.dupe(u8, "google.protobuf.Any"),
-    };
-    errdefer {
-        allocator.free(out.name);
-        for (out.fields.items) |*field| {
-            allocator.free(field.name);
-            field.value.deinit(allocator);
-        }
-        out.fields.deinit(allocator);
-    }
+    var out = try emptyMessageValue(allocator, "google.protobuf.Any");
+    errdefer out.deinit(allocator);
 
-    if (type_url != null and payload != null) try out.fields.ensureTotalCapacity(allocator, 2) else if (type_url != null or payload != null) try out.fields.ensureTotalCapacity(allocator, 1);
+    if (type_url) |url| try appendField(allocator, &out.message, "type_url", try value.string(allocator, url));
+    if (payload) |bytes| try appendField(allocator, &out.message, "value", try value.bytesValue(allocator, bytes));
+    return out;
+}
 
-    if (type_url) |url| {
-        out.fields.appendAssumeCapacity(.{
-            .name = try allocator.dupe(u8, "type_url"),
-            .value = try value.string(allocator, url),
-        });
-    }
-    if (payload) |bytes| {
-        out.fields.appendAssumeCapacity(.{
-            .name = try allocator.dupe(u8, "value"),
-            .value = try value.bytesValue(allocator, bytes),
-        });
-    }
-    return .{ .message = out };
+/// Appends a field and takes ownership of `field_value`, also when it fails.
+fn appendField(
+    allocator: std.mem.Allocator,
+    msg: *value.DynamicMessage,
+    name: []const u8,
+    field_value: value.Value,
+) std.mem.Allocator.Error!void {
+    var owned = field_value;
+    errdefer owned.deinit(allocator);
+    const owned_name = try allocator.dupe(u8, name);
+    errdefer allocator.free(owned_name);
+    try msg.fields.append(allocator, .{ .name = owned_name, .value = owned });
 }
 
 fn coerceRepeated(
@@ -714,31 +710,21 @@ fn decodePlainMessage(
     environment: *const env.Env,
     desc: *const schema.MessageDecl,
     data: []const u8,
+    depth: u32,
 ) DecodeError!value.Value {
-    var out = value.DynamicMessage{
-        .name = try allocator.dupe(u8, desc.name),
-    };
-    errdefer {
-        allocator.free(out.name);
-        for (out.fields.items) |*field| {
-            allocator.free(field.name);
-            field.value.deinit(allocator);
-        }
-        out.fields.deinit(allocator);
-    }
+    var out = try emptyMessageValue(allocator, desc.name);
+    errdefer out.deinit(allocator);
 
     var cursor: usize = 0;
     while (cursor < data.len) {
-        const key = try decodeVarint(data, &cursor);
-        const field_number: u32 = @intCast(key >> 3);
-        const wire_type = key & 0x7;
-        const field = desc.lookupFieldNumber(field_number) orelse {
-            try skipWireValue(data, &cursor, wire_type);
+        const tag = try decodeTag(data, &cursor);
+        const field = desc.lookupFieldNumber(tag.field_number) orelse {
+            try skipWireValue(data, &cursor, tag.wire_type);
             continue;
         };
-        try decodeFieldIntoMessage(allocator, environment, field, data, &cursor, wire_type, &out);
+        try decodeFieldIntoMessage(allocator, environment, field, data, &cursor, tag.wire_type, &out.message, depth);
     }
-    return .{ .message = out };
+    return out;
 }
 
 fn decodeFieldIntoMessage(
@@ -749,21 +735,17 @@ fn decodeFieldIntoMessage(
     cursor: *usize,
     wire_type: u64,
     out: *value.DynamicMessage,
+    depth: u32,
 ) DecodeError!void {
     switch (field.encoding) {
         .singular => |raw| {
-            var decoded = try decodeProtoValue(allocator, environment, raw, data, cursor, wire_type);
-            errdefer decoded.deinit(allocator);
-            decoded = try adaptDecodedValueToType(allocator, environment, field.ty, decoded);
+            const decoded = try decodeElement(allocator, environment, field.ty, raw, data, cursor, wire_type, depth);
             if (findFieldIndex(out.fields.items, field.name)) |idx| {
                 out.fields.items[idx].value.deinit(allocator);
                 out.fields.items[idx].value = decoded;
                 return;
             }
-            try out.fields.append(allocator, .{
-                .name = try allocator.dupe(u8, field.name),
-                .value = decoded,
-            });
+            try appendField(allocator, out, field.name, decoded);
         },
         .repeated => |repeated| {
             const idx = try ensureAggregateField(allocator, out, field.name, .list);
@@ -776,30 +758,30 @@ fn decodeFieldIntoMessage(
                 const packed_bytes = try readLengthDelimited(data, cursor);
                 var packed_cursor: usize = 0;
                 while (packed_cursor < packed_bytes.len) {
-                    var decoded = try decodeProtoValue(
+                    var decoded = try decodeElement(
                         allocator,
                         environment,
+                        elem_ty,
                         repeated.element,
                         packed_bytes,
                         &packed_cursor,
                         packedWireType(repeated.element),
+                        depth,
                     );
                     errdefer decoded.deinit(allocator);
-                    decoded = try adaptDecodedValueToType(allocator, environment, elem_ty, decoded);
                     try target.append(allocator, decoded);
                 }
                 return;
             }
-            var decoded = try decodeProtoValue(allocator, environment, repeated.element, data, cursor, wire_type);
+            var decoded = try decodeElement(allocator, environment, elem_ty, repeated.element, data, cursor, wire_type, depth);
             errdefer decoded.deinit(allocator);
-            decoded = try adaptDecodedValueToType(allocator, environment, elem_ty, decoded);
             try target.append(allocator, decoded);
         },
         .map => |map_decl| {
             const idx = try ensureAggregateField(allocator, out, field.name, .map);
             var target = &out.fields.items[idx].value.map;
             const entry_bytes = try readLengthDelimited(data, cursor);
-            var entry = try decodeMapEntry(allocator, environment, field.ty, map_decl, entry_bytes);
+            var entry = try decodeMapEntry(allocator, environment, field.ty, map_decl, entry_bytes, depth);
             errdefer {
                 entry.key.deinit(allocator);
                 entry.value.deinit(allocator);
@@ -818,12 +800,9 @@ fn ensureAggregateField(
     kind: AggregateKind,
 ) std.mem.Allocator.Error!usize {
     if (findFieldIndex(out.fields.items, name)) |idx| return idx;
-    try out.fields.append(allocator, .{
-        .name = try allocator.dupe(u8, name),
-        .value = switch (kind) {
-            .list => .{ .list = .empty },
-            .map => .{ .map = .empty },
-        },
+    try appendField(allocator, out, name, switch (kind) {
+        .list => .{ .list = .empty },
+        .map => .{ .map = .empty },
     });
     return out.fields.items.len - 1;
 }
@@ -834,6 +813,7 @@ fn decodeMapEntry(
     field_ty: types.TypeRef,
     map_decl: schema.MapDecl,
     data: []const u8,
+    depth: u32,
 ) DecodeError!value.MapEntry {
     var cursor: usize = 0;
     var key: ?value.Value = null;
@@ -848,24 +828,38 @@ fn decodeMapEntry(
     }
 
     while (cursor < data.len) {
-        const key_raw = try decodeVarint(data, &cursor);
-        const field_number = key_raw >> 3;
-        const wire_type = key_raw & 0x7;
-        switch (field_number) {
-            1 => key = try decodeScalarValue(allocator, map_decl.key, data, &cursor, wire_type),
-            2 => {
-                var decoded = try decodeProtoValue(allocator, environment, map_decl.value, data, &cursor, wire_type);
-                errdefer decoded.deinit(allocator);
-                val = try adaptDecodedValueToType(allocator, environment, value_ty, decoded);
-            },
-            else => try skipWireValue(data, &cursor, wire_type),
+        const tag = try decodeTag(data, &cursor);
+        switch (tag.field_number) {
+            1 => replaceValue(allocator, &key, try decodeScalarValue(allocator, map_decl.key, data, &cursor, tag.wire_type)),
+            2 => replaceValue(allocator, &val, try decodeElement(allocator, environment, value_ty, map_decl.value, data, &cursor, tag.wire_type, depth)),
+            else => try skipWireValue(data, &cursor, tag.wire_type),
         }
     }
 
-    return .{
-        .key = key orelse try defaultScalarValue(allocator, null, null, map_decl.key),
-        .value = val orelse try defaultProtoValue(allocator, environment, value_ty, map_decl.value, false),
-    };
+    if (key == null) key = try defaultScalarValue(allocator, null, null, map_decl.key);
+    if (val == null) val = try defaultProtoValue(allocator, environment, value_ty, map_decl.value, false);
+    return .{ .key = key.?, .value = val.? };
+}
+
+/// A repeated protobuf field keeps its last occurrence.
+fn replaceValue(allocator: std.mem.Allocator, slot: *?value.Value, next: value.Value) void {
+    if (slot.*) |*old| old.deinit(allocator);
+    slot.* = next;
+}
+
+fn decodeElement(
+    allocator: std.mem.Allocator,
+    environment: *const env.Env,
+    expected_ty: types.TypeRef,
+    raw: schema.ProtoValueType,
+    data: []const u8,
+    cursor: *usize,
+    wire_type: u64,
+    depth: u32,
+) DecodeError!value.Value {
+    var decoded = try decodeProtoValue(allocator, environment, raw, data, cursor, wire_type, depth);
+    errdefer decoded.deinit(allocator);
+    return adaptDecodedValueToType(allocator, environment, expected_ty, decoded);
 }
 
 fn adaptDecodedValueToType(
@@ -894,12 +888,13 @@ fn decodeProtoValue(
     data: []const u8,
     cursor: *usize,
     wire_type: u64,
+    depth: u32,
 ) DecodeError!value.Value {
     return switch (raw) {
         .scalar => |scalar| try decodeScalarValue(allocator, scalar, data, cursor, wire_type),
         .message => |name| blk: {
             const bytes = try readLengthDelimited(data, cursor);
-            break :blk try decodeMessage(allocator, environment, name, bytes);
+            break :blk try decodeMessageAt(allocator, environment, name, bytes, depth + 1);
         },
     };
 }
@@ -995,22 +990,18 @@ fn decodeDuration(data: []const u8) DecodeError!value.Value {
 
 fn decodeWrapperMessage(
     allocator: std.mem.Allocator,
-    environment: *const env.Env,
     kind: schema.MessageKind,
     data: []const u8,
 ) DecodeError!value.Value {
     const scalar = schema.wrapperScalar(kind) orelse return value.RuntimeError.TypeMismatch;
     var cursor: usize = 0;
     while (cursor < data.len) {
-        const key = try decodeVarint(data, &cursor);
-        const field_number = key >> 3;
-        const wire_type = key & 0x7;
-        if (field_number == 1) {
-            return try decodeScalarValue(allocator, scalar, data, &cursor, wire_type);
+        const tag = try decodeTag(data, &cursor);
+        if (tag.field_number == 1) {
+            return try decodeScalarValue(allocator, scalar, data, &cursor, tag.wire_type);
         }
-        try skipWireValue(data, &cursor, wire_type);
+        try skipWireValue(data, &cursor, tag.wire_type);
     }
-    _ = environment;
     return defaultScalarValue(allocator, null, null, scalar);
 }
 
@@ -1018,6 +1009,7 @@ fn decodeListValue(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
     data: []const u8,
+    depth: u32,
 ) DecodeError!value.Value {
     var out: std.ArrayListUnmanaged(value.Value) = .empty;
     errdefer {
@@ -1026,15 +1018,14 @@ fn decodeListValue(
     }
     var cursor: usize = 0;
     while (cursor < data.len) {
-        const key = try decodeVarint(data, &cursor);
-        const field_number = key >> 3;
-        const wire_type = key & 0x7;
-        if (field_number != 1) {
-            try skipWireValue(data, &cursor, wire_type);
+        const tag = try decodeTag(data, &cursor);
+        if (tag.field_number != 1) {
+            try skipWireValue(data, &cursor, tag.wire_type);
             continue;
         }
         const bytes = try readLengthDelimited(data, &cursor);
-        try out.append(allocator, try decodeMessage(allocator, environment, "google.protobuf.Value", bytes));
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(try decodeMessageAt(allocator, environment, "google.protobuf.Value", bytes, depth + 1));
     }
     return .{ .list = out };
 }
@@ -1043,6 +1034,7 @@ fn decodeStruct(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
     data: []const u8,
+    depth: u32,
 ) DecodeError!value.Value {
     var out: std.ArrayListUnmanaged(value.MapEntry) = .empty;
     errdefer {
@@ -1055,11 +1047,9 @@ fn decodeStruct(
 
     var cursor: usize = 0;
     while (cursor < data.len) {
-        const key = try decodeVarint(data, &cursor);
-        const field_number = key >> 3;
-        const wire_type = key & 0x7;
-        if (field_number != 1) {
-            try skipWireValue(data, &cursor, wire_type);
+        const tag = try decodeTag(data, &cursor);
+        if (tag.field_number != 1) {
+            try skipWireValue(data, &cursor, tag.wire_type);
             continue;
         }
         const entry_bytes = try readLengthDelimited(data, &cursor);
@@ -1071,20 +1061,19 @@ fn decodeStruct(
             if (entry_value) |*v| v.deinit(allocator);
         }
         while (entry_cursor < entry_bytes.len) {
-            const entry_tag = try decodeVarint(entry_bytes, &entry_cursor);
-            const entry_number = entry_tag >> 3;
-            const entry_wire = entry_tag & 0x7;
-            switch (entry_number) {
-                1 => entry_key = try decodeScalarValue(allocator, .string, entry_bytes, &entry_cursor, entry_wire),
+            const entry_tag = try decodeTag(entry_bytes, &entry_cursor);
+            switch (entry_tag.field_number) {
+                1 => replaceValue(allocator, &entry_key, try decodeScalarValue(allocator, .string, entry_bytes, &entry_cursor, entry_tag.wire_type)),
                 2 => {
                     const nested = try readLengthDelimited(entry_bytes, &entry_cursor);
-                    entry_value = try decodeMessage(allocator, environment, "google.protobuf.Value", nested);
+                    replaceValue(allocator, &entry_value, try decodeMessageAt(allocator, environment, "google.protobuf.Value", nested, depth + 1));
                 },
-                else => try skipWireValue(entry_bytes, &entry_cursor, entry_wire),
+                else => try skipWireValue(entry_bytes, &entry_cursor, entry_tag.wire_type),
             }
         }
+        if (entry_key == null) entry_key = try value.string(allocator, "");
         try out.append(allocator, .{
-            .key = entry_key orelse try value.string(allocator, ""),
+            .key = entry_key.?,
             .value = entry_value orelse .null,
         });
     }
@@ -1095,13 +1084,13 @@ fn decodeValueMessage(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
     data: []const u8,
+    depth: u32,
 ) DecodeError!value.Value {
     var cursor: usize = 0;
     while (cursor < data.len) {
-        const key = try decodeVarint(data, &cursor);
-        const field_number = key >> 3;
-        const wire_type = key & 0x7;
-        switch (field_number) {
+        const tag = try decodeTag(data, &cursor);
+        const wire_type = tag.wire_type;
+        switch (tag.field_number) {
             1 => {
                 _ = try decodeVarint(data, &cursor);
                 return .null;
@@ -1111,11 +1100,11 @@ fn decodeValueMessage(
             4 => return try decodeScalarValue(allocator, .bool, data, &cursor, wire_type),
             5 => {
                 const bytes = try readLengthDelimited(data, &cursor);
-                return try decodeMessage(allocator, environment, "google.protobuf.Struct", bytes);
+                return try decodeMessageAt(allocator, environment, "google.protobuf.Struct", bytes, depth + 1);
             },
             6 => {
                 const bytes = try readLengthDelimited(data, &cursor);
-                return try decodeMessage(allocator, environment, "google.protobuf.ListValue", bytes);
+                return try decodeMessageAt(allocator, environment, "google.protobuf.ListValue", bytes, depth + 1);
             },
             else => try skipWireValue(data, &cursor, wire_type),
         }
@@ -1127,28 +1116,21 @@ fn decodeAnyMessage(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
     data: []const u8,
+    depth: u32,
 ) DecodeError!value.Value {
     var cursor: usize = 0;
-    var type_url: ?[]u8 = null;
-    defer if (type_url) |url| allocator.free(url);
-    var payload: ?[]u8 = null;
-    defer if (payload) |bytes| allocator.free(bytes);
+    var type_url: ?[]const u8 = null;
+    var payload: ?[]const u8 = null;
 
     while (cursor < data.len) {
-        const key = try decodeVarint(data, &cursor);
-        const field_number = key >> 3;
-        const wire_type = key & 0x7;
-        switch (field_number) {
+        const tag = try decodeTag(data, &cursor);
+        switch (tag.field_number) {
             1 => {
-                var url = try decodeScalarValue(allocator, .string, data, &cursor, wire_type);
-                defer url.deinit(allocator);
-                type_url = try allocator.dupe(u8, url.string);
+                if (tag.wire_type != 2) return error.InvalidValue;
+                type_url = try readLengthDelimited(data, &cursor);
             },
-            2 => {
-                const bytes = try readLengthDelimited(data, &cursor);
-                payload = try allocator.dupe(u8, bytes);
-            },
-            else => try skipWireValue(data, &cursor, wire_type),
+            2 => payload = try readLengthDelimited(data, &cursor),
+            else => try skipWireValue(data, &cursor, tag.wire_type),
         }
     }
 
@@ -1156,7 +1138,7 @@ fn decodeAnyMessage(
     const body = payload orelse return rawAnyMessage(allocator, type_url, null);
     const prefix = "type.googleapis.com/";
     if (!std.mem.startsWith(u8, resolved, prefix)) return rawAnyMessage(allocator, type_url, payload);
-    return decodeMessage(allocator, environment, resolved[prefix.len..], body) catch |err| switch (err) {
+    return decodeMessageAt(allocator, environment, resolved[prefix.len..], body, depth + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return rawAnyMessage(allocator, type_url, payload),
     };
@@ -1167,10 +1149,9 @@ fn decodeSecondsNanos(data: []const u8) DecodeError!struct { seconds: i64, nanos
     var seconds: i64 = 0;
     var nanos: i32 = 0;
     while (cursor < data.len) {
-        const key = try decodeVarint(data, &cursor);
-        const field_number = key >> 3;
-        const wire_type = key & 0x7;
-        switch (field_number) {
+        const tag = try decodeTag(data, &cursor);
+        const wire_type = tag.wire_type;
+        switch (tag.field_number) {
             1 => {
                 if (wire_type != 0) return error.InvalidValue;
                 seconds = @bitCast(try decodeVarint(data, &cursor));
@@ -1197,26 +1178,24 @@ fn packedWireType(raw: schema.ProtoValueType) u64 {
     };
 }
 
-fn readLengthDelimited(data: []const u8, cursor: *usize) ![]const u8 {
-    const len = std.math.cast(usize, try decodeVarint(data, cursor)) orelse return error.InvalidValue;
-    if (cursor.* + len > data.len) return error.InvalidValue;
-    const slice = data[cursor.* .. cursor.* + len];
-    cursor.* += len;
+/// The one bounds check of the decoder. `cursor` never passes `data.len`.
+fn takeBytes(data: []const u8, cursor: *usize, len: u64) ![]const u8 {
+    if (len > data.len - cursor.*) return error.InvalidValue;
+    const slice = data[cursor.*..][0..@intCast(len)];
+    cursor.* += slice.len;
     return slice;
 }
 
+fn readLengthDelimited(data: []const u8, cursor: *usize) ![]const u8 {
+    return takeBytes(data, cursor, try decodeVarint(data, cursor));
+}
+
 fn readFixed32(data: []const u8, cursor: *usize) !u32 {
-    if (cursor.* + 4 > data.len) return error.InvalidValue;
-    const result = std.mem.readInt(u32, data[cursor.*..][0..4], .little);
-    cursor.* += 4;
-    return result;
+    return std.mem.readInt(u32, (try takeBytes(data, cursor, 4))[0..4], .little);
 }
 
 fn readFixed64(data: []const u8, cursor: *usize) !u64 {
-    if (cursor.* + 8 > data.len) return error.InvalidValue;
-    const result = std.mem.readInt(u64, data[cursor.*..][0..8], .little);
-    cursor.* += 8;
-    return result;
+    return std.mem.readInt(u64, (try takeBytes(data, cursor, 8))[0..8], .little);
 }
 
 fn zigZagDecode32(raw: u64) i64 {
@@ -1231,33 +1210,33 @@ fn zigZagDecode64(raw: u64) i64 {
 }
 
 pub fn decodeVarint(data: []const u8, cursor: *usize) !u64 {
-    var shift: u6 = 0;
     var result: u64 = 0;
-    while (cursor.* < data.len and shift < 64) : (shift += 7) {
+    for (0..10) |i| {
+        if (cursor.* >= data.len) break;
         const byte = data[cursor.*];
         cursor.* += 1;
-        result |= @as(u64, byte & 0x7f) << shift;
+        // The tenth byte holds bit 63 only.
+        if (i == 9 and byte > 1) break;
+        result |= @as(u64, byte & 0x7f) << @intCast(7 * i);
         if ((byte & 0x80) == 0) return result;
     }
     return error.InvalidValue;
 }
 
+/// Reads a field key. Field numbers run from 1 to 2^29 - 1.
+fn decodeTag(data: []const u8, cursor: *usize) !struct { field_number: u29, wire_type: u64 } {
+    const key = try decodeVarint(data, cursor);
+    const field_number = std.math.cast(u29, key >> 3) orelse return error.InvalidValue;
+    if (field_number == 0) return error.InvalidValue;
+    return .{ .field_number = field_number, .wire_type = key & 0x7 };
+}
+
 pub fn skipWireValue(data: []const u8, cursor: *usize, wire_type: u64) !void {
     switch (wire_type) {
         0 => _ = try decodeVarint(data, cursor),
-        1 => {
-            if (cursor.* + 8 > data.len) return error.InvalidValue;
-            cursor.* += 8;
-        },
-        2 => {
-            const len = std.math.cast(usize, try decodeVarint(data, cursor)) orelse return error.InvalidValue;
-            if (cursor.* + len > data.len) return error.InvalidValue;
-            cursor.* += len;
-        },
-        5 => {
-            if (cursor.* + 4 > data.len) return error.InvalidValue;
-            cursor.* += 4;
-        },
+        1 => _ = try takeBytes(data, cursor, 8),
+        2 => _ = try readLengthDelimited(data, cursor),
+        5 => _ = try takeBytes(data, cursor, 4),
         else => return error.InvalidValue,
     }
 }
@@ -1777,4 +1756,148 @@ test "protobuf decode unknown message name" {
         "nonexistent.Message",
         &.{},
     ));
+}
+
+fn expectInvalidPayload(environment: *const env.Env, message_name: []const u8, data: []const u8) !void {
+    try std.testing.expectError(error.InvalidValue, decodeMessage(std.testing.allocator, environment, message_name, data));
+}
+
+test "protobuf-length-overflow: a length near 2^64 is rejected" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+
+    const huge = "\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01";
+    // A string field, a repeated message field and a skipped unknown field.
+    try expectInvalidPayload(&environment, "google.protobuf.Any", "\x0a" ++ huge);
+    try expectInvalidPayload(&environment, "google.protobuf.Value", "\x1a" ++ huge);
+    try expectInvalidPayload(&environment, "google.protobuf.ListValue", "\x0a" ++ huge);
+    try expectInvalidPayload(&environment, "google.protobuf.Empty", "\x0a" ++ huge);
+    try expectInvalidPayload(&environment, "google.protobuf.DoubleValue", "\x12" ++ huge ++ "\x09");
+    try expectInvalidPayload(&environment, "google.protobuf.DoubleValue", "\x09\x00");
+
+    // The payload of an `Any` literal that does not decode stays raw.
+    const any = environment.lookupMessage("google.protobuf.Any").?;
+    var url = "type.googleapis.com/google.protobuf.DoubleValue".*;
+    var payload = ("\x0a" ++ huge).*;
+    var literal = try buildMessageLiteral(std.testing.allocator, &environment, any, &.{
+        .{ .field = any.lookupField("type_url").?, .value = .{ .string = &url } },
+        .{ .field = any.lookupField("value").?, .value = .{ .bytes = &payload } },
+    });
+    defer literal.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("google.protobuf.Any", literal.message.name);
+}
+
+test "protobuf-varint-shift-overflow: a varint has at most ten bytes and 64 bits" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+
+    try expectInvalidPayload(&environment, "google.protobuf.Empty", &@as([10]u8, @splat(0xff)));
+    try expectInvalidPayload(&environment, "google.protobuf.Empty", "\x08" ++ @as([9]u8, @splat(0xff)) ++ "\x02");
+
+    var cursor: usize = 0;
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), try decodeVarint(@as([9]u8, @splat(0xff)) ++ "\x01", &cursor));
+}
+
+test "protobuf-field-number-cast: field numbers outside 1..2^29-1 are rejected" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+
+    // Key 2^35 is field 2^32.
+    try expectInvalidPayload(&environment, "google.protobuf.Empty", "\x80\x80\x80\x80\x80\x01\x00");
+    // Field 2^29 and field 0.
+    try expectInvalidPayload(&environment, "google.protobuf.Empty", "\x80\x80\x80\x80\x10\x00");
+    try expectInvalidPayload(&environment, "google.protobuf.Empty", "\x00\x00");
+
+    // Field 2^29-1 is unknown to the message and skipped.
+    var last = try decodeMessage(std.testing.allocator, &environment, "google.protobuf.Empty", "\xf8\xff\xff\xff\x0f\x00");
+    last.deinit(std.testing.allocator);
+}
+
+fn appendLengthDelimited(out: *std.ArrayListUnmanaged(u8), key: u8, body: []const u8) !void {
+    try out.append(std.testing.allocator, key);
+    var len = body.len;
+    while (len >= 0x80) : (len >>= 7) try out.append(std.testing.allocator, @intCast((len & 0x7f) | 0x80));
+    try out.append(std.testing.allocator, @intCast(len));
+    try out.appendSlice(std.testing.allocator, body);
+}
+
+/// A `google.protobuf.Value` that holds `levels` nested lists.
+fn nestedListValue(levels: usize) !std.ArrayListUnmanaged(u8) {
+    var current: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer current.deinit(std.testing.allocator);
+    for (0..levels) |_| {
+        var list: std.ArrayListUnmanaged(u8) = .empty;
+        defer list.deinit(std.testing.allocator);
+        try appendLengthDelimited(&list, 0x0a, current.items);
+        current.clearRetainingCapacity();
+        try appendLengthDelimited(&current, 0x32, list.items);
+    }
+    return current;
+}
+
+test "protobuf-decode-recursion: nesting above 100 messages is rejected" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+
+    // Each list level is a `Value` and a `ListValue`.
+    var deepest = try nestedListValue(49);
+    defer deepest.deinit(std.testing.allocator);
+    var decoded = try decodeMessage(std.testing.allocator, &environment, "google.protobuf.Value", deepest.items);
+    decoded.deinit(std.testing.allocator);
+
+    var too_deep = try nestedListValue(50);
+    defer too_deep.deinit(std.testing.allocator);
+    try expectInvalidPayload(&environment, "google.protobuf.Value", too_deep.items);
+
+    var hostile = try nestedListValue(3000);
+    defer hostile.deinit(std.testing.allocator);
+    try expectInvalidPayload(&environment, "google.protobuf.Value", hostile.items);
+}
+
+fn decodeAndFree(allocator: std.mem.Allocator, environment: *const env.Env, message_name: []const u8, data: []const u8) !void {
+    var decoded = try decodeMessage(allocator, environment, message_name, data);
+    decoded.deinit(allocator);
+}
+
+fn buildAndFree(
+    allocator: std.mem.Allocator,
+    environment: *const env.Env,
+    desc: *const schema.MessageDecl,
+    inits: []const MessageFieldInit,
+) !void {
+    var built = try buildMessageLiteral(allocator, environment, desc, inits);
+    built.deinit(allocator);
+}
+
+test "allocation-failure-double-free: protobuf decoding and literals own each value once" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    const t = environment.types.builtins;
+
+    _ = try environment.addMessage("test.Owned");
+    try environment.addProtobufField("test.Owned", "name", 1, t.string_type, .{ .singular = .{ .scalar = .string } });
+    try environment.addProtobufField("test.Owned", "tags", 2, try environment.types.listOf(t.string_type), .{
+        .repeated = .{ .element = .{ .scalar = .string } },
+    });
+    try environment.addProtobufField("test.Owned", "labels", 3, try environment.types.mapOf(t.string_type, t.string_type), .{
+        .map = .{ .key = .string, .value = .{ .scalar = .string } },
+    });
+
+    // Every field occurs twice, and so do the key and the value of a map entry.
+    const payload = "\x0a\x01a\x0a\x01b" ++ "\x12\x01c\x12\x01d" ++
+        "\x1a\x0c\x0a\x01k\x0a\x01l\x12\x01v\x12\x01w" ++ "\x1a\x00";
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, decodeAndFree, .{ &environment, "test.Owned", payload });
+
+    const entry = "\x0a\x01k\x0a\x01l\x12\x03\x1a\x01v\x12\x03\x1a\x01w";
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, decodeAndFree, .{ &environment, "google.protobuf.Struct", "\x0a\x10" ++ entry ++ "\x0a\x00" });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, decodeAndFree, .{ &environment, "google.protobuf.ListValue", "\x0a\x03\x1a\x01v\x0a\x03\x1a\x01w" });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, decodeAndFree, .{ &environment, "google.protobuf.Any", "\x0a\x01u\x0a\x01v\x12\x01a\x12\x01b" });
+
+    const desc = environment.lookupMessage("test.Owned").?;
+    var text = "text".*;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, buildAndFree, .{
+        &environment,
+        desc,
+        @as([]const MessageFieldInit, &.{.{ .field = desc.lookupField("name").?, .value = .{ .string = &text } }}),
+    });
 }

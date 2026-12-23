@@ -12,6 +12,11 @@ pub const json_library = cel_env.Library{
     .install = installJsonLibrary,
 };
 
+/// Deepest nesting of arrays and objects that `json.unmarshal` and
+/// `json.marshal` accept, so that a value that parses can be written back.
+/// `std.json.Stringify` checks nesting up to 256.
+const max_json_depth = 250;
+
 fn installJsonLibrary(environment: *cel_env.Env) !void {
     const t = environment.types.builtins;
     _ = try environment.addFunction("json.unmarshal", false, &.{t.string_type}, t.dyn_type, evalJsonUnmarshal);
@@ -29,9 +34,12 @@ fn evalJsonUnmarshal(allocator: std.mem.Allocator, args: []const value.Value) ce
         .duplicate_field_behavior = .use_last,
         .ignore_unknown_fields = true,
         .parse_numbers = true,
-    }) catch return value.RuntimeError.TypeMismatch;
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return value.RuntimeError.TypeMismatch,
+    };
     defer parsed.deinit();
-    return jsonToValue(allocator, parsed.value) catch |err| switch (err) {
+    return jsonToValue(allocator, parsed.value, 0) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return value.RuntimeError.TypeMismatch,
     };
@@ -47,7 +55,7 @@ fn evalJsonMarshal(allocator: std.mem.Allocator, args: []const value.Value) cel_
         .options = .{},
     };
 
-    stringifyValueAsJson(allocator, args[0], &jws) catch |err| switch (err) {
+    stringifyValueAsJson(allocator, args[0], &jws, 0) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.WriteFailed => return error.OutOfMemory,
         error.UnsupportedJsonValue => return value.RuntimeError.TypeMismatch,
@@ -56,7 +64,9 @@ fn evalJsonMarshal(allocator: std.mem.Allocator, args: []const value.Value) cel_
     return .{ .string = try writer.toOwnedSlice() };
 }
 
-fn jsonToValue(allocator: std.mem.Allocator, json: std.json.Value) !value.Value {
+/// `depth` counts the arrays and objects around `json`.
+fn jsonToValue(allocator: std.mem.Allocator, json: std.json.Value, depth: u32) !value.Value {
+    if (depth >= max_json_depth and (json == .array or json == .object)) return error.TypeMismatch;
     return switch (json) {
         .null => .null,
         .bool => |b| .{ .bool = b },
@@ -77,7 +87,7 @@ fn jsonToValue(allocator: std.mem.Allocator, json: std.json.Value) !value.Value 
             }
             try out.ensureTotalCapacity(allocator, arr.items.len);
             for (arr.items) |item| {
-                out.appendAssumeCapacity(try jsonToValue(allocator, item));
+                out.appendAssumeCapacity(try jsonToValue(allocator, item, depth + 1));
             }
             break :blk .{ .list = out };
         },
@@ -93,9 +103,11 @@ fn jsonToValue(allocator: std.mem.Allocator, json: std.json.Value) !value.Value 
             try out.ensureTotalCapacity(allocator, obj.count());
             var it = obj.iterator();
             while (it.next()) |entry| {
+                var key = try value.string(allocator, entry.key_ptr.*);
+                errdefer key.deinit(allocator);
                 out.appendAssumeCapacity(.{
-                    .key = try value.string(allocator, entry.key_ptr.*),
-                    .value = try jsonToValue(allocator, entry.value_ptr.*),
+                    .key = key,
+                    .value = try jsonToValue(allocator, entry.value_ptr.*, depth + 1),
                 });
             }
             break :blk .{ .map = out };
@@ -109,7 +121,9 @@ fn stringifyValueAsJson(
     allocator: std.mem.Allocator,
     v: value.Value,
     jws: *std.json.Stringify,
+    depth: u32,
 ) JsonStringifyError!void {
+    if (depth >= max_json_depth and (v == .list or v == .map or v == .message)) return error.UnsupportedJsonValue;
     switch (v) {
         .null => try jws.write(null),
         .bool => |b| try jws.write(b),
@@ -140,7 +154,7 @@ fn stringifyValueAsJson(
         .enum_value => |enum_value| try jws.write(enum_value.value),
         .optional => |opt| {
             if (opt.value) |inner| {
-                try stringifyValueAsJson(allocator, inner.*, jws);
+                try stringifyValueAsJson(allocator, inner.*, jws, depth);
             } else {
                 try jws.write(null);
             }
@@ -148,7 +162,7 @@ fn stringifyValueAsJson(
         .list => |items| {
             try jws.beginArray();
             for (items.items) |item| {
-                try stringifyValueAsJson(allocator, item, jws);
+                try stringifyValueAsJson(allocator, item, jws, depth + 1);
             }
             try jws.endArray();
         },
@@ -157,7 +171,7 @@ fn stringifyValueAsJson(
             for (entries.items) |entry| {
                 if (entry.key != .string) return error.UnsupportedJsonValue;
                 try jws.objectField(entry.key.string);
-                try stringifyValueAsJson(allocator, entry.value, jws);
+                try stringifyValueAsJson(allocator, entry.value, jws, depth + 1);
             }
             try jws.endObject();
         },
@@ -165,7 +179,7 @@ fn stringifyValueAsJson(
             try jws.beginObject();
             for (msg.fields.items) |field| {
                 try jws.objectField(field.name);
-                try stringifyValueAsJson(allocator, field.value, jws);
+                try stringifyValueAsJson(allocator, field.value, jws, depth + 1);
             }
             try jws.endObject();
         },
@@ -203,7 +217,7 @@ test "json helpers convert duplicate fields and numeric strings" {
     });
     defer parsed.deinit();
 
-    var converted = try jsonToValue(std.testing.allocator, parsed.value);
+    var converted = try jsonToValue(std.testing.allocator, parsed.value, 0);
     defer converted.deinit(std.testing.allocator);
     try std.testing.expect(converted == .map);
 
@@ -217,12 +231,12 @@ test "json helpers convert duplicate fields and numeric strings" {
     }
     try std.testing.expect(saw_last_value);
 
-    var uint_value = try jsonToValue(std.testing.allocator, .{ .number_string = "18446744073709551615" });
+    var uint_value = try jsonToValue(std.testing.allocator, .{ .number_string = "18446744073709551615" }, 0);
     defer uint_value.deinit(std.testing.allocator);
     try std.testing.expect(uint_value == .uint);
     try std.testing.expectEqual(std.math.maxInt(u64), uint_value.uint);
 
-    var double_value = try jsonToValue(std.testing.allocator, .{ .number_string = "1.25e2" });
+    var double_value = try jsonToValue(std.testing.allocator, .{ .number_string = "1.25e2" }, 0);
     defer double_value.deinit(std.testing.allocator);
     try std.testing.expect(double_value == .double);
     try std.testing.expectApproxEqAbs(@as(f64, 125.0), double_value.double, 0.000_001);
@@ -243,4 +257,59 @@ test "json marshal covers bytes and optionals and rejects unsupported values" {
     var unsupported: value.Value = .{ .type_name = try std.testing.allocator.dupe(u8, "int") };
     defer unsupported.deinit(std.testing.allocator);
     try std.testing.expectError(value.RuntimeError.TypeMismatch, evalJsonMarshal(std.testing.allocator, &.{unsupported}));
+}
+
+fn nestedText(allocator: std.mem.Allocator, open: []const u8, close: []const u8, levels: usize) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (0..levels) |_| try out.appendSlice(allocator, open);
+    try out.append(allocator, '0');
+    for (0..levels) |_| try out.appendSlice(allocator, close);
+    return out.toOwnedSlice(allocator);
+}
+
+test "json-unmarshal-recursion: nesting above 250 is rejected" {
+    const shapes = [_][2][]const u8{ .{ "[", "]" }, .{ "{\"a\":", "}" } };
+    for (shapes) |shape| {
+        const limit = try nestedText(std.testing.allocator, shape[0], shape[1], max_json_depth);
+        defer std.testing.allocator.free(limit);
+        var parsed = try evalJsonUnmarshal(std.testing.allocator, &.{.{ .string = limit }});
+        defer parsed.deinit(std.testing.allocator);
+
+        // What parses can be written back.
+        var written = try evalJsonMarshal(std.testing.allocator, &.{parsed});
+        defer written.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(limit, written.string);
+
+        for ([_]usize{ max_json_depth + 1, 100_000 }) |levels| {
+            const deep = try nestedText(std.testing.allocator, shape[0], shape[1], levels);
+            defer std.testing.allocator.free(deep);
+            try std.testing.expectError(value.RuntimeError.TypeMismatch, evalJsonUnmarshal(std.testing.allocator, &.{.{ .string = deep }}));
+        }
+    }
+}
+
+test "json-marshal-depth-panic: a value nested above 250 is an error" {
+    var nested: value.Value = .{ .int = 0 };
+    defer nested.deinit(std.testing.allocator);
+    for (0..257) |_| {
+        var list: std.ArrayListUnmanaged(value.Value) = .empty;
+        try list.append(std.testing.allocator, nested);
+        nested = .{ .list = list };
+    }
+    try std.testing.expectError(value.RuntimeError.TypeMismatch, evalJsonMarshal(std.testing.allocator, &.{nested}));
+}
+
+fn callAndFree(
+    allocator: std.mem.Allocator,
+    function: *const fn (std.mem.Allocator, []const value.Value) cel_env.EvalError!value.Value,
+    args: []const value.Value,
+) !void {
+    var result = try function(allocator, args);
+    result.deinit(allocator);
+}
+
+test "allocation-failure-double-free: json reports OutOfMemory without leaks" {
+    var text = "{\"a\":[\"b\",{\"c\":\"d\"}],\"e\":\"f\"}".*;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ evalJsonUnmarshal, @as([]const value.Value, &.{.{ .string = &text }}) });
 }

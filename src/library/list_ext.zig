@@ -152,14 +152,29 @@ fn evalFirst(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Ev
     if (args.len != 1 or args[0] != .list) return value.RuntimeError.TypeMismatch;
     const items = args[0].list.items;
     if (items.len == 0) return value.optionalNone();
-    return value.optionalSome(allocator, try items[0].clone(allocator));
+    return optionalClone(allocator, items[0]);
 }
 
 fn evalLast(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1 or args[0] != .list) return value.RuntimeError.TypeMismatch;
     const items = args[0].list.items;
     if (items.len == 0) return value.optionalNone();
-    return value.optionalSome(allocator, try items[items.len - 1].clone(allocator));
+    return optionalClone(allocator, items[items.len - 1]);
+}
+
+fn optionalClone(allocator: std.mem.Allocator, item: value.Value) cel_env.EvalError!value.Value {
+    var copy = try item.clone(allocator);
+    errdefer copy.deinit(allocator);
+    return value.optionalSome(allocator, copy);
+}
+
+fn appendClone(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(value.Value),
+    item: value.Value,
+) cel_env.EvalError!void {
+    try out.ensureUnusedCapacity(allocator, 1);
+    out.appendAssumeCapacity(try item.clone(allocator));
 }
 
 // ---------------------------------------------------------------------------
@@ -263,7 +278,7 @@ fn appendFlattened(
         }
         return;
     }
-    try out.append(allocator, try item.clone(allocator));
+    try appendClone(allocator, out, item);
 }
 
 // ---------------------------------------------------------------------------
@@ -316,9 +331,7 @@ fn evalDistinct(allocator: std.mem.Allocator, args: []const value.Value) cel_env
                 break;
             }
         }
-        if (!found) {
-            try out.append(allocator, try item.clone(allocator));
-        }
+        if (!found) try appendClone(allocator, &out, item);
     }
 
     return .{ .list = out };
@@ -611,7 +624,6 @@ fn evalZip(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Eval
         }
         try pair.ensureTotalCapacity(allocator, 2);
         pair.appendAssumeCapacity(try list0[i].clone(allocator));
-        errdefer pair.items[0].deinit(allocator);
         pair.appendAssumeCapacity(try list1[i].clone(allocator));
         out.appendAssumeCapacity(.{ .list = pair });
     }
@@ -990,5 +1002,30 @@ test "list.zip pairs elements from two lists" {
         var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
         defer result.deinit(std.testing.allocator);
         try std.testing.expect(result.bool);
+    }
+}
+
+fn callAndFree(
+    allocator: std.mem.Allocator,
+    function: *const fn (std.mem.Allocator, []const value.Value) cel_env.EvalError!value.Value,
+    args: []const value.Value,
+) !void {
+    var result = try function(allocator, args);
+    result.deinit(allocator);
+}
+
+test "allocation-failure-double-free: list functions own each item once" {
+    var a = "a".*;
+    var b = "b".*;
+    var items: std.ArrayListUnmanaged(value.Value) = .empty;
+    defer items.deinit(std.testing.allocator);
+    try items.appendSlice(std.testing.allocator, &.{ .{ .string = &a }, .{ .string = &b } });
+    const list: value.Value = .{ .list = items };
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ evalZip, @as([]const value.Value, &.{ list, list }) });
+    for ([_]*const fn (std.mem.Allocator, []const value.Value) cel_env.EvalError!value.Value{
+        evalFirst, evalLast, evalDistinct, evalFlatten,
+    }) |function| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ function, @as([]const value.Value, &.{list}) });
     }
 }
