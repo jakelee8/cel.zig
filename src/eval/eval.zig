@@ -3963,6 +3963,8 @@ test "each link of an index chain is a node of the evaluation" {
     try environment.addVarTyped("m", try environment.types.mapOf(b.string_type, b.dyn_type));
     try environment.addVarTyped("i", b.string_type);
     try environment.addVarTyped("d", b.dyn_type);
+    // No expression reads it: a pattern on it changes only the path taken.
+    try environment.addVarTyped("unused", b.dyn_type);
 
     var activation = Activation.init(allocator);
     defer activation.deinit();
@@ -3973,7 +3975,7 @@ test "each link of an index chain is a node of the evaluation" {
     // Once as single links, and once as a whole chain, which any pattern makes
     // of it.
     for ([_]bool{ false, true }) |patterns| {
-        if (patterns) try activation.addUnknownVariable("d");
+        if (patterns) try activation.addUnknownVariable("unused");
         var program = try checker.compile(allocator, &environment, "m['a']['b']");
         defer program.deinit();
         var hooks: Hooks = .{};
@@ -4025,6 +4027,11 @@ test "each link of an index chain is a node of the evaluation" {
     var unknown = try eval(allocator, &ended, &activation);
     defer unknown.deinit(allocator);
     try std.testing.expect(unknown == .unknown);
+    try std.testing.expectEqual(1, unknown.unknown.causes.items.len);
+    const cause = unknown.unknown.causes.items[0].trail;
+    try std.testing.expectEqualStrings("m", cause.variable);
+    try std.testing.expectEqual(1, cause.qualifiers.items.len);
+    try std.testing.expectEqualStrings("a", cause.qualifiers.items[0].string);
 }
 
 test "a chain over an unknown root gives an error of its indexes before the root" {
