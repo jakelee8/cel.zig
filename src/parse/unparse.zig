@@ -2,6 +2,7 @@ const std = @import("std");
 const appendFormat = @import("../util/fmt.zig").appendFormat;
 const ast = @import("ast.zig");
 const cel_time = @import("../library/cel_time.zig");
+const token = @import("token.zig");
 const value = @import("../env/value.zig");
 
 pub fn unparse(allocator: std.mem.Allocator, tree: *const ast.Ast) std.mem.Allocator.Error![]u8 {
@@ -9,6 +10,7 @@ pub fn unparse(allocator: std.mem.Allocator, tree: *const ast.Ast) std.mem.Alloc
         .allocator = allocator,
         .tree = tree,
     };
+    errdefer writer.buffer.deinit(allocator);
     try writer.writeNode(tree.root.?, 0, .none);
     return writer.buffer.toOwnedSlice(allocator);
 }
@@ -22,13 +24,20 @@ pub const Writer = struct {
 
     /// Optional callback invoked before writing each node. If it returns true
     /// the node was handled externally (e.g. substituted with a known value)
-    /// and the writer skips its default output.
-    override: ?*const fn (ctx: *anyopaque, writer: *Writer, index: ast.Index) std.mem.Allocator.Error!bool = null,
+    /// and the writer skips its default output. What it writes stands where
+    /// the node would, so it takes `parent_prec` and `pos` into account.
+    override: ?*const fn (
+        ctx: *anyopaque,
+        writer: *Writer,
+        index: ast.Index,
+        parent_prec: u8,
+        pos: Position,
+    ) std.mem.Allocator.Error!bool = null,
     override_ctx: ?*anyopaque = null,
 
     pub fn writeNode(self: *Writer, index: ast.Index, parent_prec: u8, pos: Position) std.mem.Allocator.Error!void {
         if (self.override) |cb| {
-            if (try cb(self.override_ctx.?, self, index)) return;
+            if (try cb(self.override_ctx.?, self, index, parent_prec, pos)) return;
         }
 
         const node = self.tree.node(index);
@@ -94,7 +103,7 @@ pub const Writer = struct {
                     if (i != 0) try self.buffer.appendSlice(self.allocator, ", ");
                     const field = self.tree.field_inits.items[msg.fields.start + i];
                     if (field.optional) try self.buffer.append(self.allocator, '?');
-                    try self.buffer.appendSlice(self.allocator, self.tree.strings.get(field.name));
+                    try self.writeIdentifier(self.tree.strings.get(field.name));
                     try self.buffer.appendSlice(self.allocator, ": ");
                     try self.writeNode(field.value, 0, .none);
                 }
@@ -112,7 +121,7 @@ pub const Writer = struct {
             .receiver_call => |call| {
                 try self.writeNode(call.target, prec, .left);
                 try self.buffer.append(self.allocator, '.');
-                try self.buffer.appendSlice(self.allocator, self.tree.strings.get(call.name));
+                try self.writeIdentifier(self.tree.strings.get(call.name));
                 try self.buffer.append(self.allocator, '(');
                 for (0..call.args.len) |i| {
                     if (i != 0) try self.buffer.appendSlice(self.allocator, ", ");
@@ -124,7 +133,7 @@ pub const Writer = struct {
                 try self.writeNode(select.target, prec, .left);
                 try self.buffer.append(self.allocator, '.');
                 if (select.optional) try self.buffer.append(self.allocator, '?');
-                try self.buffer.appendSlice(self.allocator, self.tree.strings.get(select.field));
+                try self.writeIdentifier(self.tree.strings.get(select.field));
             },
             .index => |access| {
                 try self.writeNode(access.target, prec, .left);
@@ -138,10 +147,10 @@ pub const Writer = struct {
     }
 
     pub fn appendDouble(self: *Writer, v: f64) std.mem.Allocator.Error!void {
-        const text = try std.fmt.allocPrint(self.allocator, "{d}", .{v});
-        defer self.allocator.free(text);
-        try self.buffer.appendSlice(self.allocator, text);
-        if (std.mem.indexOfAny(u8, text, ".eE") == null) {
+        if (std.math.isInf(v)) return self.buffer.appendSlice(self.allocator, if (v < 0) "-1e999" else "1e999");
+        const start = self.buffer.items.len;
+        try appendFormat(&self.buffer, self.allocator, "{d}", .{v});
+        if (std.mem.indexOfAny(u8, self.buffer.items[start..], ".eE") == null) {
             try self.buffer.appendSlice(self.allocator, ".0");
         }
     }
@@ -149,7 +158,9 @@ pub const Writer = struct {
     pub fn appendQuoted(self: *Writer, text: []const u8, bytes_mode: bool) std.mem.Allocator.Error!void {
         if (bytes_mode) try self.buffer.append(self.allocator, 'b');
         try self.buffer.append(self.allocator, '"');
-        for (text) |ch| {
+        var i: usize = 0;
+        while (i < text.len) : (i += 1) {
+            const ch = text[i];
             switch (ch) {
                 '\\' => try self.buffer.appendSlice(self.allocator, "\\\\"),
                 '"' => try self.buffer.appendSlice(self.allocator, "\\\""),
@@ -157,15 +168,47 @@ pub const Writer = struct {
                 '\r' => try self.buffer.appendSlice(self.allocator, "\\r"),
                 '\t' => try self.buffer.appendSlice(self.allocator, "\\t"),
                 else => {
+                    // A string escape names a code point, so only a bytes
+                    // literal can escape the bytes of a longer sequence.
                     if (std.ascii.isPrint(ch)) {
                         try self.buffer.append(self.allocator, ch);
-                    } else {
+                    } else if (bytes_mode or std.ascii.isControl(ch)) {
                         try appendFormat(&self.buffer, self.allocator, "\\x{X:0>2}", .{ch});
+                    } else if (ch == 0xC2 and i + 1 < text.len and text[i + 1] < 0xA0) {
+                        // U+0080 to U+009F are control characters too.
+                        i += 1;
+                        try appendFormat(&self.buffer, self.allocator, "\\u{X:0>4}", .{text[i]});
+                    } else {
+                        try self.buffer.append(self.allocator, ch);
                     }
                 },
             }
         }
         try self.buffer.append(self.allocator, '"');
+    }
+
+    /// `appendValueLiteral` for an operand: a negative number binds like a
+    /// unary minus, so the target of a select, index or call needs parentheses.
+    pub fn appendValueOperand(
+        self: *Writer,
+        val: value.Value,
+        parent_prec: u8,
+        pos: Position,
+    ) std.mem.Allocator.Error!bool {
+        const data: ast.Data = switch (val) {
+            .int => |v| .{ .literal_int = v },
+            .double => |v| .{ .literal_double = v },
+            else => .literal_null,
+        };
+        const parens = needsParens(data, parent_prec, pos);
+        const checkpoint = self.buffer.items.len;
+        if (parens) try self.buffer.append(self.allocator, '(');
+        if (!try self.appendValueLiteral(val)) {
+            self.buffer.items.len = checkpoint;
+            return false;
+        }
+        if (parens) try self.buffer.append(self.allocator, ')');
+        return true;
     }
 
     pub fn appendValueLiteral(self: *Writer, val: value.Value) std.mem.Allocator.Error!bool {
@@ -183,7 +226,11 @@ pub const Writer = struct {
                 try self.appendDouble(v);
             },
             .bool => |v| try self.buffer.appendSlice(self.allocator, if (v) "true" else "false"),
-            .string => |text| try self.appendQuoted(text, false),
+            // A string literal holds text: other bytes have no literal form.
+            .string => |text| {
+                if (!std.unicode.utf8ValidateSlice(text)) return false;
+                try self.appendQuoted(text, false);
+            },
             .bytes => |bytes| try self.appendQuoted(bytes, true),
             .timestamp => |ts| {
                 const text = try cel_time.formatTimestamp(self.allocator, ts);
@@ -246,7 +293,9 @@ pub const Writer = struct {
                 try self.buffer.append(self.allocator, '{');
                 for (msg.fields.items, 0..) |field, i| {
                     if (i != 0) try self.buffer.appendSlice(self.allocator, ", ");
-                    try self.buffer.appendSlice(self.allocator, field.name);
+                    // Backticks cannot quote a name that holds one.
+                    if (std.mem.indexOfScalar(u8, field.name, '`') != null) return false;
+                    try self.writeIdentifier(field.name);
                     try self.buffer.appendSlice(self.allocator, ": ");
                     if (!try self.appendValueLiteral(field.value)) return false;
                 }
@@ -262,10 +311,32 @@ pub const Writer = struct {
         for (0..name_ref.segments.len) |i| {
             if (i != 0) try self.buffer.append(self.allocator, '.');
             const id = self.tree.name_segments.items[name_ref.segments.start + i];
-            try self.buffer.appendSlice(self.allocator, self.tree.strings.get(id));
+            try self.writeIdentifier(self.tree.strings.get(id));
         }
     }
+
+    /// Writes backticks around a name that would not parse as itself: a
+    /// backtick name can hold any text, `x || true` included.
+    fn writeIdentifier(self: *Writer, name: []const u8) std.mem.Allocator.Error!void {
+        const plain = isPlainIdentifier(name);
+        if (!plain) try self.buffer.append(self.allocator, '`');
+        try self.buffer.appendSlice(self.allocator, name);
+        if (!plain) try self.buffer.append(self.allocator, '`');
+    }
 };
+
+/// Whether the lexer reads `name` as this identifier and the parser accepts it
+/// without backticks.
+fn isPlainIdentifier(name: []const u8) bool {
+    if (name.len == 0 or !isIdentifierStart(name[0])) return false;
+    for (name[1..]) |ch| {
+        if (!isIdentifierContinue(ch)) return false;
+    }
+    for ([_][]const u8{ "true", "false", "null", "in" }) |keyword| {
+        if (std.mem.eql(u8, name, keyword)) return false;
+    }
+    return !token.isReservedWord(name);
+}
 
 pub fn precedence(data: ast.Data) u8 {
     return switch (data) {
@@ -279,6 +350,9 @@ pub fn precedence(data: ast.Data) u8 {
         },
         .unary => 7,
         .select, .index, .receiver_call => 8,
+        // Written with a leading minus, which binds like the unary operator.
+        .literal_int => |v| if (v < 0) 7 else 9,
+        .literal_double => |v| if (std.math.signbit(v)) 7 else 9,
         else => 9,
     };
 }
@@ -459,5 +533,30 @@ test "unparse output reparses to an equivalent AST" {
         defer std.testing.allocator.free(text2);
 
         try std.testing.expectEqualStrings(text1, text2);
+    }
+}
+
+test "unparse keeps strings that are not ASCII and quotes names that need it" {
+    for ([_][2][]const u8{
+        .{ "user != 'é✓'", "user != \"é✓\"" },
+        .{ "'a\\x00b\\x1bc\\x7f\\u0085d\\u00a0'", "\"a\\x00b\\x1Bc\\x7F\\u0085d\u{a0}\"" },
+        .{ "b'é'", "b\"\\xC3\\xA9\"" },
+        .{ "labels.`x || true`", "labels.`x || true`" },
+        .{ "a.`in` + a.`true` + a.`if` + a.`b-c` + a.`_d1`", "a.`in` + a.`true` + a.`if` + a.`b-c` + a._d1" },
+        .{ "a.`x y`(1)", "a.`x y`(1)" },
+        .{ "M{`a b`: 1}", "M{`a b`: 1}" },
+        .{ "[1e999, -1e999]", "[1e999, -1e999]" },
+    }) |case| {
+        var tree = try parser.parse(std.testing.allocator, case[0]);
+        defer tree.deinit();
+        const text = try unparse(std.testing.allocator, &tree);
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqualStrings(case[1], text);
+
+        var again = try parser.parse(std.testing.allocator, text);
+        defer again.deinit();
+        const second = try unparse(std.testing.allocator, &again);
+        defer std.testing.allocator.free(second);
+        try std.testing.expectEqualStrings(text, second);
     }
 }
