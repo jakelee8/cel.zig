@@ -100,6 +100,7 @@ fn compileParsedMode(
     // borrows all else from `environment`.
     var overlay = environment.types.extend(analysis_allocator);
     defer overlay.deinit();
+    overlay.max_depth = types.max_derived_type_depth;
     var view = environment.*;
     view.types = &overlay;
 
@@ -2017,6 +2018,76 @@ test "an absorbed error stays absorbed across a long logical chain" {
         const result = try program.evaluate(std.testing.allocator, .{}, .{});
         try std.testing.expectEqual(case.expected, result.bool);
     }
+}
+
+/// `head` followed by `stages` maps that each nest their input `inner` lists
+/// deep, so that the depths of the type multiply.
+fn appendDeepeningChain(source: *std.ArrayListUnmanaged(u8), head: []const u8, stages: usize, inner: usize) !void {
+    const allocator = std.testing.allocator;
+    try source.appendSlice(allocator, head);
+    for (0..stages) |_| {
+        try source.appendSlice(allocator, ".map(a, ");
+        for (0..inner) |_| try source.append(allocator, '[');
+        try source.append(allocator, 'a');
+        for (0..inner) |_| try source.append(allocator, ']');
+        try source.append(allocator, ')');
+    }
+}
+
+test "compile widens a type that would nest too deep to dyn" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(std.testing.allocator);
+
+    // A type within the limit stays whole.
+    try appendDeepeningChain(&source, "[1]", 1, 240);
+    var whole = try compile(std.testing.allocator, &environment, source.items);
+    defer whole.deinit();
+    const whole_name = try whole.outputType(std.testing.allocator);
+    defer std.testing.allocator.free(whole_name);
+    try std.testing.expect(std.mem.indexOf(u8, whole_name, "(int)") != null);
+
+    // 190 stages of 240 lists are 45,000 deep. The join of the two arms of the
+    // conditional took time quadratic in that depth.
+    source.clearRetainingCapacity();
+    try source.appendSlice(std.testing.allocator, "true ? ");
+    try appendDeepeningChain(&source, "[1]", 190, 240);
+    try source.appendSlice(std.testing.allocator, " : ");
+    try appendDeepeningChain(&source, "[1u]", 190, 240);
+    const start = nanoseconds();
+    var program = try compile(std.testing.allocator, &environment, source.items);
+    defer program.deinit();
+    try std.testing.expect(nanoseconds() - start < 20 * std.time.ns_per_s);
+    const name = try program.outputType(std.testing.allocator);
+    defer std.testing.allocator.free(name);
+    try std.testing.expect(name.len <= types.max_derived_type_depth * "list()".len);
+}
+
+test "compile widens a long chain of type parameters from the top" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(std.testing.allocator);
+
+    // Each `&&` operand binds the type of one empty list to a list of the
+    // next, so the result type walks one mapping per binding. A recursion over
+    // all of them exhausts the stack at 100,000 bindings.
+    const bindings = 1000;
+    try source.appendSlice(std.testing.allocator, "cel.block([");
+    for (0..bindings) |_| try source.appendSlice(std.testing.allocator, "[],");
+    try source.appendSlice(std.testing.allocator, "], ");
+    for (0..bindings - 1) |i| {
+        if (i != 0) try source.appendSlice(std.testing.allocator, " && ");
+        try @import("../util/fmt.zig").appendFormat(&source, std.testing.allocator, "[cel.index({d}), [cel.index({d})]] == []", .{ i, i + 1 });
+    }
+    try source.appendSlice(std.testing.allocator, " ? [] : cel.index(0))");
+
+    var program = try compile(std.testing.allocator, &environment, source.items);
+    defer program.deinit();
+    const name = try program.outputType(std.testing.allocator);
+    defer std.testing.allocator.free(name);
+    try std.testing.expectEqual((types.max_derived_type_depth - 1) * "list()".len + "dyn".len, name.len);
 }
 
 test {

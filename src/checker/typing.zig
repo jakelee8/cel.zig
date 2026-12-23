@@ -107,25 +107,39 @@ pub fn newTypeVar(comptime ErrorType: type, self: anytype) ErrorType!types.TypeR
 }
 
 pub fn substituteType(comptime ErrorType: type, self: anytype, ty: types.TypeRef, type_param_to_dyn: bool) ErrorType!types.TypeRef {
-    const target = try self.type_mappings.resolve(self.allocator, ty);
+    return substituteWithin(ErrorType, self, ty, type_param_to_dyn, types.max_derived_type_depth - 1);
+}
 
-    return switch (self.env.types.spec(target)) {
+/// `room` is the number of types that may still nest in one another above a
+/// leaf. The overlay limits the depth of a type that it holds, but a chain of
+/// mappings from one type parameter to a list of the next is as long as the
+/// expression makes it, so the recursion through it has to stop too.
+fn substituteWithin(comptime ErrorType: type, self: anytype, ty: types.TypeRef, type_param_to_dyn: bool, room: u32) ErrorType!types.TypeRef {
+    const target = try self.type_mappings.resolve(self.allocator, ty);
+    const spec = self.env.types.spec(target);
+    if (room == 0) switch (spec) {
+        // A declared type holds no type parameter of this compile.
+        .list, .map, .abstract, .wrapper => return if (self.env.types.isDeclared(target)) target else self.env.types.builtins.dyn_type,
+        else => {},
+    };
+
+    return switch (spec) {
         .type_param => if (type_param_to_dyn) self.env.types.builtins.dyn_type else target,
-        .list => |elem| self.env.types.listOf(try substituteType(ErrorType, self, elem, type_param_to_dyn)),
+        .list => |elem| self.env.types.listOf(try substituteWithin(ErrorType, self, elem, type_param_to_dyn, room - 1)),
         .map => |pair| self.env.types.mapOf(
-            try substituteType(ErrorType, self, pair.key, type_param_to_dyn),
-            try substituteType(ErrorType, self, pair.value, type_param_to_dyn),
+            try substituteWithin(ErrorType, self, pair.key, type_param_to_dyn, room - 1),
+            try substituteWithin(ErrorType, self, pair.value, type_param_to_dyn, room - 1),
         ),
         .abstract => |abstract_ty| blk: {
             var params: std.ArrayListUnmanaged(types.TypeRef) = .empty;
             defer params.deinit(self.allocator);
             try params.ensureTotalCapacity(self.allocator, abstract_ty.params.len);
             for (abstract_ty.params) |param| {
-                params.appendAssumeCapacity(try substituteType(ErrorType, self, param, type_param_to_dyn));
+                params.appendAssumeCapacity(try substituteWithin(ErrorType, self, param, type_param_to_dyn, room - 1));
             }
             break :blk try self.env.types.abstractOfParams(abstract_ty.name, params.items);
         },
-        .wrapper => |inner| self.env.types.wrapperOf(try substituteType(ErrorType, self, inner, type_param_to_dyn)),
+        .wrapper => |inner| self.env.types.wrapperOf(try substituteWithin(ErrorType, self, inner, type_param_to_dyn, room - 1)),
         else => target,
     };
 }
@@ -184,20 +198,26 @@ pub fn isNullableType(self: anytype, ty: types.TypeRef) bool {
 }
 
 pub fn notReferencedIn(self: anytype, param: types.TypeRef, within: types.TypeRef) bool {
+    return notReferencedWithin(self, param, within, types.max_derived_type_depth);
+}
+
+/// A chain deeper than `room` counts as a reference: the binding is refused.
+fn notReferencedWithin(self: anytype, param: types.TypeRef, within: types.TypeRef, room: u32) bool {
     var end = within;
     while (self.type_mappings.get(end)) |next| end = next;
     if (param == end) return false;
+    if (room == 0) return self.env.types.isDeclared(end);
 
     return switch (self.env.types.spec(end)) {
-        .list => |elem| notReferencedIn(self, param, elem),
-        .map => |pair| notReferencedIn(self, param, pair.key) and notReferencedIn(self, param, pair.value),
+        .list => |elem| notReferencedWithin(self, param, elem, room - 1),
+        .map => |pair| notReferencedWithin(self, param, pair.key, room - 1) and notReferencedWithin(self, param, pair.value, room - 1),
         .abstract => |abstract_ty| blk: {
             for (abstract_ty.params) |item| {
-                if (!notReferencedIn(self, param, item)) break :blk false;
+                if (!notReferencedWithin(self, param, item, room - 1)) break :blk false;
             }
             break :blk true;
         },
-        .wrapper => |inner| notReferencedIn(self, param, inner),
+        .wrapper => |inner| notReferencedWithin(self, param, inner, room - 1),
         else => true,
     };
 }

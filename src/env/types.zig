@@ -100,6 +100,14 @@ pub const EnumValueDecl = struct {
     value: i32,
 };
 
+/// The deepest type that a compile derives: a list, map, abstract or wrapper
+/// type that would nest deeper is `dyn` instead. It equals the depth of value
+/// above which the evaluator returns Overflow, so no value of a deeper type
+/// exists. Without it, expression text can nest a type tens of thousands deep,
+/// and the functions that recurse over a type exhaust the stack or take time
+/// quadratic in the depth.
+pub const max_derived_type_depth: u32 = 256;
+
 // -------------------------------------------------------------------------
 // High-level type descriptor (resolved lazily against a TypeProvider)
 // -------------------------------------------------------------------------
@@ -179,6 +187,12 @@ pub const TypeProvider = struct {
     /// Finds the type of each entry of `items`. A key borrows the slices of
     /// its entry.
     index: std.HashMapUnmanaged(TypeSpec, u32, SpecContext, std.hash_map.default_max_load_percentage) = .empty,
+    /// The nesting depth of each entry of `items`.
+    depths: std.ArrayListUnmanaged(u32) = .empty,
+    /// A type that would nest deeper than this is not added: its constructor
+    /// returns `dyn`. A compile sets it on the overlay that it derives types
+    /// in. Types that a host declares have no limit.
+    max_depth: u32 = std.math.maxInt(u32),
     /// Set when an allocation for a type fails. A `DynamicMatcher` returns
     /// `?TypeRef`, so it can only turn that failure into "no such overload".
     /// The checker reads this field to report OutOfMemory instead.
@@ -221,6 +235,7 @@ pub const TypeProvider = struct {
         for (self.items.items) |item| freeSpec(self.allocator, item);
         self.items.deinit(self.allocator);
         self.index.deinit(self.allocator);
+        self.depths.deinit(self.allocator);
         for (self.messages.items) |*msg| msg.deinit();
         self.messages.deinit(self.allocator);
         self.message_index.deinit(self.allocator);
@@ -236,6 +251,11 @@ pub const TypeProvider = struct {
             return self.items.items[idx - self.parent_len];
         }
         return self.items.items[idx];
+    }
+
+    /// Whether `ref` is a type of the provider that this one extends.
+    pub fn isDeclared(self: *const TypeProvider, ref: TypeRef) bool {
+        return self.parent != null and @intFromEnum(ref) < self.parent_len;
     }
 
     pub fn dynType(self: *const TypeProvider) TypeRef {
@@ -374,14 +394,41 @@ pub const TypeProvider = struct {
     fn intern(self: *TypeProvider, candidate: TypeSpec) !TypeRef {
         if (self.find(candidate)) |existing| return existing;
 
+        const depth = self.depthOfNew(candidate);
+        if (depth > self.max_depth) return self.builtins.dyn_type;
+
         errdefer self.alloc_failed = true;
         const owned = try dupeSpec(self.allocator, candidate);
         errdefer freeSpec(self.allocator, owned);
         const idx = self.len();
         try self.items.append(self.allocator, owned);
         errdefer _ = self.items.pop();
+        try self.depths.append(self.allocator, depth);
+        errdefer _ = self.depths.pop();
         try self.index.put(self.allocator, owned, idx);
         return @enumFromInt(idx);
+    }
+
+    fn depthOfNew(self: *const TypeProvider, candidate: TypeSpec) u32 {
+        return switch (candidate) {
+            .list, .wrapper => |child| 1 + self.depthOf(child),
+            .map => |m| 1 + @max(self.depthOf(m.key), self.depthOf(m.value)),
+            .abstract => |abstract_ty| blk: {
+                var deepest: u32 = 0;
+                for (abstract_ty.params) |param| deepest = @max(deepest, self.depthOf(param));
+                break :blk 1 + deepest;
+            },
+            else => 1,
+        };
+    }
+
+    fn depthOf(self: *const TypeProvider, ref: TypeRef) u32 {
+        const idx = @intFromEnum(ref);
+        if (self.parent) |parent| {
+            if (idx < self.parent_len) return parent.depthOf(ref);
+            return self.depths.items[idx - self.parent_len];
+        }
+        return self.depths.items[idx];
     }
 
     fn find(self: *const TypeProvider, ty_spec: TypeSpec) ?TypeRef {
