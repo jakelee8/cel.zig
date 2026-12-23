@@ -3,6 +3,7 @@ const cel_time = @import("cel_time.zig");
 const cel_env = @import("../env/env.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
+const optionalClone = @import("stdlib.zig").optionalClone;
 
 pub const list_library = cel_env.Library{
     .name = "cel.lib.ext.lists",
@@ -160,12 +161,6 @@ fn evalLast(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Eva
     const items = args[0].list.items;
     if (items.len == 0) return value.optionalNone();
     return optionalClone(allocator, items[items.len - 1]);
-}
-
-fn optionalClone(allocator: std.mem.Allocator, item: value.Value) cel_env.EvalError!value.Value {
-    var copy = try item.clone(allocator);
-    errdefer copy.deinit(allocator);
-    return value.optionalSome(allocator, copy);
 }
 
 fn appendClone(
@@ -1005,15 +1000,6 @@ test "list.zip pairs elements from two lists" {
     }
 }
 
-fn callAndFree(
-    allocator: std.mem.Allocator,
-    function: *const fn (std.mem.Allocator, []const value.Value) cel_env.EvalError!value.Value,
-    args: []const value.Value,
-) !void {
-    var result = try function(allocator, args);
-    result.deinit(allocator);
-}
-
 test "allocation-failure-double-free: list functions own each item once" {
     var a = "a".*;
     var b = "b".*;
@@ -1029,3 +1015,5 @@ test "allocation-failure-double-free: list functions own each item once" {
         try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ function, @as([]const value.Value, &.{list}) });
     }
 }
+
+const callAndFree = @import("../util/alloc_check.zig").callAndFree;

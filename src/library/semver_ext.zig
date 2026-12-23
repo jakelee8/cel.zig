@@ -271,20 +271,6 @@ test "semver-normalize-truncation: normalization keeps the text after the third 
     }
 }
 
-fn callAndFree(
-    allocator: std.mem.Allocator,
-    function: *const fn (std.mem.Allocator, []const value.Value) cel_env.EvalError!value.Value,
-    args: []const value.Value,
-) !void {
-    var result = try function(allocator, args);
-    result.deinit(allocator);
-}
-
-fn cloneAndFree(allocator: std.mem.Allocator, source: value.Value) !void {
-    var copy = try source.clone(allocator);
-    copy.deinit(allocator);
-}
-
 test "allocation-failure-double-free: semver values report OutOfMemory" {
     var text = "v1.2-rc".*;
     var strict = "1.2.3-rc.1".*;
@@ -297,3 +283,6 @@ test "allocation-failure-double-free: semver values report OutOfMemory" {
     defer source.deinit(std.testing.allocator);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneAndFree, .{source});
 }
+
+const callAndFree = @import("../util/alloc_check.zig").callAndFree;
+const cloneAndFree = @import("../util/alloc_check.zig").cloneAndFree;

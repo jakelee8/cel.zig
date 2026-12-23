@@ -69,13 +69,20 @@ fn evalOptionalNone(_: std.mem.Allocator, args: []const value.Value) cel_env.Eva
 
 fn evalOptionalOf(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1) return value.RuntimeError.TypeMismatch;
-    return value.optionalSome(allocator, try args[0].clone(allocator));
+    return optionalClone(allocator, args[0]);
 }
 
 fn evalOptionalOfNonZeroValue(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1) return value.RuntimeError.TypeMismatch;
     if (isZeroValue(args[0])) return value.optionalNone();
-    return value.optionalSome(allocator, try args[0].clone(allocator));
+    return optionalClone(allocator, args[0]);
+}
+
+/// An optional that owns a copy of `item`.
+pub fn optionalClone(allocator: std.mem.Allocator, item: value.Value) cel_env.EvalError!value.Value {
+    var copy = try item.clone(allocator);
+    errdefer copy.deinit(allocator);
+    return value.optionalSome(allocator, copy);
 }
 
 fn evalOptionalHasValue(_: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -1108,4 +1115,12 @@ test "timestamp-int-unchecked: timestamp(int) outside years 1 to 9999 is an over
         const at_bound = try evalTimestamp(std.testing.allocator, &.{.{ .int = seconds }});
         try std.testing.expectEqual(seconds, at_bound.timestamp.seconds);
     }
+}
+
+test "allocation-failure-double-free: optional constructors own the clone once" {
+    const callAndFree = @import("../util/alloc_check.zig").callAndFree;
+    var text = "a".*;
+    const args: []const value.Value = &.{.{ .string = &text }};
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ evalOptionalOf, args });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ evalOptionalOfNonZeroValue, args });
 }

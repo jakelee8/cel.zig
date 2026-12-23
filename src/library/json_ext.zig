@@ -300,16 +300,9 @@ test "json-marshal-depth-panic: a value nested above 250 is an error" {
     try std.testing.expectError(value.RuntimeError.TypeMismatch, evalJsonMarshal(std.testing.allocator, &.{nested}));
 }
 
-fn callAndFree(
-    allocator: std.mem.Allocator,
-    function: *const fn (std.mem.Allocator, []const value.Value) cel_env.EvalError!value.Value,
-    args: []const value.Value,
-) !void {
-    var result = try function(allocator, args);
-    result.deinit(allocator);
-}
-
 test "allocation-failure-double-free: json reports OutOfMemory without leaks" {
     var text = "{\"a\":[\"b\",{\"c\":\"d\"}],\"e\":\"f\"}".*;
     try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ evalJsonUnmarshal, @as([]const value.Value, &.{.{ .string = &text }}) });
 }
+
+const callAndFree = @import("../util/alloc_check.zig").callAndFree;

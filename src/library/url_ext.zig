@@ -337,20 +337,6 @@ test "url-decode-before-split: escaped separators stay inside their part" {
     }
 }
 
-fn callAndFree(
-    allocator: std.mem.Allocator,
-    function: *const fn (std.mem.Allocator, []const value.Value) cel_env.EvalError!value.Value,
-    args: []const value.Value,
-) !void {
-    var result = try function(allocator, args);
-    result.deinit(allocator);
-}
-
-fn cloneAndFree(allocator: std.mem.Allocator, source: value.Value) !void {
-    var copy = try source.clone(allocator);
-    copy.deinit(allocator);
-}
-
 test "allocation-failure-double-free: url values report OutOfMemory" {
     var text = "https://[::1]:80/a%2Fb c?k=a&k=b&other=%61".*;
     const args: []const value.Value = &.{.{ .string = &text }};
@@ -366,3 +352,6 @@ test "allocation-failure-double-free: url values report OutOfMemory" {
         try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ getter, @as([]const value.Value, &.{source}) });
     }
 }
+
+const callAndFree = @import("../util/alloc_check.zig").callAndFree;
+const cloneAndFree = @import("../util/alloc_check.zig").cloneAndFree;

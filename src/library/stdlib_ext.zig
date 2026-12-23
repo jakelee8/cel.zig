@@ -1839,15 +1839,6 @@ test "format-precision-unbounded: a precision above 1000 is an error" {
     try expectCelResult(&environment, "'%.1000f'.format([1.0]).size()", .{ .int = 1002 });
 }
 
-fn callAndFree(
-    allocator: std.mem.Allocator,
-    function: *const fn (std.mem.Allocator, []const value.Value) cel_env.EvalError!value.Value,
-    args: []const value.Value,
-) !void {
-    var result = try function(allocator, args);
-    result.deinit(allocator);
-}
-
 test "allocation-failure-double-free: string splits own each part once" {
     var text = "a,b,c".*;
     var comma = ",".*;
@@ -1862,3 +1853,5 @@ test "allocation-failure-double-free: string splits own each part once" {
         try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ function, args });
     }
 }
+
+const callAndFree = @import("../util/alloc_check.zig").callAndFree;

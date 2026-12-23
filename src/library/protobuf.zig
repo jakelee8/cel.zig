@@ -1178,7 +1178,7 @@ fn packedWireType(raw: schema.ProtoValueType) u64 {
     };
 }
 
-/// The one bounds check of the decoder. `cursor` never passes `data.len`.
+/// The bounds check of every read except a varint. `cursor` never passes `data.len`.
 fn takeBytes(data: []const u8, cursor: *usize, len: u64) ![]const u8 {
     if (len > data.len - cursor.*) return error.InvalidValue;
     const slice = data[cursor.*..][0..@intCast(len)];
