@@ -11,6 +11,7 @@ const InlineList = @import("../util/inline_list.zig").InlineList;
 const partial = @import("partial.zig");
 const protobuf = @import("../library/protobuf.zig");
 const scratch_mod = @import("scratch.zig");
+const static_bool = @import("../compiler/static_bool.zig");
 const stdlib = @import("../library/stdlib.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
@@ -290,7 +291,7 @@ const Evaluator = struct {
             .conditional => |c| self.evalConditional(c),
             .list => |range| self.evalList(range),
             .map => |range| self.evalMap(range),
-            .index, .select => self.evalChain(index, false),
+            .index, .select => self.evalAccess(index, false),
             .call => |call| self.evalCall(index, call.args, null),
             .receiver_call => |call| self.evalCall(index, call.args, call.target),
             .message => |msg| self.evalMessage(msg),
@@ -433,17 +434,35 @@ const Evaluator = struct {
     }
 
     fn evalLogical(self: *Evaluator, binary: ast.Binary) env.EvalError!value.Value {
-        var lhs = try self.evalLogicOutcome(binary.left);
-        defer lhs.deinit(self.allocator);
-
-        if (!self.exhaustive and lhs == .bool) {
-            if (binary.op == .logical_and and !lhs.bool) return .{ .bool = false };
-            if (binary.op == .logical_or and lhs.bool) return .{ .bool = true };
+        const deciding = binary.op == .logical_or;
+        const left = self.evalNode(binary.left);
+        // Two bools, the common case, need no outcome: copying one costs.
+        if (boolOf(left)) |lhs| {
+            if (lhs == deciding and !self.exhaustive) return .{ .bool = deciding };
+            const right = self.evalNode(binary.right);
+            if (boolOf(right)) |rhs| return .{ .bool = if (deciding) lhs or rhs else lhs and rhs };
+            return self.evalMixedLogical(binary, left, right);
         }
+        return self.evalMixedLogical(binary, left, null);
+    }
 
-        var rhs = try self.evalLogicOutcome(binary.right);
+    fn boolOf(result: env.EvalError!value.Value) ?bool {
+        const val = result catch return null;
+        return if (val == .bool) val.bool else null;
+    }
+
+    /// `&&` and `||` with an operand that is no bool. `right` is the right
+    /// operand when it is already evaluated, and only after a bool `left`.
+    noinline fn evalMixedLogical(
+        self: *Evaluator,
+        binary: ast.Binary,
+        left: env.EvalError!value.Value,
+        right: ?env.EvalError!value.Value,
+    ) env.EvalError!value.Value {
+        var lhs = try self.outcomeOf(left);
+        defer lhs.deinit(self.allocator);
+        var rhs = try self.outcomeOf(right orelse self.evalNode(binary.right));
         defer rhs.deinit(self.allocator);
-
         return switch (binary.op) {
             .logical_and => self.combineLogicalAnd(lhs, rhs),
             .logical_or => self.combineLogicalOr(lhs, rhs),
@@ -464,7 +483,7 @@ const Evaluator = struct {
         var out = try self.evalNode(taken);
         errdefer out.deinit(self.allocator);
         // Evaluate the other branch too, and drop its value and its CEL error.
-        var other = try self.evalLogicOutcome(if (cond.bool) conditional.else_expr else conditional.then_expr);
+        var other = try self.outcomeOf(self.evalNode(if (cond.bool) conditional.else_expr else conditional.then_expr));
         other.deinit(self.allocator);
         return out;
     }
@@ -514,18 +533,25 @@ const Evaluator = struct {
         try out.ensureTotalCapacity(self.allocator, range.len);
         for (0..range.len) |i| {
             const entry = self.program.ast.map_entries.items[range.start + i];
-            // What moves into the result is left `.null` here.
+            // An entry that is not appended is freed where it is left. Freeing
+            // by a `defer` costs a call for each entry that is appended.
             var key = try self.evalNode(entry.key);
-            defer key.deinit(self.allocator);
+            errdefer key.deinit(self.allocator);
             if (key == .unknown) {
                 try unknowns.merge(self.allocator, &key.unknown);
+                key.deinit(self.allocator);
                 saw_unknown = true;
                 continue;
             }
-            var val = try self.evalElement(entry.value, entry.optional) orelse continue;
-            defer val.deinit(self.allocator);
+            var val = try self.evalElement(entry.value, entry.optional) orelse {
+                key.deinit(self.allocator);
+                continue;
+            };
+            errdefer val.deinit(self.allocator);
             if (val == .unknown) {
                 try unknowns.merge(self.allocator, &val.unknown);
+                key.deinit(self.allocator);
+                val.deinit(self.allocator);
                 saw_unknown = true;
                 continue;
             }
@@ -537,8 +563,6 @@ const Evaluator = struct {
                 .key = key,
                 .value = val,
             });
-            key = .null;
-            val = .null;
         }
         if (saw_unknown) {
             for (out.items) |*entry| {
@@ -577,6 +601,37 @@ const Evaluator = struct {
         }
     };
 
+    /// A select or an index. With `presence`, `node` is the argument of `has`.
+    fn evalAccess(self: *Evaluator, node: ast.Index, presence: bool) env.EvalError!value.Value {
+        // Only patterns need the chain as a whole.
+        if (self.activation.unknown_patterns.items.len != 0) return self.evalChain(node, presence);
+        return self.evalLink(node, presence);
+    }
+
+    /// One link over its target, which is evaluated as any node is.
+    fn evalLink(self: *Evaluator, node: ast.Index, presence: bool) env.EvalError!value.Value {
+        const data = self.program.ast.node(node).data;
+        const target = switch (data) {
+            .select => |select| select.target,
+            .index => |access| access.target,
+            else => return value.RuntimeError.NoMatchingOverload,
+        };
+        // `has` asks about its argument's field, not about a name.
+        if (!presence and data == .select) {
+            if (try self.lookupQualifiedValue(node)) |resolved| return resolved;
+        }
+        var link: Link = .{ .node = node };
+        defer if (link.operand) |*operand| operand.deinit(self.allocator);
+        var input = try self.evalNode(target);
+        if (data == .index and readsOperand(input, presence)) {
+            link.operand = self.evalNode(data.index.index) catch |err| {
+                input.deinit(self.allocator);
+                return err;
+            };
+        }
+        return self.linkValue(&link, input, presence);
+    }
+
     /// Evaluates the chain of selects and indexes that ends at `outer`, from
     /// the expression it reads from outward, with each index expression
     /// evaluated once. The caller enters and leaves `outer`; this function
@@ -593,9 +648,7 @@ const Evaluator = struct {
         // What the next link outward reads, and then what it gives.
         var current: value.Value = .null;
         errdefer current.deinit(self.allocator);
-        if (self.activation.unknown_patterns.items.len != 0) {
-            if (try self.matchChain(&chain, &current)) return current;
-        }
+        if (try self.matchChain(&chain, &current)) return current;
         var start: usize = 0;
         if (!try self.startInside(&chain, presence, &start, &current)) current = try self.evalNode(chain.root);
 
@@ -704,7 +757,6 @@ const Evaluator = struct {
         out: *value.Value,
     ) env.EvalError!bool {
         const links = chain.links.itemsMut();
-        const root_name = self.rootName(chain);
         while (start.* < links.len) : (start.* += 1) {
             const node = links[start.*].node;
             if (start.* != 0) {
@@ -719,8 +771,7 @@ const Evaluator = struct {
             }
             // `has` asks about its argument's field, not about a name.
             if (presence and start.* == 0) continue;
-            const name_ref = root_name orelse continue;
-            if (try self.lookupQualifiedValue(name_ref, links[start.*..])) |resolved| {
+            if (try self.lookupQualifiedValue(node)) |resolved| {
                 out.* = resolved;
                 if (start.* != 0) try self.leaveNode(node, out);
                 return true;
@@ -879,7 +930,7 @@ const Evaluator = struct {
     }
 
     fn evalHasMacro(self: *Evaluator, args_range: ast.Range) env.EvalError!value.Value {
-        return self.evalChain(self.program.ast.expr_ranges.items[args_range.start], true);
+        return self.evalAccess(self.program.ast.expr_ranges.items[args_range.start], true);
     }
 
     fn evalBindMacro(self: *Evaluator, args_range: ast.Range) env.EvalError!value.Value {
@@ -1509,41 +1560,40 @@ const Evaluator = struct {
         };
     }
 
+    /// The value of the dotted name that `node` spells with its plain selects.
+    /// Null when it is no such name, a macro binds its root, or nothing has
+    /// the name.
+    fn lookupQualifiedValue(self: *Evaluator, node: ast.Index) env.EvalError!?value.Value {
+        var root = node;
+        while (self.program.ast.node(root).data == .select) {
+            const select = self.program.ast.node(root).data.select;
+            if (select.optional) return null;
+            root = select.target;
+        }
+        switch (self.program.ast.node(root).data) {
+            .ident => |name_ref| if (self.isLocalName(name_ref)) return null,
+            else => return null,
+        }
+        var buffer: std.ArrayListUnmanaged(u8) = .empty;
+        defer buffer.deinit(self.allocator);
+        var absolute = false;
+        _ = try static_bool.appendQualifiedName(self.allocator, &self.program.ast, node, &buffer, &absolute);
+        const name = buffer.items;
+        if (try self.lookupActivationScoped(name, absolute)) |resolved| {
+            return try self.cloneValue(resolved);
+        }
+        if (try self.program.env.lookupConstScoped(self.allocator, name, absolute)) |constant| {
+            return try self.cloneValue(constant.value);
+        }
+        return self.typeNamed(name, absolute);
+    }
+
     /// The type that `name` denotes, under the full name of the message that it
     /// finds, so that the value does not depend on the container.
     fn typeNamed(self: *Evaluator, name: []const u8, absolute: bool) env.EvalError!?value.Value {
         if (types.isBuiltinTypeDenotation(name)) return try value.typeNameValue(self.allocator, name);
         const message = try self.program.env.lookupMessageScoped(self.allocator, name, absolute) orelse return null;
         return try value.typeNameValue(self.allocator, message.name);
-    }
-
-    /// The value of the dotted name that a root name and the plain selects
-    /// around it spell, `links` from the outer one inward. Null when a link is
-    /// no plain select or nothing has the name.
-    fn lookupQualifiedValue(self: *Evaluator, root: ast.NameRef, links: []const Link) env.EvalError!?value.Value {
-        for (links) |link| switch (self.program.ast.node(link.node).data) {
-            .select => |select| if (select.optional) return null,
-            else => return null,
-        };
-        var buffer: std.ArrayListUnmanaged(u8) = .empty;
-        defer buffer.deinit(self.allocator);
-        try buffer.resize(self.allocator, joinedNameRefLen(&self.program.ast, root));
-        writeJoinedNameRef(&self.program.ast, root, buffer.items);
-        var i = links.len;
-        while (i > 0) {
-            i -= 1;
-            try buffer.append(self.allocator, '.');
-            const select = self.program.ast.node(links[i].node).data.select;
-            try buffer.appendSlice(self.allocator, self.program.ast.strings.get(select.field));
-        }
-        const name = buffer.items;
-        if (try self.lookupActivationScoped(name, root.absolute)) |resolved| {
-            return try self.cloneValue(resolved);
-        }
-        if (try self.program.env.lookupConstScoped(self.allocator, name, root.absolute)) |constant| {
-            return try self.cloneValue(constant.value);
-        }
-        return self.typeNamed(name, root.absolute);
     }
 
     fn joinNameRefInto(
@@ -1665,10 +1715,6 @@ const Evaluator = struct {
             matched = true;
         }
         return matched;
-    }
-
-    fn evalLogicOutcome(self: *Evaluator, index: ast.Index) env.EvalError!LogicOutcome {
-        return self.outcomeOf(self.evalNode(index));
     }
 
     /// What an operand of `&&`, `||` or a predicate gives. CEL lets these
