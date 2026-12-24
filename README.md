@@ -270,7 +270,7 @@ zig build perf    # run benchmarks locally
 
 ## Building
 
-Requires Zig 0.17. A native build links libc. A `wasm32-freestanding` build needs no libc: it has no clock, so `deadline_ns` is not enforced, and it rejects a named timezone.
+Requires Zig 0.17. A native build links libc. A `wasm32-freestanding` build needs no libc unless it installs `cel.strings`, whose `format` calls `snprintf`: it has no clock, so `deadline_ns` is not enforced, and it rejects a named timezone.
 
 ```sh
 zig build              # build library and perf binary
