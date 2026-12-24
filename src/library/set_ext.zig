@@ -173,6 +173,9 @@ test "sets.* honor CEL == semantics for cross-type, NaN, and maps" {
         .{ .expr = "sets.contains([1], [1u])", .expected = true },
         .{ .expr = "sets.equivalent([1u, 2], [1, 2u])", .expected = true },
         .{ .expr = "sets.intersects([1.0], [1])", .expected = true },
+        // 2^53 + 1 rounds to the double 2^53, and is not equal to it.
+        .{ .expr = "sets.contains([9007199254740992.0], [9007199254740993])", .expected = false },
+        .{ .expr = "sets.intersects([9007199254740992.0], [9007199254740993])", .expected = false },
         // NaN is never equal to itself in CEL, so no NaN element can be matched.
         .{ .expr = "sets.contains([double('NaN')], [double('NaN')])", .expected = false },
         .{ .expr = "sets.intersects([double('NaN')], [double('NaN')])", .expected = false },

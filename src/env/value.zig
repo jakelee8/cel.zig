@@ -266,36 +266,27 @@ pub const Value = union(enum) {
     }
 
     /// CEL-semantic equality. Matches `==` in expressions:
-    ///   - cross-type numeric promotion (int/uint/double interchangeable)
+    ///   - int, uint and double equal when they are one number, with no rounding
     ///   - NaN never equals anything (IEEE-754)
     ///   - maps and messages compared by content, order-independent
     ///   - lists compared positionally
     ///
-    /// Compares an integer with a double by rounding it. It charges no limit:
-    /// a function of a host that compares large values calls `equal`.
+    /// It charges no limit: a function of a host that compares large values
+    /// calls `equal`.
     pub fn eql(a: Value, b: Value) bool {
         // Only a meter can fail.
-        return a.equalMetered(.rounded, null, b) catch unreachable;
+        return a.equalMetered(null, b) catch unreachable;
     }
-
-    /// How an integer compares with a double: `exact` as `==` does, `rounded`
-    /// by the double that is next to the integer.
-    pub const NumericRule = enum { exact, rounded };
 
     /// The one comparison of two values. It charges the meter of `allocator`
     /// for each value and each byte that it compares.
-    pub fn equal(
-        comptime rule: NumericRule,
-        allocator: std.mem.Allocator,
-        a: Value,
-        b: Value,
-    ) limits.Error!bool {
-        return a.equalMetered(rule, limits.Meter.of(allocator), b);
+    pub fn equal(allocator: std.mem.Allocator, a: Value, b: Value) limits.Error!bool {
+        return a.equalMetered(limits.Meter.of(allocator), b);
     }
 
-    fn equalMetered(a: Value, comptime rule: NumericRule, meter: ?*limits.Meter, b: Value) limits.Error!bool {
+    fn equalMetered(a: Value, meter: ?*limits.Meter, b: Value) limits.Error!bool {
         if (meter) |m| try m.spend(limits.step);
-        if (isNumeric(a) and isNumeric(b)) return numericEql(rule, a, b);
+        if (isNumeric(a) and isNumeric(b)) return numericEql(a, b);
 
         const tag_a = std.meta.activeTag(a);
         const tag_b = std.meta.activeTag(b);
@@ -316,13 +307,13 @@ pub const Value = union(enum) {
             .optional => |opt| blk: {
                 if (opt.value == null) break :blk b.optional.value == null;
                 if (b.optional.value == null) break :blk false;
-                break :blk opt.value.?.*.equalMetered(rule, meter, b.optional.value.?.*);
+                break :blk opt.value.?.*.equalMetered(meter, b.optional.value.?.*);
             },
             .type_name => |v| bytesEql(meter, v, b.type_name),
             .list => |items| blk: {
                 if (items.items.len != b.list.items.len) break :blk false;
                 for (items.items, b.list.items) |lhs, rhs| {
-                    if (!try lhs.equalMetered(rule, meter, rhs)) break :blk false;
+                    if (!try lhs.equalMetered(meter, rhs)) break :blk false;
                 }
                 break :blk true;
             },
@@ -331,8 +322,8 @@ pub const Value = union(enum) {
                 for (entries.items) |left_entry| {
                     var found = false;
                     for (b.map.items) |right_entry| {
-                        if (!try left_entry.key.equalMetered(rule, meter, right_entry.key)) continue;
-                        if (!try left_entry.value.equalMetered(rule, meter, right_entry.value)) break :blk false;
+                        if (!try left_entry.key.equalMetered(meter, right_entry.key)) continue;
+                        if (!try left_entry.value.equalMetered(meter, right_entry.value)) break :blk false;
                         found = true;
                         break;
                     }
@@ -347,7 +338,7 @@ pub const Value = union(enum) {
                     var found = false;
                     for (b.message.fields.items) |right_field| {
                         if (!try bytesEql(meter, left_field.name, right_field.name)) continue;
-                        if (!try left_field.value.equalMetered(rule, meter, right_field.value)) break :blk false;
+                        if (!try left_field.value.equalMetered(meter, right_field.value)) break :blk false;
                         found = true;
                         break;
                     }
@@ -364,30 +355,31 @@ pub const Value = union(enum) {
         return std.mem.eql(u8, a, b);
     }
 
-    fn isNumeric(v: Value) bool {
+    pub fn isNumeric(v: Value) bool {
         return switch (v) {
             .int, .uint, .double => true,
             else => false,
         };
     }
 
-    fn numericEql(comptime rule: NumericRule, a: Value, b: Value) bool {
+    /// Whether two numbers are one number. An integer is never rounded.
+    fn numericEql(a: Value, b: Value) bool {
         return switch (a) {
             .int => |lhs| switch (b) {
                 .int => lhs == b.int,
                 .uint => lhs >= 0 and @as(u64, @intCast(lhs)) == b.uint,
-                .double => intEqlDouble(rule, i64, lhs, b.double),
+                .double => intEqlDouble(i64, lhs, b.double),
                 else => unreachable,
             },
             .uint => |lhs| switch (b) {
                 .int => b.int >= 0 and lhs == @as(u64, @intCast(b.int)),
                 .uint => lhs == b.uint,
-                .double => intEqlDouble(rule, u64, lhs, b.double),
+                .double => intEqlDouble(u64, lhs, b.double),
                 else => unreachable,
             },
             .double => |lhs| switch (b) {
-                .int => intEqlDouble(rule, i64, b.int, lhs),
-                .uint => intEqlDouble(rule, u64, b.uint, lhs),
+                .int => intEqlDouble(i64, b.int, lhs),
+                .uint => intEqlDouble(u64, b.uint, lhs),
                 .double => lhs == b.double,
                 else => unreachable,
             },
@@ -395,14 +387,58 @@ pub const Value = union(enum) {
         };
     }
 
-    fn intEqlDouble(comptime rule: NumericRule, comptime Int: type, int: Int, double: f64) bool {
-        if (rule == .rounded) return @as(f64, @floatFromInt(int)) == double;
+    fn intEqlDouble(comptime Int: type, int: Int, double: f64) bool {
         // The double has no fraction and is in the range of the integer type.
         // NaN fails each comparison.
         const low: f64 = @floatFromInt(std.math.minInt(Int));
         const high: f64 = if (Int == i64) 0x1p63 else 0x1p64;
         if (!(double >= low and double < high) or @trunc(double) != double) return false;
         return int == @as(Int, @intFromFloat(double));
+    }
+
+    /// The one order of two numbers, each an int, a uint or a double. Two
+    /// integers order exactly. An integer orders against a double as the double
+    /// that is nearest to it, as the conformance suite requires, so an order
+    /// can be `eq` for two numbers that are not equal. Null when one is NaN.
+    pub fn orderNumbers(a: Value, b: Value) ?std.math.Order {
+        return switch (a) {
+            inline .int, .uint => |lhs| switch (b) {
+                inline .int, .uint => |rhs| std.math.order(lhs, rhs),
+                .double => |rhs| orderDoubles(@floatFromInt(lhs), rhs),
+                else => unreachable,
+            },
+            .double => |lhs| switch (b) {
+                inline .int, .uint => |rhs| orderDoubles(lhs, @floatFromInt(rhs)),
+                .double => |rhs| orderDoubles(lhs, rhs),
+                else => unreachable,
+            },
+            else => unreachable,
+        };
+    }
+
+    fn orderDoubles(a: f64, b: f64) ?std.math.Order {
+        return if (std.math.isNan(a) or std.math.isNan(b)) null else std.math.order(a, b);
+    }
+
+    /// The order that `<` and the like use: two numbers as `orderNumbers` does,
+    /// or two bools, strings, bytes, timestamps or durations. Null when one of
+    /// two numbers is NaN, and TypeMismatch for a pair that has no order.
+    pub fn order(a: Value, b: Value) RuntimeError!?std.math.Order {
+        if (isNumeric(a) and isNumeric(b)) return orderNumbers(a, b);
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return RuntimeError.TypeMismatch;
+        return switch (a) {
+            .bool => |v| std.math.order(@intFromBool(v), @intFromBool(b.bool)),
+            .string => |v| std.mem.order(u8, v, b.string),
+            .bytes => |v| std.mem.order(u8, v, b.bytes),
+            .timestamp => |v| orderSecondsNanos(v, b.timestamp),
+            .duration => |v| orderSecondsNanos(v, b.duration),
+            else => RuntimeError.TypeMismatch,
+        };
+    }
+
+    fn orderSecondsNanos(a: anytype, b: @TypeOf(a)) std.math.Order {
+        const seconds = std.math.order(a.seconds, b.seconds);
+        return if (seconds != .eq) seconds else std.math.order(a.nanos, b.nanos);
     }
 
     /// Whether `sortsBefore` orders this value against `first`: both are of one
@@ -427,14 +463,8 @@ pub const Value = union(enum) {
             .uint => |v| v < b.uint,
             .double => |v| v < b.double,
             .bool => |v| @intFromBool(v) < @intFromBool(b.bool),
-            .timestamp => |v| if (v.seconds == b.timestamp.seconds)
-                v.nanos < b.timestamp.nanos
-            else
-                v.seconds < b.timestamp.seconds,
-            .duration => |v| if (v.seconds == b.duration.seconds)
-                v.nanos < b.duration.nanos
-            else
-                v.seconds < b.duration.seconds,
+            .timestamp => |v| orderSecondsNanos(v, b.timestamp) == .lt,
+            .duration => |v| orderSecondsNanos(v, b.duration) == .lt,
             else => unreachable,
         };
     }
@@ -533,11 +563,10 @@ pub fn optionalSomeOwned(allocator: std.mem.Allocator, owned: Value) std.mem.All
     return optionalSome(allocator, inner);
 }
 
-/// The first of `items` that equals `needle`, with the numeric rule of
-/// `Value.eql`.
+/// The first of `items` that equals `needle`.
 pub fn indexOfEqual(allocator: std.mem.Allocator, items: []const Value, needle: Value) limits.Error!?usize {
     for (items, 0..) |item, i| {
-        if (try Value.equal(.rounded, allocator, item, needle)) return i;
+        if (try Value.equal(allocator, item, needle)) return i;
     }
     return null;
 }
@@ -888,6 +917,79 @@ test "eql implements CEL cross-type numeric equality" {
     try std.testing.expect(!(Value{ .int = 2 }).eql(.{ .double = 1.0 }));
     // Different non-numeric types remain unequal.
     try std.testing.expect(!(Value{ .int = 1 }).eql(.{ .bool = true }));
+}
+
+test "numbers have one exact equality" {
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+    const max_int = std.math.maxInt(i64);
+    const min_int = std.math.minInt(i64);
+    const max_uint = std.math.maxInt(u64);
+    const cases = [_]struct { Value, Value, bool }{
+        .{ .{ .int = (1 << 53) + 1 }, .{ .double = 0x1p53 }, false },
+        .{ .{ .uint = (1 << 53) + 1 }, .{ .double = 0x1p53 }, false },
+        .{ .{ .int = 1 << 53 }, .{ .double = 0x1p53 }, true },
+        .{ .{ .int = -(1 << 53) - 1 }, .{ .double = -0x1p53 }, false },
+        .{ .{ .int = max_int }, .{ .double = 0x1p63 }, false },
+        .{ .{ .uint = max_int }, .{ .double = 0x1p63 }, false },
+        .{ .{ .uint = 1 << 63 }, .{ .double = 0x1p63 }, true },
+        .{ .{ .uint = (1 << 63) + 1 }, .{ .double = 0x1p63 }, false },
+        .{ .{ .int = min_int }, .{ .double = -0x1p63 }, true },
+        .{ .{ .int = min_int + 1 }, .{ .double = -0x1p63 }, false },
+        .{ .{ .int = min_int }, .{ .double = -0x1.0000000000001p63 }, false },
+        .{ .{ .uint = max_uint }, .{ .double = 0x1p64 }, false },
+        .{ .{ .int = max_int }, .{ .uint = 1 << 63 }, false },
+        .{ .{ .int = -1 }, .{ .uint = max_uint }, false },
+        .{ .{ .int = 0 }, .{ .double = -0.0 }, true },
+        .{ .{ .uint = 0 }, .{ .double = -0.5 }, false },
+        .{ .{ .int = 1 }, .{ .double = 1.5 }, false },
+        .{ .{ .int = max_int }, .{ .double = inf }, false },
+        .{ .{ .int = min_int }, .{ .double = -inf }, false },
+        .{ .{ .double = inf }, .{ .double = inf }, true },
+        .{ .{ .int = 0 }, .{ .double = nan }, false },
+        .{ .{ .uint = 0 }, .{ .double = nan }, false },
+        .{ .{ .double = nan }, .{ .double = nan }, false },
+    };
+    for (cases) |case| {
+        const a, const b, const expected = case;
+        errdefer std.debug.print("{any} against {any}\n", .{ a, b });
+        try std.testing.expectEqual(expected, a.eql(b));
+        try std.testing.expectEqual(expected, b.eql(a));
+    }
+}
+
+test "an integer orders against a double as the nearest double" {
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+    const max_int = std.math.maxInt(i64);
+    const min_int = std.math.minInt(i64);
+    const max_uint = std.math.maxInt(u64);
+    const cases = [_]struct { Value, Value, ?std.math.Order }{
+        .{ .{ .int = (1 << 53) + 1 }, .{ .double = 0x1p53 }, .eq },
+        .{ .{ .uint = (1 << 53) + 1 }, .{ .double = 0x1p53 }, .eq },
+        .{ .{ .int = max_int }, .{ .double = 0x1p63 }, .eq },
+        .{ .{ .int = min_int + 1 }, .{ .double = -0x1p63 }, .eq },
+        .{ .{ .uint = max_uint }, .{ .double = 0x1p64 }, .eq },
+        .{ .{ .int = min_int }, .{ .double = -0x1.0000000000001p63 }, .gt },
+        .{ .{ .int = max_int }, .{ .uint = 1 << 63 }, .lt },
+        .{ .{ .int = -1 }, .{ .uint = max_uint }, .lt },
+        .{ .{ .int = (1 << 53) + 1 }, .{ .int = 1 << 53 }, .gt },
+        .{ .{ .int = 0 }, .{ .double = -0.0 }, .eq },
+        .{ .{ .uint = 0 }, .{ .double = -0.5 }, .gt },
+        .{ .{ .int = 1 }, .{ .double = 1.5 }, .lt },
+        .{ .{ .int = max_int }, .{ .double = inf }, .lt },
+        .{ .{ .uint = 0 }, .{ .double = -inf }, .gt },
+        .{ .{ .double = -inf }, .{ .double = 1.0 }, .lt },
+        .{ .{ .int = 0 }, .{ .double = nan }, null },
+        .{ .{ .double = nan }, .{ .uint = 0 }, null },
+        .{ .{ .double = nan }, .{ .double = nan }, null },
+    };
+    for (cases) |case| {
+        const a, const b, const expected = case;
+        errdefer std.debug.print("{any} against {any}\n", .{ a, b });
+        try std.testing.expectEqual(expected, a.orderNumbers(b));
+        try std.testing.expectEqual(if (expected) |o| o.invert() else null, b.orderNumbers(a));
+    }
 }
 
 test "eql treats NaN as never equal" {

@@ -1734,7 +1734,7 @@ const Evaluator = struct {
 
     /// `==`.
     fn equals(self: *Evaluator, lhs: value.Value, rhs: value.Value) limits.Error!bool {
-        return value.Value.equal(.exact, self.allocator, lhs, rhs);
+        return value.Value.equal(self.allocator, lhs, rhs);
     }
 
     /// `in`.
@@ -1929,61 +1929,10 @@ fn writeJoinedNameRef(tree: *const ast.Ast, name_ref: ast.NameRef, out: []u8) vo
     std.debug.assert(cursor == out.len);
 }
 
-const CompareOp = enum { lt, lte, gt, gte };
-
-fn compareValues(lhs: value.Value, rhs: value.Value, op: CompareOp) value.RuntimeError!bool {
-    if (isNumericValue(lhs) and isNumericValue(rhs)) {
-        return compareNumericValues(lhs, rhs, op);
-    }
-    if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs)) return value.RuntimeError.TypeMismatch;
-    return switch (lhs) {
-        .int => compareOrd(i64, lhs.int, rhs.int, op),
-        .uint => compareOrd(u64, lhs.uint, rhs.uint, op),
-        .double => compareOrd(f64, lhs.double, rhs.double, op),
-        .bool => compareOrd(bool, lhs.bool, rhs.bool, op),
-        .string => compareSlice(lhs.string, rhs.string, op),
-        .bytes => compareSlice(lhs.bytes, rhs.bytes, op),
-        .timestamp => compareTimestamp(lhs.timestamp, rhs.timestamp, op),
-        .duration => compareDuration(lhs.duration, rhs.duration, op),
-        .unknown => value.RuntimeError.TypeMismatch,
-        else => value.RuntimeError.TypeMismatch,
-    };
-}
-
-fn compareOrd(comptime T: type, lhs: T, rhs: T, op: CompareOp) bool {
-    if (comptime T == bool) {
-        const lhs_num: u1 = @intFromBool(lhs);
-        const rhs_num: u1 = @intFromBool(rhs);
-        return switch (op) {
-            .lt => lhs_num < rhs_num,
-            .lte => lhs_num <= rhs_num,
-            .gt => lhs_num > rhs_num,
-            .gte => lhs_num >= rhs_num,
-        };
-    }
-    return switch (op) {
-        .lt => lhs < rhs,
-        .lte => lhs <= rhs,
-        .gt => lhs > rhs,
-        .gte => lhs >= rhs,
-    };
-}
-
-fn compareSlice(lhs: []const u8, rhs: []const u8, op: CompareOp) bool {
-    const cmp = std.mem.order(u8, lhs, rhs);
-    return switch (op) {
-        .lt => cmp == .lt,
-        .lte => cmp != .gt,
-        .gt => cmp == .gt,
-        .gte => cmp != .lt,
-    };
-}
-
-fn isNumericValue(v: value.Value) bool {
-    return switch (v) {
-        .int, .uint, .double => true,
-        else => false,
-    };
+fn compareValues(lhs: value.Value, rhs: value.Value, op: std.math.CompareOperator) value.RuntimeError!bool {
+    // No comparison holds for NaN, which has no order.
+    const order = try value.Value.order(lhs, rhs) orelse return false;
+    return order.compare(op);
 }
 
 fn isValidMapKeyValue(v: value.Value) bool {
@@ -1998,55 +1947,6 @@ fn isValidMapLookupValue(v: value.Value) bool {
         .int, .uint, .double, .bool, .string => true,
         else => false,
     };
-}
-
-fn compareNumericValues(lhs: value.Value, rhs: value.Value, op: CompareOp) value.RuntimeError!bool {
-    return switch (lhs) {
-        .int => |left| switch (rhs) {
-            .int => compareOrd(i64, left, rhs.int, op),
-            .uint => compareIntAndUint(left, rhs.uint, op),
-            .double => compareFloatLike(@as(f64, @floatFromInt(left)), rhs.double, op),
-            else => unreachable,
-        },
-        .uint => |left| switch (rhs) {
-            .int => compareUintAndInt(left, rhs.int, op),
-            .uint => compareOrd(u64, left, rhs.uint, op),
-            .double => compareFloatLike(@as(f64, @floatFromInt(left)), rhs.double, op),
-            else => unreachable,
-        },
-        .double => |left| switch (rhs) {
-            .int => compareFloatLike(left, @as(f64, @floatFromInt(rhs.int)), op),
-            .uint => compareFloatLike(left, @as(f64, @floatFromInt(rhs.uint)), op),
-            .double => compareFloatLike(left, rhs.double, op),
-            else => unreachable,
-        },
-        else => unreachable,
-    };
-}
-
-fn compareIntAndUint(lhs: i64, rhs: u64, op: CompareOp) bool {
-    if (lhs < 0) {
-        return switch (op) {
-            .lt, .lte => true,
-            .gt, .gte => false,
-        };
-    }
-    return compareOrd(u64, @intCast(lhs), rhs, op);
-}
-
-fn compareUintAndInt(lhs: u64, rhs: i64, op: CompareOp) bool {
-    if (rhs < 0) {
-        return switch (op) {
-            .lt, .lte => false,
-            .gt, .gte => true,
-        };
-    }
-    return compareOrd(u64, lhs, @intCast(rhs), op);
-}
-
-fn compareFloatLike(lhs: f64, rhs: f64, op: CompareOp) bool {
-    if (std.math.isNan(lhs) or std.math.isNan(rhs)) return false;
-    return compareOrd(f64, lhs, rhs, op);
 }
 
 fn addValues(allocator: std.mem.Allocator, lhs: value.Value, rhs: value.Value) env.EvalError!value.Value {
@@ -2152,20 +2052,6 @@ fn remValues(lhs: value.Value, rhs: value.Value) value.RuntimeError!value.Value 
         .unknown => value.RuntimeError.TypeMismatch,
         else => value.RuntimeError.TypeMismatch,
     };
-}
-
-fn compareTimestamp(lhs: cel_time.Timestamp, rhs: cel_time.Timestamp, op: CompareOp) bool {
-    if (lhs.seconds == rhs.seconds) {
-        return compareOrd(u32, lhs.nanos, rhs.nanos, op);
-    }
-    return compareOrd(i64, lhs.seconds, rhs.seconds, op);
-}
-
-fn compareDuration(lhs: cel_time.Duration, rhs: cel_time.Duration, op: CompareOp) bool {
-    if (lhs.seconds == rhs.seconds) {
-        return compareOrd(i32, lhs.nanos, rhs.nanos, op);
-    }
-    return compareOrd(i64, lhs.seconds, rhs.seconds, op);
 }
 
 test "compile and eval core expressions" {

@@ -156,3 +156,108 @@ test "long logical chains compile and evaluate correctly" {
     try std.testing.expect(result == .bool);
     try std.testing.expect(result.bool);
 }
+
+fn now() i96 {
+    return std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+}
+
+/// The shortest of the times that three runs of `run` return.
+fn fastest(context: anytype, comptime run: fn (@TypeOf(context)) anyerror!i96) !i96 {
+    var best: i96 = std.math.maxInt(i96);
+    for (0..3) |_| best = @min(best, try run(context));
+    return best;
+}
+
+/// A list of `count` bytes literals of 32 bytes. With `colliding`, the second
+/// word varies and the first one cancels the hash of each, so that all have one
+/// `std.hash.Wyhash`.
+fn bytesLiterals(allocator: std.mem.Allocator, count: usize, colliding: bool) ![]u8 {
+    var prng = std.Random.DefaultPrng.init(1);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.append(allocator, '[');
+    var first: u64 = 0;
+    for (0..count) |i| {
+        var key: [32]u8 = @splat('a');
+        if (colliding) {
+            std.mem.writeInt(u64, key[0..8], 0xe7037ed1a0b428db, .little);
+            std.mem.writeInt(u64, key[8..16], i, .little);
+            const hash = std.hash.Wyhash.hash(0, &key);
+            if (i == 0) first = hash;
+            try std.testing.expectEqual(first, hash);
+        } else prng.random().bytes(key[0..16]);
+        try out.appendSlice(allocator, "b'");
+        for (key) |byte| try out.print(allocator, "\\x{x:0>2}", .{byte});
+        try out.appendSlice(allocator, "',");
+    }
+    try out.appendSlice(allocator, "b''].size() > 0");
+    return out.toOwnedSlice(allocator);
+}
+
+fn parse(source: []const u8) !i96 {
+    const start = now();
+    var tree = try cel.parseExpr(std.testing.allocator, source);
+    tree.deinit();
+    return now() - start;
+}
+
+test "literals that collide under a hash parse as fast as random ones" {
+    for ([_]usize{ 4000, 16000 }) |count| {
+        const random = try bytesLiterals(std.testing.allocator, count, false);
+        defer std.testing.allocator.free(random);
+        const colliding = try bytesLiterals(std.testing.allocator, count, true);
+        defer std.testing.allocator.free(colliding);
+        const base = try fastest(@as([]const u8, random), parse);
+        try std.testing.expect(try fastest(@as([]const u8, colliding), parse) < 4 * base);
+    }
+}
+
+/// The time to intern the map types, without that of their children.
+fn internMaps(pairs: []const [2]cel.TypeRef) !i96 {
+    var types = try cel.TypeProvider.init(std.testing.allocator);
+    defer types.deinit();
+    // The children of each pair, in the order that gave their references.
+    var child = types.builtins.int_type;
+    for (0..map_children) |_| child = try types.listOf(child);
+    const start = now();
+    for (pairs) |pair| _ = try types.mapOf(pair[0], pair[1]);
+    return now() - start;
+}
+
+const map_children = 2000;
+
+test "map types that collide under a hash intern as fast as random ones" {
+    var types = try cel.TypeProvider.init(std.testing.allocator);
+    defer types.deinit();
+    var pool: [map_children]cel.TypeRef = undefined;
+    var child = types.builtins.int_type;
+    for (&pool) |*ref| {
+        child = try types.listOf(child);
+        ref.* = child;
+    }
+
+    const count = 1500;
+    var random: [count][2]cel.TypeRef = undefined;
+    var colliding: [count][2]cel.TypeRef = undefined;
+    var prng = std.Random.DefaultPrng.init(1);
+    for (&random) |*pair| pair.* = .{
+        pool[prng.random().uintLessThan(usize, pool.len)],
+        pool[prng.random().uintLessThan(usize, pool.len)],
+    };
+    // Pairs whose hash, seeded with the tag of a map, ends in the same bits.
+    const tag = @intFromEnum(@as(std.meta.Tag(cel.env.types.TypeSpec), .map));
+    var found: usize = 0;
+    outer: for (pool) |key| for (pool) |value| {
+        var hasher = std.hash.Wyhash.init(tag);
+        hasher.update(std.mem.asBytes(&key));
+        hasher.update(std.mem.asBytes(&value));
+        if (hasher.final() & 2047 != 0) continue;
+        colliding[found] = .{ key, value };
+        found += 1;
+        if (found == count) break :outer;
+    };
+    try std.testing.expectEqual(count, found);
+
+    const base = try fastest(@as([]const [2]cel.TypeRef, &random), internMaps);
+    try std.testing.expect(try fastest(@as([]const [2]cel.TypeRef, &colliding), internMaps) < 4 * base);
+}
