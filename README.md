@@ -422,7 +422,7 @@ A `switch` without `else` names every tag, so it has to name these too:
 - `cel.checker.Error`: `ValidationFailed` and `ExpressionTooLarge`
 - `cel.EnvOption`: `abbreviation`, `validators`, `parse_limits`, `optional_types` and `macro`
 
-Code that used these internal declarations has to expect that they are gone: `cel.eval.scratch.LocalBinding`; `compiler.program.bindingMatchesIdent`; the `block_index` tag of `compiler.program.BindingRef`; `joinNameRef`, `isLocalBinding` and `buildScopedName` of `checker/resolve.zig`; `appendName`, `appendValueOperand`, `appendValueLiteral` and `absolute_names` of `parse.unparse.Writer`; `Env.qualifiesNames`; `lookupTypeMapping` and `setTypeMapping` of `checker/typing.zig`; `findFirst`, `findAll` and `Match` of `library/cel_regex.zig`. `EvalState.initBorrowed` takes no `eval_counts`.
+Code that used these internal declarations has to expect that they are gone: `cel.eval.scratch.LocalBinding`; `compiler.program.bindingMatchesIdent`; the `block_index` tag of `compiler.program.BindingRef`; `joinNameRef`, `isLocalBinding` and `buildScopedName` of `checker/resolve.zig`; `appendName`, `appendValueOperand`, `appendValueLiteral` and `absolute_names` of `parse.unparse.Writer`; `Env.qualifiesNames`; `lookupTypeMapping` and `setTypeMapping` of `checker/typing.zig`; `findFirst`, `findAll` and `Match` of `library/cel_regex.zig`; `tagName` of `parse/token.zig`. `EvalState.initBorrowed` takes no `eval_counts`.
 
 ## Limits
 
