@@ -141,6 +141,10 @@ pub const Program = struct {
     /// rewrite replaces one: a name in its place could denote another type
     /// than the expression did.
     type_arguments: std.AutoHashMapUnmanaged(ast.Index, void) = .empty,
+    /// The branches of conditionals in whose own type a type parameter was
+    /// free, such as `[]` beside `[1]`. The text of one alone does not have the
+    /// type of its conditional, so no rewrite puts it there.
+    free_branches: std.AutoHashMapUnmanaged(ast.Index, void) = .empty,
     /// The static type of each node, read through `nodeType`. A rewrite of a
     /// node moves or keeps it with the node.
     node_types: []types.TypeRef = &.{},
@@ -188,6 +192,7 @@ pub const Program = struct {
         self.names.deinit(self.analysis_allocator);
         self.candidates.deinit(self.analysis_allocator);
         self.type_arguments.deinit(self.analysis_allocator);
+        self.free_branches.deinit(self.analysis_allocator);
         if (self.type_overlay) |*overlay| overlay.deinit();
         for (self.prepared.items) |maybe| {
             if (maybe) |ctx| ctx.destroy(self.analysis_allocator, ctx.ptr);

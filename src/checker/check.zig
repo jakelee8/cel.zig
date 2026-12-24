@@ -166,6 +166,9 @@ fn compileParsedMode(
     var type_arguments: std.AutoHashMapUnmanaged(ast.Index, void) = .empty;
     errdefer type_arguments.deinit(analysis_allocator);
 
+    var free_branches: std.AutoHashMapUnmanaged(ast.Index, void) = .empty;
+    errdefer free_branches.deinit(analysis_allocator);
+
     // The static type of each node, `dyn` for one that is no expression of
     // its own, such as the name that a macro binds.
     const node_types = try analysis_allocator.alloc(types.TypeRef, tree.nodes.items.len);
@@ -188,6 +191,7 @@ fn compileParsedMode(
                 .operator_resolutions = operator_resolutions.items,
                 .node_types = node_types,
                 .type_arguments = &type_arguments,
+                .free_branches = &free_branches,
                 .names = &names,
                 .name_of = &name_of,
                 .candidates = &candidates,
@@ -213,6 +217,7 @@ fn compileParsedMode(
                 .operator_resolutions = operator_resolutions.items,
                 .node_types = node_types,
                 .type_arguments = &type_arguments,
+                .free_branches = &free_branches,
                 .names = &names,
                 .name_of = &name_of,
                 .candidates = &candidates,
@@ -255,6 +260,7 @@ fn compileParsedMode(
         .result_type = result_type,
         .result_denotes = result_denotes,
         .type_arguments = type_arguments,
+        .free_branches = free_branches,
         .node_types = node_types,
         .type_overlay = if (keeps_overlay) overlay else null,
         .candidates = candidates,
@@ -637,6 +643,7 @@ const Checker = struct {
     node_types: []types.TypeRef,
     /// The arguments that a call matched with a `type(T)` parameter.
     type_arguments: *std.AutoHashMapUnmanaged(ast.Index, void),
+    free_branches: *std.AutoHashMapUnmanaged(ast.Index, void),
     /// What the type value that a call returns denotes, when its declaration
     /// says it.
     call_denotes: std.AutoHashMapUnmanaged(ast.Index, types.Denoted) = .empty,
@@ -941,9 +948,19 @@ const Checker = struct {
         const cond_ty = try self.check(conditional.condition);
         if (!self.isBoolish(cond_ty)) return Error.InvalidConditionalCondition;
 
-        const then_ty = try self.check(conditional.then_expr);
-        const else_ty = try self.check(conditional.else_expr);
+        const then_ty = try self.checkBranch(conditional.then_expr);
+        const else_ty = try self.checkBranch(conditional.else_expr);
         return try self.joinTypes(then_ty, else_ty);
+    }
+
+    /// Records a branch in whose own type a type parameter is free, which the
+    /// other branch can bind.
+    fn checkBranch(self: *Checker, branch: ast.Index) Error!types.TypeRef {
+        const ty = try self.check(branch);
+        if (self.env.types.holdsTypeParam(try self.substituteType(ty, false))) {
+            try self.free_branches.put(self.allocator, branch, {});
+        }
+        return ty;
     }
 
     fn checkList(self: *Checker, range: ast.Range) Error!types.TypeRef {

@@ -231,6 +231,7 @@ fn foldNode(
                     // A branch of another type would let the unparsed text
                     // resolve a function around it differently.
                     if (program.nodeType(kept) == program.nodeType(index) and
+                        !program.free_branches.contains(kept) and
                         !(place == .target and static_bool.isName(&program.ast, kept)))
                     {
                         replaceWithNode(program, bindings, index, kept);

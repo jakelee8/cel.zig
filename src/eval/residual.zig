@@ -186,6 +186,7 @@ fn overrideNode(
             if (knownBool(ctx.state, conditional.condition)) |known| {
                 const branch = if (known) conditional.then_expr else conditional.else_expr;
                 if (pos == .target and static_bool.isName(writer.tree, branch)) return false;
+                if (ctx.program.free_branches.contains(branch)) return false;
                 // The branch stands for the conditional only with its type.
                 const ty = ctx.program.nodeType(index);
                 if (ctx.program.nodeType(branch) == ty) {
@@ -1808,8 +1809,8 @@ fn expectResidualDecides(
     try want.expectEqual(got);
 }
 
-/// The optimized program and the residual of `partly` both compile and decide
-/// as `program` does under `full`.
+/// The optimized program, its text and the residual of `partly` all compile
+/// and decide as `program` does under `full`.
 fn expectDecides(
     environment: *env.Env,
     source: []const u8,
@@ -1826,7 +1827,53 @@ fn expectDecides(
     var folded = Outcome.of(&optimized, full);
     defer folded.deinit();
     try want.expectEqual(folded);
+    const text = try unparse_mod.unparse(allocator, &optimized.ast);
+    defer allocator.free(text);
+    errdefer std.debug.print("optimized text: {s}\n", .{text});
+    var again = try checker.compile(allocator, environment, text);
+    defer again.deinit();
+    var refolded = Outcome.of(&again, full);
+    defer refolded.deinit();
+    try want.expectEqual(refolded);
     try expectResidualDecides(environment, program, partly, full, want);
+}
+
+test "a branch whose type the other one binds does not stand for its conditional" {
+    const allocator = std.testing.allocator;
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    const ints = try environment.types.listOf(b.int_type);
+    const strings = try environment.types.listOf(b.string_type);
+    // The host's `int` overload is first: a text that loses the type takes it.
+    _ = try environment.addFunction("allowed", false, &.{ints}, b.bool_type, Pick.ofString);
+    _ = try environment.addFunction("allowed", false, &.{strings}, b.bool_type, Pick.ofInt);
+    try environment.addVarTyped("roles", strings);
+    try environment.addVarTyped("s", b.string_type);
+
+    var none = [_]value.Value{};
+    var full = eval.Activation.init(allocator);
+    defer full.deinit();
+    try full.put("roles", .{ .list = .fromOwnedSlice(&none) });
+    try full.putString("s", "x");
+    var partly = eval.Activation.init(allocator);
+    defer partly.deinit();
+    try partly.put("roles", .{ .list = .fromOwnedSlice(&none) });
+    try partly.addUnknownVariable("s");
+
+    for ([_][]const u8{
+        "allowed(true ? (s == 'x' ? [] : []) : roles)",
+        "roles in [true ? (s == 'x' ? [] : []) : roles]",
+        "(true ? (s == 'x' ? {} : {}) : {'a': 1})[?s].hasValue()",
+        "(false ? optional.of(true) : optional.none()).orValue(s == 'x')",
+        "(true ? [] : [b'ab']) in (s == 'x' ? [[b'ab']] : [[b'a']])",
+        "allowed(cel.bind(e, [], true ? e : roles))",
+    }) |source| {
+        errdefer std.debug.print("expression: {s}\n", .{source});
+        var program = try checker.compile(allocator, &environment, source);
+        defer program.deinit();
+        try expectDecides(&environment, source, &program, &full, &partly);
+    }
 }
 
 test "bindings that read the one before twice are residualized in linear time" {
