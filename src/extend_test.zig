@@ -266,10 +266,10 @@ test "late message fields and enums of the parent" {
             try expectTrueWith(&unchecked, &activation);
         }
         // An evaluation and a decoding add no type.
-        const held = child.types.items.items.len;
+        const held = child.types.items.len;
         var decoded = try protobuf.decodeMessage(gpa, &child, "acme.M", &wire);
         defer decoded.deinit(gpa);
-        try std.testing.expectEqual(held, child.types.items.items.len);
+        try std.testing.expectEqual(held, child.types.items.len);
         try std.testing.expectEqual(@as(f64, 1.5), decoded.message.fields.items[0].value.list.items[0].double);
         try std.testing.expectEqualStrings("acme.Late", decoded.message.fields.items[1].value.enum_value.type_name);
 

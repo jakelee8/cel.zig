@@ -201,11 +201,48 @@ pub fn Declared(comptime Decl: type) type {
     };
 }
 
+/// The entries of a `TypeProvider`, in blocks that never move, so that reading
+/// an entry does not meet a thread that adds one. Block `k` holds 64 << k
+/// entries.
+const Items = struct {
+    /// Enough for each number of a `TypeRef`.
+    blocks: [26]?[*]TypeSpec = @splat(null),
+    len: u32 = 0,
+
+    const first_block = 64;
+
+    fn blockOf(index: u32) struct { block: u5, offset: u32 } {
+        const block = std.math.log2_int(u32, index / first_block + 1);
+        return .{ .block = block, .offset = index - ((@as(u32, first_block) << block) - first_block) };
+    }
+
+    /// Reads no length, which `append` writes.
+    fn at(self: *const Items, index: u32) TypeSpec {
+        const place = blockOf(index);
+        return self.blocks[place.block].?[place.offset];
+    }
+
+    fn append(self: *Items, allocator: std.mem.Allocator, item: TypeSpec) std.mem.Allocator.Error!void {
+        const place = blockOf(self.len);
+        if (self.blocks[place.block] == null) {
+            self.blocks[place.block] = (try allocator.alloc(TypeSpec, @as(usize, first_block) << place.block)).ptr;
+        }
+        self.blocks[place.block].?[place.offset] = item;
+        self.len += 1;
+    }
+
+    fn deinit(self: *Items, allocator: std.mem.Allocator) void {
+        for (self.blocks, 0..) |block, k| {
+            if (block) |held| allocator.free(held[0 .. @as(usize, first_block) << @intCast(k)]);
+        }
+    }
+};
+
 pub const TypeProvider = struct {
     allocator: std.mem.Allocator,
     parent: ?*const TypeProvider = null,
     parent_len: u32 = 0,
-    items: std.ArrayListUnmanaged(TypeSpec) = .empty,
+    items: Items = .{},
     /// Finds the type of each entry of `items`, by its `TypeKey`. Expression
     /// text chooses the types that a compile derives.
     index: PrefixIndex = .{},
@@ -255,7 +292,7 @@ pub const TypeProvider = struct {
     }
 
     pub fn deinit(self: *TypeProvider) void {
-        for (self.items.items) |item| freeSpec(self.allocator, item);
+        for (0..self.items.len) |i| freeSpec(self.allocator, self.items.at(@intCast(i)));
         self.items.deinit(self.allocator);
         self.index.deinit(self.allocator);
         self.extents.deinit(self.allocator);
@@ -271,9 +308,9 @@ pub const TypeProvider = struct {
         const idx = @backingInt(ref);
         if (self.parent) |parent| {
             if (idx < self.parent_len) return parent.spec(ref);
-            return self.items.items[idx - self.parent_len];
+            return self.items.at(idx - self.parent_len);
         }
-        return self.items.items[idx];
+        return self.items.at(idx);
     }
 
     /// Whether `ref` holds no `dyn` and no type parameter.
@@ -494,7 +531,7 @@ pub const TypeProvider = struct {
         errdefer freeSpec(self.allocator, owned);
         const idx: u31 = @intCast(self.len());
         try self.items.append(self.allocator, owned);
-        errdefer _ = self.items.pop();
+        errdefer self.items.len -= 1;
         try self.extents.append(self.allocator, extent);
         errdefer _ = self.extents.pop();
         // `key` borrows the slices of `candidate`, which equal those of `owned`.
@@ -575,7 +612,7 @@ pub const TypeProvider = struct {
     }
 
     fn len(self: *const TypeProvider) u32 {
-        return self.parent_len + @as(u32, @intCast(self.items.items.len));
+        return self.parent_len + self.items.len;
     }
 
     // ---- Message management ------------------------------------------------
@@ -945,14 +982,14 @@ test "type arena extend shares parent entries and appends local tail" {
     var child = base.extend(std.testing.allocator);
     defer child.deinit();
 
-    try std.testing.expectEqual(@as(usize, 0), child.items.items.len);
+    try std.testing.expectEqual(@as(usize, 0), child.items.len);
     try std.testing.expectEqual(base_list, try child.listOf(child.builtins.int_type));
-    try std.testing.expectEqual(@as(usize, 0), child.items.items.len);
+    try std.testing.expectEqual(@as(usize, 0), child.items.len);
 
     const child_list = try child.listOf(child.builtins.string_type);
     try std.testing.expect(child_list != base_list);
     try std.testing.expectEqual(child_list, try child.listOf(child.builtins.string_type));
-    try std.testing.expectEqual(@as(usize, 1), child.items.items.len);
+    try std.testing.expectEqual(@as(usize, 1), child.items.len);
 }
 
 test "all builtin types exist and are distinct" {

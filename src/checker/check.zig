@@ -842,6 +842,9 @@ const Checker = struct {
                 }
                 if (lhs_base_spec == .type_param or rhs_base_spec == .type_param) break :blk self.env.types.builtins.bool_type;
                 if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved| break :blk resolved;
+                // Numbers of different types compare, after a host's operator
+                // for them was asked.
+                if (self.env.types.isNumeric(lhs_base) and self.env.types.isNumeric(rhs_base)) break :blk self.env.types.builtins.bool_type;
                 break :blk Error.InvalidBinaryOperand;
             },
             .add => blk: {
@@ -880,18 +883,8 @@ const Checker = struct {
                 break :blk Error.InvalidBinaryOperand;
             },
             .in_set => switch (rhs_spec) {
-                .list => |elem_ty| if (lhs == elem_ty or lhs_base == (self.unwrapWrapperType(elem_ty) orelse elem_ty) or lhs_spec == .dyn or lhs_spec == .type_param or self.env.types.spec(elem_ty) == .dyn or self.env.types.spec(elem_ty) == .type_param)
-                    self.env.types.builtins.bool_type
-                else if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
-                    resolved
-                else
-                    Error.InvalidBinaryOperand,
-                .map => |m| if (lhs == m.key or lhs_base == (self.unwrapWrapperType(m.key) orelse m.key) or lhs_spec == .dyn or lhs_spec == .type_param or self.env.types.spec(m.key) == .dyn or self.env.types.spec(m.key) == .type_param)
-                    self.env.types.builtins.bool_type
-                else if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
-                    resolved
-                else
-                    Error.InvalidBinaryOperand,
+                .list => |elem_ty| self.memberType(index, lhs, elem_ty, rhs),
+                .map => |m| self.memberType(index, lhs, m.key, rhs),
                 .dyn => self.env.types.builtins.bool_type,
                 // A value is no member of itself, whatever its type.
                 .type_param => if (lhs != rhs) self.env.types.builtins.bool_type else Error.InvalidBinaryOperand,
@@ -901,6 +894,22 @@ const Checker = struct {
                     Error.InvalidBinaryOperand,
             },
         };
+    }
+
+    /// The type of `in` for a value of `lhs` in the container `rhs`, whose
+    /// elements or keys have the type `member`.
+    fn memberType(self: *Checker, index: ast.Index, lhs: types.TypeRef, member: types.TypeRef, rhs: types.TypeRef) Error!types.TypeRef {
+        const bool_type = self.env.types.builtins.bool_type;
+        const lhs_spec = self.env.types.spec(lhs);
+        const member_spec = self.env.types.spec(member);
+        if (lhs == member or lhs_spec == .dyn or lhs_spec == .type_param or member_spec == .dyn or member_spec == .type_param or
+            (self.unwrapWrapperType(lhs) orelse lhs) == (self.unwrapWrapperType(member) orelse member)) return bool_type;
+        if (try self.resolveBinaryOperator(index, .in_set, lhs, rhs)) |resolved| return resolved;
+        // Such as `[]` in a list of lists.
+        const mark = self.type_mappings.mark();
+        if (try self.isAssignableType(member, lhs)) return bool_type;
+        self.type_mappings.rollback(mark);
+        return Error.InvalidBinaryOperand;
     }
 
     /// The type that `accepts` and that both operands of an operator fit, if
@@ -1953,7 +1962,7 @@ test "compile leaves no derived type in the environment" {
     try environment.addVarTyped("s", environment.types.builtins.string_type);
     var warm_up = try compile(std.testing.allocator, &environment, "true");
     warm_up.deinit();
-    const before = environment.types.items.items.len;
+    const before = environment.types.items.len;
 
     var source: std.ArrayListUnmanaged(u8) = .empty;
     defer source.deinit(std.testing.allocator);
@@ -1971,7 +1980,7 @@ test "compile leaves no derived type in the environment" {
         try source.appendSlice(std.testing.allocator, " && missing");
         try std.testing.expectError(Error.UndefinedIdentifier, compile(std.testing.allocator, &environment, source.items));
     }
-    try std.testing.expectEqual(before, environment.types.items.items.len);
+    try std.testing.expectEqual(before, environment.types.items.len);
 }
 
 test "compile keeps a derived result type in the environment" {

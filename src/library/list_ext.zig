@@ -37,13 +37,13 @@ pub fn listLibraryWith(comptime options: Options) cel_env.Library {
 
 fn installListLibrary(environment: *cel_env.Env, range: cel_env.FunctionImpl) !void {
     const t = environment.types.builtins;
-    const list_dyn = try environment.types.listOf(t.dyn_type);
     const list_int = try environment.types.listOf(t.int_type);
 
     // Receiver-style: first param is the receiver
     _ = try environment.addDynamicFunction("sort", true, matchSort, evalSort);
     _ = try environment.addDynamicFunction("flatten", true, matchFlatten, evalFlatten);
-    _ = try environment.addFunction("slice", true, &.{ list_dyn, t.int_type, t.int_type }, list_dyn, evalSlice);
+    const list_param = try environment.types.listOf(try environment.types.typeParamOf("slice_T"));
+    _ = try environment.addFunction("slice", true, &.{ list_param, t.int_type, t.int_type }, list_param, evalSlice);
     _ = try environment.addDynamicFunction("distinct", true, matchDistinct, evalDistinct);
     _ = try environment.addDynamicFunction("reverse", true, matchReverse, evalReverse);
     _ = try environment.addDynamicFunction("first", true, matchFirstLast, evalFirst);

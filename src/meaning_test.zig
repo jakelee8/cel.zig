@@ -426,3 +426,77 @@ test "candidates that disagree give dyn" {
         try std.testing.expectEqual(case.result, program.result_type);
     }
 }
+
+test "the types that the static rules of cel-go accept compile" {
+    var environment = try cel.Env.init(gpa, &.{cel.withLibrary(cel.lists)});
+    defer environment.deinit();
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    for ([_][]const u8{
+        "1 < 1.5",
+        "2u >= 1",
+        "1.5 <= 2u",
+        "[] in [[1]] == false",
+        "{} in [{}]",
+        "[true].slice(0, 1)[0]",
+    }) |source| try expectBool(&environment, &activation, source, true);
+    var program = try cel.compile(gpa, &environment, "[true].slice(0, 1)");
+    defer program.deinit();
+    const output = try program.outputType(gpa);
+    defer gpa.free(output);
+    try std.testing.expectEqualStrings("list(bool)", output);
+    try std.testing.expectError(error.InvalidBinaryOperand, cel.compile(gpa, &environment, "'a' in [1]"));
+}
+
+test "a host operator for numbers of different types still runs" {
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    _ = try environment.addBinaryOperator(.less, b.int_type, b.double_type, b.string_type, says("host"));
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try expectBool(&environment, &activation, "(1 < 1.5) == 'host'", true);
+}
+
+/// The CPU time to compile a list of `items` entries `z`, whose type holds one
+/// free type in two places at each of `levels` levels of maps.
+fn repeatedTypeTime(environment: *cel.Env, comptime levels: usize, items: usize) !u64 {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(gpa);
+    for (0..levels + 1) |i| try source.print(gpa, "cel.bind(a{d},[],", .{i});
+    try source.appendSlice(gpa, "[[");
+    for (1..levels + 1) |i| try source.print(gpa, "[a{d}[0],{{a{d}[0]:a{d}[0]}}],", .{ i, i - 1, i - 1 });
+    try source.print(gpa, "1].size(),cel.bind(z,a{d}[0],[z", .{levels});
+    for (1..items) |_| try source.appendSlice(gpa, ",z");
+    try source.appendSlice(gpa, "].size())]");
+    try source.appendNTimes(gpa, ')', levels + 1);
+    const start = cel.util.cpu_time.threadNanoseconds();
+    var program = try cel.compile(gpa, environment, source.items);
+    program.deinit();
+    return cel.util.cpu_time.threadNanoseconds() - start;
+}
+
+test "equal types join without a walk" {
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    const once = try repeatedTypeTime(&environment, 9, 1);
+    const many = try repeatedTypeTime(&environment, 9, 3000);
+    // A walk of the type per item took more than a second in ReleaseFast.
+    try std.testing.expect(many < once + 500 * std.time.ns_per_ms);
+}
+
+test "a type keeps its place while the provider grows" {
+    var provider = try cel.TypeProvider.init(gpa);
+    defer provider.deinit();
+    var ty = provider.builtins.int_type;
+    var made: [2000]cel.TypeRef = undefined;
+    for (&made) |*slot| {
+        ty = try provider.listOf(ty);
+        slot.* = ty;
+    }
+    var element = provider.builtins.int_type;
+    for (made) |slot| {
+        try std.testing.expectEqual(element, provider.spec(slot).list);
+        element = slot;
+    }
+}
