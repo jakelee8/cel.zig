@@ -166,7 +166,6 @@ pub const Program = struct {
         return self.result_denotes;
     }
 
-    /// The text of a type of a node, which the caller owns.
     /// What the name at `index` means, when the node is one.
     pub fn nameAt(self: *const Program, index: ast.Index) ?*const Name {
         if (self.name_of.len == 0) return null;
@@ -174,6 +173,7 @@ pub const Program = struct {
         return if (at == 0) null else &self.names.items[at - 1];
     }
 
+    /// The text of a type of a node, which the caller owns.
     pub fn formatType(self: *const Program, allocator: std.mem.Allocator, ref: types.TypeRef) std.mem.Allocator.Error![]u8 {
         return formatTypeRef(allocator, if (self.type_overlay) |*overlay| overlay else self.env.types, ref);
     }
@@ -266,7 +266,6 @@ pub const Program = struct {
         comptime T: type,
         val: T,
     ) !void {
-        var given = false;
         var as_written = false;
         for (self.names.items) |*name| {
             const variable = switch (name.found) {
@@ -275,13 +274,13 @@ pub const Program = struct {
             };
             if (!self.canMean(field, variable.name)) continue;
             try putFieldValue(activation, variable.name, variable.uint, T, val);
-            given = true;
             as_written = as_written or variable.name.len == field.len;
         }
         if (as_written) return;
+        // No variable that the program reads has the plain name, so a value
+        // that does not fit an `int` is left out and is no error.
         putFieldValue(activation, field, false, T, val) catch |err| {
-            // A value that only a `uint` variable holds is nothing to the plain name.
-            if (err != error.Overflow or !given) return err;
+            if (err != error.Overflow) return err;
         };
     }
 

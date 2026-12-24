@@ -175,12 +175,15 @@ pub fn evalTrackedWithOptions(
     activation: *const Activation,
     options: EvalOptions,
 ) env.EvalError!TrackedResult {
+    // Before the first allocation, so that the cost is reported whatever fails.
+    var meter = options.meter(allocator);
+    errdefer if (meter) |*m| m.report();
     var state = try EvalState.init(allocator, program.ast.nodes.items.len);
     errdefer state.deinit();
 
     var evaluator: Evaluator = .create(allocator, program, activation, options);
     evaluator.state = &state;
-    const result = try evaluator.runWithOptions(options);
+    const result = try evaluator.runWithin(&meter);
     return .{ .value = result, .state = state };
 }
 
@@ -198,6 +201,8 @@ pub fn evalTrackedWithScratchOptions(
     activation: *const Activation,
     options: EvalOptions,
 ) env.EvalError!TrackedResult {
+    var meter = options.meter(scratch.allocator);
+    errdefer if (meter) |*m| m.report();
     scratch.prepareBindings(false);
     var state = try scratch.prepareTracked(program.ast.nodes.items.len);
     errdefer state.deinit();
@@ -206,7 +211,7 @@ pub fn evalTrackedWithScratchOptions(
     evaluator.state = &state;
     evaluator.useScratch(scratch);
     defer scratch.scope = evaluator.scope;
-    const result = try evaluator.runWithOptions(options);
+    const result = try evaluator.runWithin(&meter);
     return .{ .value = result, .state = state };
 }
 
@@ -303,8 +308,13 @@ const Evaluator = struct {
     /// evaluator's own allocator made, which outlives the meter.
     inline fn runWithOptions(self: *Evaluator, options: EvalOptions) env.EvalError!value.Value {
         var meter = options.meter(self.allocator);
-        const result_allocator = if (meter != null) self.allocator else null;
-        return self.run(if (meter) |*m| m else null, result_allocator);
+        return self.runWithin(&meter);
+    }
+
+    /// `runWithOptions` with a meter that the caller made before it allocated.
+    inline fn runWithin(self: *Evaluator, meter: *?limits.Meter) env.EvalError!value.Value {
+        const result_allocator = if (meter.* != null) self.allocator else null;
+        return self.run(if (meter.*) |*m| m else null, result_allocator);
     }
 
     /// Every evaluation. With a meter, the evaluator allocates through it, and
@@ -1018,14 +1028,31 @@ const Evaluator = struct {
     }
 
     /// Runs the static overload at `ref` when its parameters fit the values,
-    /// else null. A static type can be wrong at run time, so no host function
-    /// gets a value that it did not declare.
+    /// else null. A static type can be wrong at run time. The fit reads the
+    /// first element of a list and of a map only, as cel-go does.
     fn runOverload(self: *Evaluator, ref: env.ResolutionRef, args: []const value.Value) env.EvalError!?value.Value {
         const found = self.program.env.declaredOverload(ref);
         for (found.decl.params, args) |param, arg| {
             if (!accepts(self.program.env, found.types, param, arg)) return null;
         }
+        // Whether a message is the zero value is a matter of its declaration,
+        // which a library function does not see.
+        if (found.decl.implementation == &stdlib.evalOptionalOfNonZeroValue and args[0] == .message and
+            self.holdsSetField(args[0].message))
+        {
+            return try stdlib.optionalClone(self.allocator, args[0]);
+        }
         return try found.decl.implementation(self.allocator, args);
+    }
+
+    /// Whether a field of the message is present, as `has` finds it.
+    fn holdsSetField(self: *const Evaluator, message: value.DynamicMessage) bool {
+        const desc = self.program.env.lookupMessage(message.name) orelse return message.fields.items.len != 0;
+        for (message.fields.items) |entry| {
+            const field = desc.lookupField(entry.name) orelse return true;
+            if (fieldHasLogicalPresence(field, entry.value)) return true;
+        }
+        return false;
     }
 
     fn evalEnumConstructor(self: *Evaluator, enum_name: []const u8, args: []const value.Value) env.EvalError!value.Value {
@@ -1542,7 +1569,9 @@ const Evaluator = struct {
                 }
                 return if (mode == .presence) null else value.RuntimeError.NoSuchField;
             },
-            // `has` on a value without fields is false.
+            // `has` on a value without fields is false, but an error on a
+            // list, which is indexed, as in cel-go.
+            .list => value.RuntimeError.NoSuchField,
             else => if (mode == .presence) null else value.RuntimeError.NoSuchField,
         };
     }

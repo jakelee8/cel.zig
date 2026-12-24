@@ -85,7 +85,7 @@ fn evalOptionalOf(allocator: std.mem.Allocator, args: []const value.Value) cel_e
     return optionalClone(allocator, args[0]);
 }
 
-fn evalOptionalOfNonZeroValue(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+pub fn evalOptionalOfNonZeroValue(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1) return value.RuntimeError.TypeMismatch;
     if (isZeroValue(args[0])) return value.optionalNone();
     return optionalClone(allocator, args[0]);
@@ -329,14 +329,9 @@ fn isZeroValue(val: value.Value) bool {
         .optional, .type_name => false,
         .list => |items| items.items.len == 0,
         .map => |entries| entries.items.len == 0,
-        .message => |msg| blk: {
-            for (msg.fields.items) |field| switch (field.value) {
-                // A message field that is set is present, whatever it holds.
-                .message, .timestamp, .duration => break :blk false,
-                else => if (!isZeroValue(field.value)) break :blk false,
-            };
-            break :blk true;
-        },
+        // The evaluator, which has the declaration, has taken each message
+        // with a present field.
+        .message => true,
         .host => false,
     };
 }

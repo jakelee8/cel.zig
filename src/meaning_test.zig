@@ -154,6 +154,12 @@ test "a struct field goes to each variable that its name can mean" {
     var held = try large.evaluate(gpa, .{ .x = @as(u64, 1) << 63 }, .{});
     defer held.deinit(gpa);
     try std.testing.expect(held.bool);
+    // Nor is one that the program does not read.
+    var other = try cel.compile(gpa, &environment, "y == 1");
+    defer other.deinit();
+    var unread = try other.evaluate(gpa, .{ .x = @as(u64, 1) << 63, .y = @as(i64, 1) }, .{});
+    defer unread.deinit(gpa);
+    try std.testing.expect(unread.bool);
 }
 
 test "a pattern that is about no name of an expression changes nothing" {
@@ -232,7 +238,6 @@ test "an argument that is not needed is not read" {
         "cel.block([1 / 0, u, cel.index(0) + 1], true)",
         "!has(dyn(s).a)",
         "!has(m.a)",
-        "!has(dyn([1]).a)",
         "!has(dyn(null).a)",
     }) |source| try expectBool(&environment, &activation, source, true);
 
@@ -241,6 +246,10 @@ test "an argument that is not needed is not read" {
         defer program.deinit();
         try std.testing.expectError(error.DivisionByZero, cel.evaluate(gpa, &program, &activation, .{}));
     }
+    // A list is indexed, so it is no value without fields.
+    var listed = try cel.compile(gpa, &environment, "has(dyn([1]).a)");
+    defer listed.deinit();
+    try std.testing.expectError(error.NoSuchField, cel.evaluate(gpa, &listed, &activation, .{}));
     var program = try cel.compile(gpa, &environment, "cel.bind(x, u, x || false)");
     defer program.deinit();
     var result = try cel.evaluate(gpa, &program, &activation, .{});
@@ -255,6 +264,13 @@ test "an argument that is not needed is not read" {
 test "optional.ofNonZeroValue knows the zero values of cel-go" {
     var environment = try cel.Env.initDefault(gpa);
     defer environment.deinit();
+    _ = try environment.addMessage("M");
+    const b = environment.types.builtins;
+    // Of the fields only `n` has no presence of its own.
+    try environment.addProtobufField("M", "n", 1, b.int_type, .{ .singular = .{ .scalar = .int64 } });
+    try environment.addProtobufField("M", "w", 2, b.int_type, .{ .singular = .{ .message = "google.protobuf.Int64Value" } });
+    try environment.addProtobufField("M", "v", 3, b.dyn_type, .{ .singular = .{ .message = "google.protobuf.Value" } });
+    try environment.addProtobufField("M", "s", 4, try environment.types.mapOf(b.string_type, b.dyn_type), .{ .singular = .{ .message = "google.protobuf.Struct" } });
     var activation = cel.Activation.init(gpa);
     defer activation.deinit();
     for ([_][]const u8{
@@ -263,6 +279,11 @@ test "optional.ofNonZeroValue knows the zero values of cel-go" {
         "optional.ofNonZeroValue(optional.none()).hasValue()",
         "!optional.ofNonZeroValue(timestamp('0001-01-01T00:00:00Z')).hasValue()",
         "!optional.ofNonZeroValue(-0.0).hasValue()",
+        "!optional.ofNonZeroValue(M{}).hasValue()",
+        "!optional.ofNonZeroValue(M{n: 0}).hasValue()",
+        "optional.ofNonZeroValue(M{w: 0}).hasValue()",
+        "optional.ofNonZeroValue(M{v: null}).hasValue()",
+        "optional.ofNonZeroValue(M{s: {}}).hasValue()",
     }) |source| try expectBool(&environment, &activation, source, true);
 }
 
@@ -465,4 +486,30 @@ test "equal types join without a walk" {
     const many = try allocationsOfRepeatedType(&environment, "[z,z,z,z,z,z,z,z,z]");
     // A walk of a pair allocates its parameters: 31 of them for each entry.
     try std.testing.expect(many < once + 8 * 8);
+
+    // A generic call binds a new parameter, so the next walk is made again. It
+    // enters each of the five levels once.
+    _ = try environment.addFunction("id", false, &.{param}, param, yes);
+    const one_call = try allocationsOfRepeatedType(&environment, "[id(z)]");
+    const many_calls = try allocationsOfRepeatedType(&environment, "[id(z),id(z),id(z),id(z),id(z),id(z),id(z),id(z),id(z)]");
+    // Less than one walk of the tree for each further call.
+    try std.testing.expect(many_calls < one_call + 8 * 31);
+}
+
+test "a tracked evaluation reports its cost also when its first allocation fails" {
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    var program = try cel.compile(gpa, &environment, "1 + 1");
+    defer program.deinit();
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var cost: u64 = 99;
+    try std.testing.expectError(error.OutOfMemory, cel.eval.eval.evalTrackedWithOptions(failing.allocator(), &program, &activation, .{ .cost = &cost }));
+    try std.testing.expectEqual(0, cost);
+    var scratch = cel.EvalScratch.init(failing.allocator());
+    defer scratch.deinit();
+    cost = 99;
+    try std.testing.expectError(error.OutOfMemory, cel.eval.eval.evalTrackedWithScratchOptions(&scratch, &program, &activation, .{ .cost = &cost }));
+    try std.testing.expectEqual(0, cost);
 }

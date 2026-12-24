@@ -121,7 +121,7 @@ A compile finds what each name stands for, and the program keeps it. A later dec
 
 ### Calls
 
-The values of the arguments pick the function that a call runs, as in cel-go. A checked compile keeps every static overload that accepts the static types, over all prefixes and parents, and then the dynamic function that does. At run time the first static overload whose declared parameters fit the values runs, and else the dynamic function; no fit is `error.NoMatchingOverload`. A list or a map fits by its first element. A function therefore never gets a value that it did not declare: `k(double)` does not run for a `dyn` that holds an int.
+The values of the arguments pick the function that a call runs, as in cel-go. A checked compile keeps every static overload that accepts the static types, over all prefixes and parents, and then the dynamic function that does. At run time the first static overload whose declared parameters fit the values runs, and else the dynamic function; no fit is `error.NoMatchingOverload`. So `k(double)` does not run for a `dyn` that holds an int. A list or a map is checked by its first element only, as in cel-go: a function still has to check the tag of each further element before it reads it.
 
 - The type of a call is the one that its candidates agree on, else `dyn`.
 - A parameter of a well-known type takes what cel-go declares it as: `Struct` a map, `ListValue` a list, `Value` and `Any` every value, a wrapper its value or `null`. Without strong enums an enum parameter also takes an int.
@@ -130,7 +130,18 @@ The values of the arguments pick the function that a call runs, as in cel-go. A 
 - `or` and `orValue` of an optional evaluate their argument only when the optional is empty.
 - `cel.bind` and the slots of `cel.block` are evaluated where they are defined, but an unknown or an error counts only where the binding is read. A binding that nothing reads still costs its units.
 
-Code that used the library when names were looked up at each evaluation and static types alone picked a function has to expect these changes: an activation gives a variable only under its full name, and so does an unknown pattern; a constant or message of a near scope wins over a variable of an outer one; a function runs only for values that fit its parameters, so a call can be `NoMatchingOverload`; a call whose candidates disagree has the type `dyn`, which changes `Program.result_type` and what `homogeneousLiterals` reports; a declared `bool` that holds another value is `TypeMismatch`; an error or unknown of an unread binding does not count; `orValue` and `or` do not fail for an argument that they do not need; `has(x.a)` on a value without fields is false; `optional.ofNonZeroValue` keeps `timestamp(0)` and `optional.of(false)`; and `Program.call_resolution` has the tags `optional_or` and `several`, with a name in `enum_ctor`.
+Code that used the library when names were looked up at each evaluation and static types alone picked a function has to expect these changes:
+
+- An activation and an unknown pattern give a variable only under its full name.
+- A constant or message of a near scope wins over a variable of an outer one.
+- A function runs only for values that fit its parameters, so a call can be `NoMatchingOverload`.
+- A call whose candidates disagree has the type `dyn`, which changes `Program.result_type` and what `homogeneousLiterals` reports.
+- A declared `bool` that holds another value is `TypeMismatch`.
+- An error or unknown of a binding that nothing reads does not count.
+- `orValue` and `or` do not fail for an argument that they do not need.
+- `has(x.a)` on a value without fields is false, except on a list.
+- `optional.ofNonZeroValue` keeps `timestamp(0)`, `optional.of(false)` and a message with a set field.
+- `Program.call_resolution` has the tags `optional_or` and `several`, and `enum_ctor` holds a name.
 
 ### Abbreviations
 

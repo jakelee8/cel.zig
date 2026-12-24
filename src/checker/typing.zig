@@ -16,8 +16,13 @@ pub const TypeMappings = struct {
     /// Counts the changes of what a parameter stands for. A substitution holds
     /// while it stays.
     version: u64 = 0,
-    /// The substitutions of types that hold a type parameter.
-    substituted: std.AutoHashMapUnmanaged(types.TypeRef, struct { version: u64, result: types.TypeRef }) = .empty,
+    /// The substitutions of types that hold a type parameter, and of their
+    /// parts.
+    substituted: std.AutoHashMapUnmanaged(Substitution, struct { version: u64, result: types.TypeRef }) = .empty,
+    /// The parts that an occurs check has passed.
+    seen: std.AutoHashMapUnmanaged(types.TypeRef, void) = .empty,
+
+    const Substitution = struct { type: types.TypeRef, to_dyn: bool };
 
     const Change = struct {
         param: types.TypeRef,
@@ -28,6 +33,7 @@ pub const TypeMappings = struct {
         self.replacements.deinit(allocator);
         self.log.deinit(allocator);
         self.substituted.deinit(allocator);
+        self.seen.deinit(allocator);
     }
 
     pub fn mark(self: *const TypeMappings) usize {
@@ -138,61 +144,69 @@ pub fn boundType(comptime ErrorType: type, self: anytype, ty: types.TypeRef) Err
 }
 
 pub fn substituteType(comptime ErrorType: type, self: anytype, ty: types.TypeRef, type_param_to_dyn: bool) ErrorType!types.TypeRef {
-    // A type without a type parameter is its own substitution. The walk of
-    // another takes it as a tree, which can be much larger than the number of
-    // its types, so what it gave is kept.
-    if (!self.env.types.holdsTypeParam(ty)) return ty;
-    if (!type_param_to_dyn) {
-        if (self.type_mappings.substituted.get(ty)) |kept| {
-            if (kept.version == self.type_mappings.version) return kept.result;
-        }
-    }
-    var budget: u32 = types.max_derived_type_size;
-    const result = try substituteWithin(ErrorType, self, ty, type_param_to_dyn, types.max_derived_type_depth - 1, &budget);
-    if (!type_param_to_dyn) try self.type_mappings.substituted.put(self.allocator, ty, .{ .version = self.type_mappings.version, .result = result });
-    return result;
+    var walk: Walk = .{ .to_dyn = type_param_to_dyn };
+    return substituteWithin(ErrorType, self, ty, &walk, types.max_derived_type_depth - 1);
 }
 
+const Walk = struct {
+    to_dyn: bool,
+    /// The number of types with children that the walk may still enter.
+    budget: u32 = types.max_derived_type_size,
+    /// Set when a limit cut a type off, so that a later result can depend on
+    /// where its type stood in this walk.
+    cut: bool = false,
+};
+
+/// A type without a type parameter is its own substitution. The walk of
+/// another takes it as a tree, which can be much larger than the number of its
+/// types, so what each gave is kept while no mapping changes.
+///
 /// `room` is the number of types that may still nest in one another above a
-/// leaf, and `budget` the number of types with children that the walk may
-/// still enter. The overlay limits the types that it holds, but the walk goes
-/// through the mappings before it builds one: a chain of them is as long as the
+/// leaf. The overlay limits the types that it holds, but the walk goes through
+/// the mappings before it builds one: a chain of them is as long as the
 /// expression makes it, and a parameter in two places doubles the walk at each
-/// level. No type within the limits runs out of either.
-fn substituteWithin(comptime ErrorType: type, self: anytype, ty: types.TypeRef, type_param_to_dyn: bool, room: u32, budget: *u32) ErrorType!types.TypeRef {
+/// level. No type within the limits runs out of `room` or of the budget.
+fn substituteWithin(comptime ErrorType: type, self: anytype, ty: types.TypeRef, walk: *Walk, room: u32) ErrorType!types.TypeRef {
     if (!self.env.types.holdsTypeParam(ty)) return ty;
     const target = try self.type_mappings.resolve(self.allocator, ty);
     const spec = self.env.types.spec(target);
     switch (spec) {
-        .list, .map, .abstract, .wrapper => {
-            if (room == 0 or budget.* == 0) {
-                // A declared type holds no type parameter of this compile.
-                return if (self.env.types.isDeclared(target)) target else self.env.types.builtins.dyn_type;
-            }
-            budget.* -= 1;
-        },
-        else => {},
+        .list, .map, .abstract, .wrapper => {},
+        .type_param => return if (walk.to_dyn) self.env.types.builtins.dyn_type else target,
+        else => return target,
     }
+    if (self.type_mappings.substituted.get(.{ .type = target, .to_dyn = walk.to_dyn })) |kept| {
+        if (kept.version == self.type_mappings.version) return kept.result;
+    }
+    if (room == 0 or walk.budget == 0) {
+        walk.cut = true;
+        // A declared type holds no type parameter of this compile.
+        return if (self.env.types.isDeclared(target)) target else self.env.types.builtins.dyn_type;
+    }
+    walk.budget -= 1;
 
-    return switch (spec) {
-        .type_param => if (type_param_to_dyn) self.env.types.builtins.dyn_type else target,
-        .list => |elem| self.env.types.listOf(try substituteWithin(ErrorType, self, elem, type_param_to_dyn, room - 1, budget)),
-        .map => |pair| self.env.types.mapOf(
-            try substituteWithin(ErrorType, self, pair.key, type_param_to_dyn, room - 1, budget),
-            try substituteWithin(ErrorType, self, pair.value, type_param_to_dyn, room - 1, budget),
+    const result = switch (spec) {
+        .list => |elem| try self.env.types.listOf(try substituteWithin(ErrorType, self, elem, walk, room - 1)),
+        .map => |pair| try self.env.types.mapOf(
+            try substituteWithin(ErrorType, self, pair.key, walk, room - 1),
+            try substituteWithin(ErrorType, self, pair.value, walk, room - 1),
         ),
         .abstract => |abstract_ty| blk: {
             var params: std.ArrayListUnmanaged(types.TypeRef) = .empty;
             defer params.deinit(self.allocator);
             try params.ensureTotalCapacity(self.allocator, abstract_ty.params.len);
             for (abstract_ty.params) |param| {
-                params.appendAssumeCapacity(try substituteWithin(ErrorType, self, param, type_param_to_dyn, room - 1, budget));
+                params.appendAssumeCapacity(try substituteWithin(ErrorType, self, param, walk, room - 1));
             }
             break :blk try self.env.types.abstractOfParams(abstract_ty.name, params.items);
         },
-        .wrapper => |inner| self.env.types.wrapperOf(try substituteWithin(ErrorType, self, inner, type_param_to_dyn, room - 1, budget)),
-        else => target,
+        .wrapper => |inner| try self.env.types.wrapperOf(try substituteWithin(ErrorType, self, inner, walk, room - 1)),
+        else => unreachable,
     };
+    if (!walk.cut) {
+        try self.type_mappings.substituted.put(self.allocator, .{ .type = target, .to_dyn = walk.to_dyn }, .{ .version = self.type_mappings.version, .result = result });
+    }
+    return result;
 }
 
 pub fn mostGeneral(comptime ErrorType: type, self: anytype, a: types.TypeRef, b: types.TypeRef) ErrorType!types.TypeRef {
@@ -248,34 +262,41 @@ pub fn isNullableType(self: anytype, ty: types.TypeRef) bool {
     };
 }
 
-pub fn notReferencedIn(self: anytype, param: types.TypeRef, within: types.TypeRef) bool {
+pub fn notReferencedIn(self: anytype, param: types.TypeRef, within: types.TypeRef) std.mem.Allocator.Error!bool {
+    self.type_mappings.seen.clearRetainingCapacity();
     return notReferencedWithin(self, param, within, types.max_derived_type_depth);
 }
 
 /// A chain deeper than `room` counts as a reference: the binding is refused.
-fn notReferencedWithin(self: anytype, param: types.TypeRef, within: types.TypeRef, room: u32) bool {
+/// Each part is entered once: a part that referred to `param` ends the walk.
+fn notReferencedWithin(self: anytype, param: types.TypeRef, within: types.TypeRef, room: u32) std.mem.Allocator.Error!bool {
     const end = self.type_mappings.chainEnd(within);
     if (param == end) return false;
+    if (!self.env.types.holdsTypeParam(end)) return true;
     if (room == 0) return self.env.types.isDeclared(end);
 
+    switch (self.env.types.spec(end)) {
+        .list, .map, .abstract, .wrapper => if ((try self.type_mappings.seen.getOrPut(self.allocator, end)).found_existing) return true,
+        else => return true,
+    }
     return switch (self.env.types.spec(end)) {
         .list => |elem| notReferencedWithin(self, param, elem, room - 1),
-        .map => |pair| notReferencedWithin(self, param, pair.key, room - 1) and notReferencedWithin(self, param, pair.value, room - 1),
+        .map => |pair| try notReferencedWithin(self, param, pair.key, room - 1) and try notReferencedWithin(self, param, pair.value, room - 1),
         .abstract => |abstract_ty| blk: {
             for (abstract_ty.params) |item| {
-                if (!notReferencedWithin(self, param, item, room - 1)) break :blk false;
+                if (!try notReferencedWithin(self, param, item, room - 1)) break :blk false;
             }
             break :blk true;
         },
         .wrapper => |inner| notReferencedWithin(self, param, inner, room - 1),
-        else => true,
+        else => unreachable,
     };
 }
 
 /// Binds `param`, a type parameter with no mapping, to `candidate`.
 pub fn bindTypeParam(comptime ErrorType: type, self: anytype, param: types.TypeRef, candidate: types.TypeRef) ErrorType!bool {
     if (param == candidate) return true;
-    if (!notReferencedIn(self, param, candidate)) return false;
+    if (!try notReferencedIn(self, param, candidate)) return false;
     try self.type_mappings.set(self.allocator, param, candidate);
     return true;
 }
