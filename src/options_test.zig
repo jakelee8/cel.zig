@@ -618,12 +618,16 @@ test "a fresh name meets no name of the source" {
 test "an argument that a macro drops is not part of the program" {
     var environment = try cel.Env.init(gpa, &.{
         cel.macro(.{ .name = "first", .args = 2, .expand = gives(&arg0) }),
-        cel.validators(&.{ validate.timeLiteralValidator, validate.nodeLimit(1) }),
+        cel.validators(&.{ validate.timeLiteralValidator, validate.regexValidator, validate.nodeLimit(1) }),
     });
     defer environment.deinit();
-    var program = try cel.compile(gpa, &environment, "first(1, duration('bogus'))");
-    program.deinit();
-    try expectCompileError(error.ValidationFailed, &environment, "duration('bogus')");
+    for ([_][]const u8{ "duration('bogus')", "'a'.matches('[')", "matches('a', '[')" }) |dropped| {
+        const source = try std.fmt.allocPrint(gpa, "first(1, {s})", .{dropped});
+        defer gpa.free(source);
+        var program = try cel.compile(gpa, &environment, source);
+        program.deinit();
+        try expectCompileError(error.ValidationFailed, &environment, dropped);
+    }
 }
 
 fn notMine(_: ?*anyopaque, _: std.mem.Allocator, _: CallSite) std.mem.Allocator.Error!?*const Template {
