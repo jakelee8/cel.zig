@@ -32,8 +32,9 @@ pub fn lookupName(comptime ErrorType: type, self: anytype, name: []const u8, abs
     if (try self.env.findConstScoped(self.allocator, name, absolute)) |found| {
         return .{ .type = try provider.import(found.types, found.decl.ty) };
     }
-    const denoted = if (types.isBuiltinTypeDenotation(name) and self.env.standsForItself(name, absolute))
-        try builtinType(provider, name)
+    const builtin_name = if (self.env.standsForItself(name, absolute)) std.meta.stringToEnum(types.BuiltinTypeName, name) else null;
+    const denoted = if (builtin_name) |builtin_type|
+        try builtinType(provider, builtin_type)
     else if (try self.env.findMessageScoped(self.allocator, name, absolute)) |found|
         try provider.messageOf(found.decl.name)
     else
@@ -41,20 +42,22 @@ pub fn lookupName(comptime ErrorType: type, self: anytype, name: []const u8, abs
     return .{ .type = provider.builtins.type_type, .denotes = .{ .type = denoted } };
 }
 
-/// The type that a name of `isBuiltinTypeDenotation` stands for.
-fn builtinType(provider: *types.TypeProvider, name: []const u8) std.mem.Allocator.Error!types.TypeRef {
+/// The type that a built-in type name stands for.
+fn builtinType(provider: *types.TypeProvider, name: types.BuiltinTypeName) std.mem.Allocator.Error!types.TypeRef {
     const builtins = &provider.builtins;
     const dyn = builtins.dyn_type;
-    if (std.mem.eql(u8, name, "bool")) return builtins.bool_type;
-    if (std.mem.eql(u8, name, "bytes")) return builtins.bytes_type;
-    if (std.mem.eql(u8, name, "double")) return builtins.double_type;
-    if (std.mem.eql(u8, name, "int")) return builtins.int_type;
-    if (std.mem.eql(u8, name, "uint")) return builtins.uint_type;
-    if (std.mem.eql(u8, name, "string")) return builtins.string_type;
-    if (std.mem.eql(u8, name, "null_type")) return builtins.null_type;
-    if (std.mem.eql(u8, name, "list")) return provider.listOf(dyn);
-    if (std.mem.eql(u8, name, "map")) return provider.mapOf(dyn, dyn);
-    return builtins.type_type;
+    return switch (name) {
+        .bool => builtins.bool_type,
+        .bytes => builtins.bytes_type,
+        .double => builtins.double_type,
+        .int => builtins.int_type,
+        .uint => builtins.uint_type,
+        .string => builtins.string_type,
+        .null_type => builtins.null_type,
+        .type => builtins.type_type,
+        .list => provider.listOf(dyn),
+        .map => provider.mapOf(dyn, dyn),
+    };
 }
 
 pub fn joinQualifiedExpr(comptime ErrorType: type, self: anytype, index: ast.Index) ErrorType!?QualifiedName {

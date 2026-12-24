@@ -332,7 +332,8 @@ fn evalRange(comptime max: u63) cel_env.FunctionImpl {
             if (args.len != 1 or args[0] != .int) return value.RuntimeError.TypeMismatch;
             const n = args[0].int;
             if (n < 0 or n > max) return value.RuntimeError.InvalidIndex;
-            const count: usize = @intCast(n);
+            // A list that the address space cannot count does not fit in it.
+            const count = std.math.cast(usize, n) orelse return error.OutOfMemory;
 
             var out: std.ArrayListUnmanaged(value.Value) = .empty;
             errdefer out.deinit(allocator);

@@ -82,9 +82,9 @@ pub const Program = struct {
     result_type: types.TypeRef,
     /// Read through `resultDenotes`.
     result_denotes: ?types.Denoted = null,
-    /// The arguments that a call matched with a `type(T)` parameter. No
-    /// rewrite replaces one: a name or a literal in its place could denote
-    /// more than the expression did.
+    /// The nodes whose denotation a match with a `type(T)` parameter read. No
+    /// rewrite replaces one: a name in its place could denote another type
+    /// than the expression did.
     type_arguments: std.AutoHashMapUnmanaged(ast.Index, void) = .empty,
     /// The static type of each node, read through `nodeType`. A rewrite of a
     /// node moves or keeps it with the node.

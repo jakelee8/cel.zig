@@ -424,8 +424,6 @@ pub const cel_options: cel.Options = .{ .regex_unicode = false };
 
 `cel.lists` puts no cap on `lists.range`: the budget of an evaluation bounds the call. The specification expects an error below 1,000,001 and calls the limit overridable, so the conformance run installs `cel.listsWith(.{ .max_range = 1_000_000 })`.
 
-The conformance suites that name the zone `US/Central` need zone data that has it, which some systems keep in a package such as `tzdata-legacy`.
-
 ## JSON
 
 `cel.json` has two writers. `json.marshal` writes each number as a number and takes string keys only, and rejects NaN and the infinities. `json.encode` writes what cel-go writes: an integer beyond 2^53-1, NaN and an infinity are strings, int, uint and bool map keys are written as text, `<`, `>` and `&` are escaped, and durations and timestamps have 0, 3, 6 or 9 digits of a second. A message has its field names, where cel-go writes the names of the protobuf JSON mapping.
@@ -471,6 +469,8 @@ zig build perf    # run benchmarks locally
 ## Building
 
 Requires Zig 0.17. A native build links libc. A `wasm32-freestanding` build needs no libc unless it installs `cel.strings`, whose `format` calls `snprintf`: it has no clock, so `deadline_ns` is not enforced, and it rejects a named timezone.
+
+The conformance suites that name the zone `US/Central` need zone data that has it, which some systems keep in a package such as `tzdata-legacy`.
 
 ```sh
 zig build              # build library and perf binary

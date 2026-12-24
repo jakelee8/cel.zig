@@ -263,6 +263,42 @@ test "an argument of a type(T) parameter stays as it is written" {
     try std.testing.expectEqualStrings("cast(y, true ? .int : string) == 1", partial.residual);
 }
 
+test "a residual keeps each type value that a type(T) match reads" {
+    var environment = try testEnv();
+    defer environment.deinit();
+    try environment.addVarTyped("s", environment.types.builtins.string_type);
+    const param = try environment.types.typeParamOf("T");
+    const list_param = try environment.types.listOf(param);
+    _ = try environment.addFunctionSignature(
+        "pick",
+        false,
+        &.{ .{ .type_value = .{ .type = param, .depth = 2 } }, .{ .value = param } },
+        .{ .value = param },
+        lastArgument,
+    );
+    _ = try environment.addFunctionSignature(
+        "listOf",
+        false,
+        &.{.{ .type_value = .{ .type = param } }},
+        .{ .type_value = .{ .type = list_param } },
+        first,
+    );
+
+    for ([_][]const u8{ "pick(type(type(d)), s)", "pick(type(listOf(int)), [s.size()])" }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        var program = try cel.compile(gpa, &environment, source);
+        defer program.deinit();
+        var activation = cel.Activation.init(gpa);
+        defer activation.deinit();
+        try activation.put("d", .{ .int = 1 });
+        try activation.addUnknownVariable("s");
+        var partial = try cel.eval.residual.partialEvaluate(gpa, &program, &activation);
+        defer partial.deinit();
+        var again = try cel.compile(gpa, &environment, partial.residual);
+        again.deinit();
+    }
+}
+
 test "an unchecked compile finds a type(T) overload by exact types" {
     var environment = try testEnv();
     defer environment.deinit();

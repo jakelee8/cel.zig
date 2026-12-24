@@ -684,28 +684,45 @@ const Checker = struct {
                 const named = try resolve.lookupQualifiedExpr(Error, self, index) orelse return null;
                 return named.denotes;
             },
-            .call, .receiver_call => switch (self.resolutions[@backingInt(index)]) {
-                .custom => return self.call_denotes.get(index),
-                .dynamic => |resolved| {
-                    if (self.env.dynamicFunctionAt(resolved.ref).implementation != stdlib.evalType) return null;
-                    // No prefix gives a receiver call this name.
-                    const call = switch (self.ast.node(index).data) {
-                        .call => |call| call,
-                        else => return null,
-                    };
-                    const argument = self.ast.expr_ranges.items[call.args.start];
-                    if (try self.denotes(argument)) |known| return .{ .type = known.type, .depth = known.depth + 1 };
-                    return .{ .type = self.node_types[@backingInt(argument)] };
-                },
-                else => return null,
+            .call, .receiver_call => {
+                if (self.resolutions[@backingInt(index)] == .custom) return self.call_denotes.get(index);
+                const argument = self.typeCallArgument(index) orelse return null;
+                if (try self.denotes(argument)) |known| return .{ .type = known.type, .depth = known.depth + 1 };
+                return .{ .type = self.node_types[@backingInt(argument)] };
             },
             else => return null,
         }
     }
 
+    /// The argument of a call of the standard `type` function.
+    fn typeCallArgument(self: *Checker, index: ast.Index) ?ast.Index {
+        // No prefix gives a receiver call this name.
+        const call = switch (self.ast.node(index).data) {
+            .call => |call| call,
+            else => return null,
+        };
+        const resolved = switch (self.resolutions[@backingInt(index)]) {
+            .dynamic => |resolved| resolved,
+            else => return null,
+        };
+        if (self.env.dynamicFunctionAt(resolved.ref).implementation != stdlib.evalType) return null;
+        return self.ast.expr_ranges.items[call.args.start];
+    }
+
+    /// Keeps each node whose denotation a match of `type(T)` reads: the
+    /// argument, and down through its `type` calls each type value.
     fn keepTypeArguments(self: *Checker, overload: *const env.Overload, arguments: check_overload.Arguments) std.mem.Allocator.Error!void {
         for (overload.denoted_params, 0..) |param, i| {
-            if (param != null) try self.type_arguments.put(self.allocator, arguments.at(self.ast, i), {});
+            if (param == null) continue;
+            var node = arguments.at(self.ast, i);
+            try self.type_arguments.put(self.allocator, node, {});
+            while (self.typeCallArgument(node)) |argument| {
+                // Only a type value denotes anything: any other argument of
+                // `type` is read by its static type, which no rewrite changes.
+                if (self.node_types[@backingInt(argument)] != self.env.types.builtins.type_type) break;
+                try self.type_arguments.put(self.allocator, argument, {});
+                node = argument;
+            }
         }
     }
 

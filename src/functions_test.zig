@@ -333,6 +333,13 @@ test "json.parse converts by the name of the type" {
         "json.parseStrict('{\"a\": 1, \"b\": 2}') == optional.of({'a': 1, 'b': 2})",
         "json.parse('\"1700000000\"', type(timestamp(0))) == optional.of(timestamp(1700000000))",
         "json.parse(dyn('[1]'), list).value()[0] + 1 == 2",
+        "json.parse('-0', uint) == optional.of(0u) && json.parse('\"-0\"', uint) == optional.of(0u)",
+        "json.parse('-0.0', uint) == optional.of(0u) && json.parse('-1', uint) == optional.none()",
+        // Line breaks and the unread bits of the last character, as in Go.
+        "json.parse('\"aR\"', bytes) == optional.of(b'i')",
+        // Go reads a hexadecimal float with its exponent only.
+        "json.parse('\"0x10\"', type(timestamp(0))) == optional.none()",
+        "json.parse('\"0x10p0\"', type(timestamp(0))) == optional.of(timestamp(16))",
     });
     // No function reaches the fields of a message, and only these names convert.
     for ([_][]const u8{
@@ -387,7 +394,11 @@ test "optional lists, hasValue of a value and base64url" {
         "base64.decodeUrl('aGVsbG8=') == b'hello' && base64.decodeUrl('aGVsbG8') == b'hello'",
         "base64.decodeUrl('____') == b'\\xff\\xff\\xff' && base64.encodeUrl(b'\\xff\\xff\\xff') == '____'",
         "base64.encodeUrl(b'hello') == 'aGVsbG8=' && base64.encode(b'\\xff\\xff\\xff') == '////'",
+        "base64.decode('aR') == b'i' && base64.decodeUrl('aR==') == b'i' && base64.decode('aGV=') == b'he'",
+        "base64.decode('aGVs\\nbG8=') == b'hello' && base64.decodeUrl('aGVs\\r\\nbG8') == b'hello'",
     });
+    try expectEvalError(error.TypeMismatch, &environment, "base64.decode('a')");
+    try expectEvalError(error.TypeMismatch, &environment, "base64.decode('aG=V')");
     try expectCompileError(error.InvalidCall, &environment, "optional.of(1).hasValue('a')");
     try expectEvalError(error.TypeMismatch, &environment, "base64.decodeUrl('////')");
     try expectEvalError(error.TypeMismatch, &environment, "base64.decode('____')");

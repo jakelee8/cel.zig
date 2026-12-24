@@ -807,17 +807,11 @@ fn inferDefaultProtobufPresence(encoding: schema.FieldEncoding) schema.FieldPres
     };
 }
 
+/// The names that stand for a type without a declaration.
+pub const BuiltinTypeName = enum { bool, bytes, double, int, list, map, null_type, string, type, uint };
+
 pub fn isBuiltinTypeDenotation(name: []const u8) bool {
-    return std.mem.eql(u8, name, "bool") or
-        std.mem.eql(u8, name, "bytes") or
-        std.mem.eql(u8, name, "double") or
-        std.mem.eql(u8, name, "int") or
-        std.mem.eql(u8, name, "list") or
-        std.mem.eql(u8, name, "map") or
-        std.mem.eql(u8, name, "null_type") or
-        std.mem.eql(u8, name, "string") or
-        std.mem.eql(u8, name, "type") or
-        std.mem.eql(u8, name, "uint");
+    return std.meta.stringToEnum(BuiltinTypeName, name) != null;
 }
 
 fn dupeSpec(allocator: std.mem.Allocator, source: TypeSpec) !TypeSpec {

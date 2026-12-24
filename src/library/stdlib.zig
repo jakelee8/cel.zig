@@ -393,19 +393,33 @@ fn base64Decoder(comptime codecs: std.base64.Codecs) cel_env.FunctionImpl {
 }
 
 /// The bytes of base64 text of `codecs`, whose padding may be left out. Null
-/// when the text is none. The caller frees them.
+/// when the text is none. The caller frees them. As the decoders of Go, which
+/// cel-go uses, it skips line breaks and does not read the bits of the last
+/// character beyond the last byte.
 pub fn decodeBase64(allocator: std.mem.Allocator, codecs: std.base64.Codecs, text: []const u8) std.mem.Allocator.Error!?[]u8 {
-    const remainder = text.len % 4;
-    const padded = if (remainder == 0)
-        try allocator.dupe(u8, text)
-    else blk: {
-        const needed = text.len + (4 - remainder);
-        const buffer = try allocator.alloc(u8, needed);
-        @memcpy(buffer[0..text.len], text);
-        @memset(buffer[text.len..needed], '=');
-        break :blk buffer;
+    // Room for the padding that the text leaves out.
+    const buffer = try allocator.alloc(u8, text.len + 3);
+    defer allocator.free(buffer);
+    var len: usize = 0;
+    for (text) |byte| {
+        if (byte == '\r' or byte == '\n') continue;
+        buffer[len] = byte;
+        len += 1;
+    }
+
+    const data = std.mem.trimEnd(u8, buffer[0..len], "=").len;
+    const unread_bits: u6 = switch (data % 4) {
+        2 => 0x0f,
+        3 => 0x03,
+        else => 0,
     };
-    defer allocator.free(padded);
+    if (unread_bits != 0) {
+        if (std.mem.findScalar(u8, &codecs.alphabet_chars, buffer[data - 1])) |sextet| {
+            buffer[data - 1] = codecs.alphabet_chars[sextet & ~@as(usize, unread_bits)];
+        }
+    }
+    while (len % 4 != 0) : (len += 1) buffer[len] = '=';
+    const padded = buffer[0..len];
 
     const decoded_len = codecs.Decoder.calcSizeForSlice(padded) catch return null;
     const decoded = try allocator.alloc(u8, decoded_len);

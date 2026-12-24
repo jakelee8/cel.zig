@@ -219,7 +219,6 @@ const JsonReader = struct {
             // A 64-bit integer and a double can be written as a string.
             .int, .uint => {
                 if (quoted and !try isNumber(self.allocator, text)) return null;
-                if (target == .uint and text[0] == '-') return null;
                 const integer = decimalInteger(text) orelse return null;
                 return if (target == .int)
                     .{ .int = std.math.cast(i64, integer) orelse return null }
@@ -389,6 +388,8 @@ fn timestampOf(text: []const u8) ?cel_time.Timestamp {
     if (std.fmt.parseInt(i64, trimmed, 10)) |seconds| {
         return cel_time.Timestamp.fromComponents(seconds, 0) catch null;
     } else |_| {}
+    // Go reads a hexadecimal float with its exponent only.
+    if (std.mem.findAny(u8, trimmed, "xX") != null and std.mem.findAny(u8, trimmed, "pP") == null) return null;
     const number = std.fmt.parseFloat(f64, trimmed) catch return null;
     const limit: f64 = @floatFromInt(cel_time.timestamp_max_seconds);
     if (!(@abs(number) <= limit)) return null;
