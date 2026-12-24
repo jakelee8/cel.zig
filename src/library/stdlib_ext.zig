@@ -901,7 +901,65 @@ fn formatArg(
     }
 }
 
+/// It recurses as deep as the value nests, so a list, a map and what does not
+/// recurse are functions of their own, for the frames.
 fn appendStringifiedValue(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    arg: value.Value,
+) cel_env.EvalError!void {
+    switch (arg) {
+        .list => |items| try appendStringifiedList(allocator, out, items.items),
+        .map => |entries| try appendStringifiedMap(allocator, out, entries.items),
+        else => try appendStringifiedLeaf(allocator, out, arg),
+    }
+}
+
+fn appendStringifiedList(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    items: []const value.Value,
+) cel_env.EvalError!void {
+    try out.appendSlice(allocator, "[");
+    for (items, 0..) |item, i| {
+        if (i != 0) try out.appendSlice(allocator, ", ");
+        try appendStringifiedValue(allocator, out, item);
+    }
+    try out.appendSlice(allocator, "]");
+}
+
+fn appendStringifiedMap(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    entries: []const value.MapEntry,
+) cel_env.EvalError!void {
+    var rendered: std.ArrayListUnmanaged(RenderedMapEntry) = .empty;
+    defer {
+        for (rendered.items) |entry| allocator.free(entry.key);
+        rendered.deinit(allocator);
+    }
+    try rendered.ensureTotalCapacity(allocator, entries.len);
+    for (entries) |*entry| {
+        var key_buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer key_buf.deinit(allocator);
+        try appendStringifiedValue(allocator, &key_buf, entry.key);
+        rendered.appendAssumeCapacity(.{
+            .key = try key_buf.toOwnedSlice(allocator),
+            .value_ptr = &entry.value,
+        });
+    }
+    try mergeSort(RenderedMapEntry, limits.Error, allocator, rendered.items, allocator, renderedKeyBefore);
+    try out.appendSlice(allocator, "{");
+    for (rendered.items, 0..) |entry, i| {
+        if (i != 0) try out.appendSlice(allocator, ", ");
+        try out.appendSlice(allocator, entry.key);
+        try out.appendSlice(allocator, ": ");
+        try appendStringifiedValue(allocator, out, entry.value_ptr.*);
+    }
+    try out.appendSlice(allocator, "}");
+}
+
+fn appendStringifiedLeaf(
     allocator: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(u8),
     arg: value.Value,
@@ -942,41 +1000,8 @@ fn appendStringifiedValue(
         .unknown => return value.RuntimeError.TypeMismatch,
         .optional => return value.RuntimeError.TypeMismatch,
         .type_name => try out.appendSlice(allocator, arg.type_name),
-        .list => |items| {
-            try out.appendSlice(allocator, "[");
-            for (items.items, 0..) |item, i| {
-                if (i != 0) try out.appendSlice(allocator, ", ");
-                try appendStringifiedValue(allocator, out, item);
-            }
-            try out.appendSlice(allocator, "]");
-        },
-        .map => |entries| {
-            var rendered: std.ArrayListUnmanaged(RenderedMapEntry) = .empty;
-            defer {
-                for (rendered.items) |entry| allocator.free(entry.key);
-                rendered.deinit(allocator);
-            }
-            try rendered.ensureTotalCapacity(allocator, entries.items.len);
-            for (entries.items) |*entry| {
-                var key_buf: std.ArrayListUnmanaged(u8) = .empty;
-                errdefer key_buf.deinit(allocator);
-                try appendStringifiedValue(allocator, &key_buf, entry.key);
-                rendered.appendAssumeCapacity(.{
-                    .key = try key_buf.toOwnedSlice(allocator),
-                    .value_ptr = &entry.value,
-                });
-            }
-            try mergeSort(RenderedMapEntry, limits.Error, allocator, rendered.items, allocator, renderedKeyBefore);
-            try out.appendSlice(allocator, "{");
-            for (rendered.items, 0..) |entry, i| {
-                if (i != 0) try out.appendSlice(allocator, ", ");
-                try out.appendSlice(allocator, entry.key);
-                try out.appendSlice(allocator, ": ");
-                try appendStringifiedValue(allocator, out, entry.value_ptr.*);
-            }
-            try out.appendSlice(allocator, "}");
-        },
         .message => return value.RuntimeError.TypeMismatch,
+        .list, .map => unreachable,
     }
 }
 

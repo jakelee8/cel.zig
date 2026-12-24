@@ -653,12 +653,12 @@ fn coerceMessageValue(
         .list_value => if (input == .null)
             value.RuntimeError.TypeMismatch
         else
-            try coerceJsonList(allocator, environment, input),
+            try coerceJsonList(allocator, input),
         .struct_value => if (input == .null)
             value.RuntimeError.TypeMismatch
         else
-            try coerceJsonMap(allocator, environment, input),
-        .value => try coerceJsonValue(allocator, environment, input),
+            try coerceJsonMap(allocator, input),
+        .value => try coerceJsonValue(allocator, input),
         .any => if (input == .null and unset_on_null)
             .null
         else
@@ -676,11 +676,18 @@ fn coerceMessageValue(
     };
 }
 
-fn coerceJsonValue(
-    allocator: std.mem.Allocator,
-    environment: *const env.Env,
-    input: value.Value,
-) env.EvalError!value.Value {
+/// What a value is as a `google.protobuf.Value`. It recurses as deep as the
+/// value nests, so what does not recurse is a function of its own, for the
+/// frame.
+fn coerceJsonValue(allocator: std.mem.Allocator, input: value.Value) env.EvalError!value.Value {
+    return switch (input) {
+        .list => coerceJsonList(allocator, input),
+        .map => coerceJsonMap(allocator, input),
+        else => coerceJsonLeaf(allocator, input),
+    };
+}
+
+fn coerceJsonLeaf(allocator: std.mem.Allocator, input: value.Value) env.EvalError!value.Value {
     return switch (input) {
         .null => .null,
         .bool => |v| .{ .bool = v },
@@ -717,8 +724,6 @@ fn coerceJsonValue(
             const text = std.fmt.bufPrint(buf[0..], "{d}", .{v}) catch unreachable;
             break :blk try value.string(allocator, text);
         },
-        .list => try coerceJsonList(allocator, environment, input),
-        .map => try coerceJsonMap(allocator, environment, input),
         .message => |msg| {
             if (std.mem.eql(u8, msg.name, "google.protobuf.Empty")) return .{ .map = .empty };
             if (std.mem.eql(u8, msg.name, "google.protobuf.FieldMask")) return coerceFieldMaskJson(allocator, input);
@@ -755,11 +760,7 @@ fn coerceFieldMaskJson(
     return value.string(allocator, builder.items);
 }
 
-fn coerceJsonList(
-    allocator: std.mem.Allocator,
-    environment: *const env.Env,
-    input: value.Value,
-) env.EvalError!value.Value {
+fn coerceJsonList(allocator: std.mem.Allocator, input: value.Value) env.EvalError!value.Value {
     const items = switch (input) {
         .list => |list| list.items,
         else => return value.RuntimeError.TypeMismatch,
@@ -767,15 +768,11 @@ fn coerceJsonList(
     var out: value.Value = .{ .list = .empty };
     errdefer out.deinit(allocator);
     try out.list.ensureTotalCapacity(allocator, items.len);
-    for (items) |item| out.list.appendAssumeCapacity(try coerceJsonValue(allocator, environment, item));
+    for (items) |item| out.list.appendAssumeCapacity(try coerceJsonValue(allocator, item));
     return out;
 }
 
-fn coerceJsonMap(
-    allocator: std.mem.Allocator,
-    environment: *const env.Env,
-    input: value.Value,
-) env.EvalError!value.Value {
+fn coerceJsonMap(allocator: std.mem.Allocator, input: value.Value) env.EvalError!value.Value {
     const entries = switch (input) {
         .map => |map| map.items,
         else => return value.RuntimeError.TypeMismatch,
@@ -791,7 +788,7 @@ fn coerceJsonMap(
         errdefer key.deinit(allocator);
         out.map.appendAssumeCapacity(.{
             .key = key,
-            .value = try coerceJsonValue(allocator, environment, entry.value),
+            .value = try coerceJsonValue(allocator, entry.value),
         });
     }
     return out;
@@ -894,6 +891,76 @@ const Pending = struct {
     chunks: std.ArrayListUnmanaged([]const u8) = .empty,
 };
 
+// The decoder recurses through `decodePlainMessage`, `decodeMapEntry` and
+// `decodeMessageAt` below the deepest node of an expression, so what they do
+// that does not recurse is in functions of its own, for the frames.
+
+/// One value of a singular scalar field. False when the wire type is another.
+fn decodeScalarField(
+    allocator: std.mem.Allocator,
+    out: *value.DynamicMessage,
+    field: *const schema.FieldDecl,
+    ty: FieldType,
+    scalar: schema.ProtoScalarKind,
+    wire: Wire,
+) DecodeError!bool {
+    const decoded = try decodeScalar(allocator, scalar, wire) orelse return false;
+    const typed = try adaptDecodedValueToType(allocator, ty, decoded);
+    if (findFieldIndex(out.fields.items, field.name)) |i| {
+        replaceValue(allocator, &out.fields.items[i].value, typed);
+    } else {
+        try appendField(allocator, out, field.name, isImplicit(field), typed);
+    }
+    return true;
+}
+
+/// Notes an occurrence of the singular message field `name`.
+fn addChunk(
+    allocator: std.mem.Allocator,
+    out: *value.DynamicMessage,
+    pending: *std.ArrayListUnmanaged(Pending),
+    name: []const u8,
+    message_name: []const u8,
+    ty: FieldType,
+    chunk: []const u8,
+) std.mem.Allocator.Error!void {
+    const at = findFieldIndex(out.fields.items, name) orelse blk: {
+        try pending.ensureUnusedCapacity(allocator, 1);
+        try appendField(allocator, out, name, false, .null);
+        const at = out.fields.items.len - 1;
+        pending.appendAssumeCapacity(.{ .at = at, .message = message_name, .ty = ty });
+        break :blk at;
+    };
+    for (pending.items) |*message| {
+        if (message.at == at) try message.chunks.append(allocator, chunk);
+    }
+}
+
+/// The elements that one field of a repeated scalar holds: numbers may stand
+/// packed in one field or one by one, whatever the field declares. False when
+/// the wire type is another.
+fn decodeRepeatedScalar(
+    allocator: std.mem.Allocator,
+    out: *value.DynamicMessage,
+    name: []const u8,
+    ty: FieldType,
+    scalar: schema.ProtoScalarKind,
+    wire: WireField,
+) DecodeError!bool {
+    if (wire.value == .bytes and scalar != .string and scalar != .bytes) {
+        var cursor: usize = 0;
+        while (cursor < wire.value.bytes.len) {
+            const element = try readWire(wire.value.bytes, &cursor, .{ .field_number = wire.number, .wire_type = wireType(scalar) }, 0);
+            const decoded = (try decodeScalar(allocator, scalar, element)).?;
+            try appendElement(allocator, out, name, ty, decoded);
+        }
+    } else {
+        const decoded = try decodeScalar(allocator, scalar, wire.value) orelse return false;
+        try appendElement(allocator, out, name, ty, decoded);
+    }
+    return true;
+}
+
 fn decodePlainMessage(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
@@ -922,26 +989,11 @@ fn decodePlainMessage(
             switch (field.encoding) {
                 .singular => |raw| switch (raw) {
                     .scalar => |scalar| {
-                        const decoded = try decodeScalar(allocator, scalar, wire.value) orelse break :skipped;
-                        const typed = try adaptDecodedValueToType(allocator, field_ty, decoded);
-                        if (findFieldIndex(out.message.fields.items, field.name)) |i| {
-                            replaceValue(allocator, &out.message.fields.items[i].value, typed);
-                        } else {
-                            try appendField(allocator, &out.message, field.name, isImplicit(field), typed);
-                        }
+                        if (!try decodeScalarField(allocator, &out.message, field, field_ty, scalar, wire.value)) break :skipped;
                     },
                     .message => |name| {
                         if (wire.value != .bytes) break :skipped;
-                        const at = findFieldIndex(out.message.fields.items, field.name) orelse blk: {
-                            try pending.ensureUnusedCapacity(allocator, 1);
-                            try appendField(allocator, &out.message, field.name, false, .null);
-                            const at = out.message.fields.items.len - 1;
-                            pending.appendAssumeCapacity(.{ .at = at, .message = name, .ty = field_ty });
-                            break :blk at;
-                        };
-                        for (pending.items) |*message| {
-                            if (message.at == at) try message.chunks.append(allocator, wire.value.bytes);
-                        }
+                        try addChunk(allocator, &out.message, &pending, field.name, name, field_ty, wire.value.bytes);
                     },
                 },
                 .repeated => |repeated| {
@@ -955,18 +1007,8 @@ fn decodePlainMessage(
                             const decoded = try decodeMessageAt(allocator, environment, name, &.{wire.value.bytes}, depth + 1);
                             try appendElement(allocator, &out.message, field.name, elem_ty, decoded);
                         },
-                        // Numbers may stand packed in one field or one by one,
-                        // whatever the field declares.
-                        .scalar => |scalar| if (wire.value == .bytes and scalar != .string and scalar != .bytes) {
-                            var cursor: usize = 0;
-                            while (cursor < wire.value.bytes.len) {
-                                const element = try readWire(wire.value.bytes, &cursor, .{ .field_number = wire.number, .wire_type = wireType(scalar) }, 0);
-                                const decoded = (try decodeScalar(allocator, scalar, element)).?;
-                                try appendElement(allocator, &out.message, field.name, elem_ty, decoded);
-                            }
-                        } else {
-                            const decoded = try decodeScalar(allocator, scalar, wire.value) orelse break :skipped;
-                            try appendElement(allocator, &out.message, field.name, elem_ty, decoded);
+                        .scalar => |scalar| {
+                            if (!try decodeRepeatedScalar(allocator, &out.message, field.name, elem_ty, scalar, wire)) break :skipped;
                         },
                     }
                 },
@@ -1025,6 +1067,31 @@ fn appendElement(
     try out.fields.items[at].value.list.append(allocator, typed);
 }
 
+/// The key and the value of a map entry as the wire holds them, the value of a
+/// message as its chunks.
+fn readMapEntry(
+    allocator: std.mem.Allocator,
+    map_decl: schema.MapDecl,
+    data: []const u8,
+    key: *value.Value,
+    scalar_value: *value.Value,
+    chunks: *std.ArrayListUnmanaged([]const u8),
+) DecodeError!void {
+    var fields: WireFields = .{ .chunks = &.{data} };
+    while (try fields.next()) |wire| {
+        switch (wire.number) {
+            1 => if (try decodeScalar(allocator, map_decl.key, wire.value)) |decoded| replaceValue(allocator, key, decoded),
+            2 => switch (map_decl.value) {
+                .scalar => |scalar| if (try decodeScalar(allocator, scalar, wire.value)) |decoded| {
+                    replaceValue(allocator, scalar_value, decoded);
+                },
+                .message => if (wire.value == .bytes) try chunks.append(allocator, wire.value.bytes),
+            },
+            else => {},
+        }
+    }
+}
+
 /// One entry of a map field, a message of a key and a value.
 fn decodeMapEntry(
     allocator: std.mem.Allocator,
@@ -1041,19 +1108,7 @@ fn decodeMapEntry(
     var chunks: std.ArrayListUnmanaged([]const u8) = .empty;
     defer chunks.deinit(allocator);
 
-    var fields: WireFields = .{ .chunks = &.{data} };
-    while (try fields.next()) |wire| {
-        switch (wire.number) {
-            1 => if (try decodeScalar(allocator, map_decl.key, wire.value)) |decoded| replaceValue(allocator, &key, decoded),
-            2 => switch (map_decl.value) {
-                .scalar => |scalar| if (try decodeScalar(allocator, scalar, wire.value)) |decoded| {
-                    replaceValue(allocator, &scalar_value, decoded);
-                },
-                .message => if (wire.value == .bytes) try chunks.append(allocator, wire.value.bytes),
-            },
-            else => {},
-        }
-    }
+    try readMapEntry(allocator, map_decl, data, &key, &scalar_value, &chunks);
 
     if (key == .null) key = try defaultScalarValue(allocator, null, map_decl.key);
     if (chunks.items.len != 0) {

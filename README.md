@@ -462,7 +462,7 @@ A `wasm32-freestanding` build has no clock and no deadline. The budget, the cost
 | What | Limit | Above it |
 |------|-------|----------|
 | Nesting of an expression | 250 levels ([`nesting_depth`](#parse-limits)) | `ExpressionNestingExceeded` |
-| Height of an expression tree | 6 MiB of Debug stack ([`stack_bytes`](#parse-limits)): about 680 terms of an arithmetic or comparison chain, or 250 chained macros. `&&` and `||` chains have no such limit. A value of up to 256 levels recurses below the deepest node, so a thread of a Debug build needs `stack_bytes` plus 2 MiB, which is 8 MiB with the default. In ReleaseSafe 6 MiB are enough with the default. A host with smaller threads lowers `stack_bytes` | `ExpressionNestingExceeded` |
+| Height of an expression tree | 6 MiB of Debug stack ([`stack_bytes`](#parse-limits)): about 680 terms of an arithmetic or comparison chain, or 250 chained macros. `&&` and `||` chains have no such limit. A value of up to 256 levels recurses below the deepest node, so a thread of a Debug build needs `stack_bytes` plus 1 MiB, which is 7 MiB with the default. In ReleaseSafe 6 MiB are enough with the default. A host with smaller threads lowers `stack_bytes` | `ExpressionNestingExceeded` |
 | Source bytes and nodes of an expression | none ([parse limits](#parse-limits)) | `ExpressionTooLarge` |
 | Nodes that host macros make | 100,000 | `ExpressionTooLarge` |
 | A type that the checker derives | 256 levels or 1024 types | it is `dyn` |

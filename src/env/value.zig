@@ -211,19 +211,40 @@ pub const Value = union(enum) {
         return self.cloneBody(true, allocator, max_depth);
     }
 
+    // A value nests as deep as `eval.max_value_depth` below the deepest node
+    // of an expression, so what recurses over one keeps its frames small: a
+    // list, a map, a message and an optional recurse through a function each,
+    // and what does not recurse is a function of its own.
+
     fn cloneBody(
         self: Value,
         comptime bounded: bool,
         allocator: std.mem.Allocator,
         remaining: if (bounded) u32 else void,
-    ) (if (bounded) std.mem.Allocator.Error || error{Overflow} else std.mem.Allocator.Error)!Value {
+    ) CloneError(bounded)!Value {
         const inside = if (bounded) switch (self) {
             .optional, .list, .map, .message => if (remaining == 0) return error.Overflow else remaining - 1,
             else => remaining,
         } else {};
         return switch (self) {
+            // Here, not in `cloneLeaf`: most values that are copied are these.
             .int, .uint, .double, .bool, .timestamp, .duration, .null => self,
             .string => |text| .{ .string = try allocator.dupe(u8, text) },
+            .optional => |opt| cloneOptional(bounded, opt, allocator, inside),
+            .list => |items| cloneList(bounded, items.items, allocator, inside),
+            .map => |entries| cloneMap(bounded, entries.items, allocator, inside),
+            .message => |msg| cloneMessage(bounded, msg, allocator, inside),
+            else => self.cloneLeaf(allocator),
+        };
+    }
+
+    fn CloneError(comptime bounded: bool) type {
+        return if (bounded) std.mem.Allocator.Error || error{Overflow} else std.mem.Allocator.Error;
+    }
+
+    /// The clone of a value that holds no value.
+    fn cloneLeaf(self: Value, allocator: std.mem.Allocator) std.mem.Allocator.Error!Value {
+        return switch (self) {
             .bytes => |data| .{ .bytes = try allocator.dupe(u8, data) },
             .enum_value => |enum_value| .{ .enum_value = .{
                 .type_name = try allocator.dupe(u8, enum_value.type_name),
@@ -234,79 +255,82 @@ pub const Value = union(enum) {
                 .vtable = host.vtable,
             } },
             .unknown => |unknown| .{ .unknown = try unknown.clone(allocator) },
-            .optional => |opt| blk: {
-                if (opt.value == null) break :blk optionalNone();
-                const inner = try allocator.create(Value);
-                errdefer allocator.destroy(inner);
-                inner.* = try opt.value.?.*.cloneBody(bounded, allocator, inside);
-                break :blk .{ .optional = .{ .value = inner } };
-            },
             .type_name => |name| .{ .type_name = try allocator.dupe(u8, name) },
-            .list => |items| blk: {
-                var out: std.ArrayListUnmanaged(Value) = .empty;
-                errdefer {
-                    for (out.items) |*item| item.deinit(allocator);
-                    out.deinit(allocator);
-                }
-                try out.ensureTotalCapacity(allocator, items.items.len);
-                if (valuesAreSelfContained(items.items)) {
-                    out.appendSliceAssumeCapacity(items.items);
-                } else {
-                    for (items.items) |item| {
-                        out.appendAssumeCapacity(try item.cloneBody(bounded, allocator, inside));
-                    }
-                }
-                break :blk .{ .list = out };
-            },
-            .map => |entries| blk: {
-                var out: std.ArrayListUnmanaged(MapEntry) = .empty;
-                errdefer {
-                    for (out.items) |*entry| {
-                        entry.key.deinit(allocator);
-                        entry.value.deinit(allocator);
-                    }
-                    out.deinit(allocator);
-                }
-                try out.ensureTotalCapacity(allocator, entries.items.len);
-                if (mapEntriesAreSelfContained(entries.items)) {
-                    out.appendSliceAssumeCapacity(entries.items);
-                } else {
-                    for (entries.items) |entry| {
-                        var key = try entry.key.cloneBody(bounded, allocator, inside);
-                        errdefer key.deinit(allocator);
-                        out.appendAssumeCapacity(.{
-                            .key = key,
-                            .value = try entry.value.cloneBody(bounded, allocator, inside),
-                        });
-                    }
-                }
-                break :blk .{ .map = out };
-            },
-            .message => |msg| blk: {
-                var out = DynamicMessage{
-                    .name = try allocator.dupe(u8, msg.name),
-                };
-                errdefer {
-                    allocator.free(out.name);
-                    for (out.fields.items) |*field| {
-                        allocator.free(field.name);
-                        field.value.deinit(allocator);
-                    }
-                    out.fields.deinit(allocator);
-                }
-                try out.fields.ensureTotalCapacity(allocator, msg.fields.items.len);
-                for (msg.fields.items) |field| {
-                    const name = try allocator.dupe(u8, field.name);
-                    errdefer allocator.free(name);
-                    out.fields.appendAssumeCapacity(.{
-                        .name = name,
-                        .value = try field.value.cloneBody(bounded, allocator, inside),
-                        .implicit = field.implicit,
-                    });
-                }
-                break :blk .{ .message = out };
-            },
+            .int, .uint, .double, .bool, .timestamp, .duration, .null, .string, .optional, .list, .map, .message => unreachable,
         };
+    }
+
+    fn cloneOptional(
+        comptime bounded: bool,
+        opt: OptionalValue,
+        allocator: std.mem.Allocator,
+        inside: if (bounded) u32 else void,
+    ) CloneError(bounded)!Value {
+        const held = opt.value orelse return optionalNone();
+        const inner = try allocator.create(Value);
+        errdefer allocator.destroy(inner);
+        inner.* = try held.cloneBody(bounded, allocator, inside);
+        return .{ .optional = .{ .value = inner } };
+    }
+
+    fn cloneList(
+        comptime bounded: bool,
+        items: []const Value,
+        allocator: std.mem.Allocator,
+        inside: if (bounded) u32 else void,
+    ) CloneError(bounded)!Value {
+        var out: Value = .{ .list = try .initCapacity(allocator, items.len) };
+        errdefer out.deinit(allocator);
+        if (valuesAreSelfContained(items)) {
+            out.list.appendSliceAssumeCapacity(items);
+        } else {
+            for (items) |item| out.list.appendAssumeCapacity(try item.cloneBody(bounded, allocator, inside));
+        }
+        return out;
+    }
+
+    fn cloneMap(
+        comptime bounded: bool,
+        entries: []const MapEntry,
+        allocator: std.mem.Allocator,
+        inside: if (bounded) u32 else void,
+    ) CloneError(bounded)!Value {
+        var out: Value = .{ .map = try .initCapacity(allocator, entries.len) };
+        errdefer out.deinit(allocator);
+        if (mapEntriesAreSelfContained(entries)) {
+            out.map.appendSliceAssumeCapacity(entries);
+        } else {
+            for (entries) |entry| {
+                var key = try entry.key.cloneBody(bounded, allocator, inside);
+                errdefer key.deinit(allocator);
+                out.map.appendAssumeCapacity(.{
+                    .key = key,
+                    .value = try entry.value.cloneBody(bounded, allocator, inside),
+                });
+            }
+        }
+        return out;
+    }
+
+    fn cloneMessage(
+        comptime bounded: bool,
+        msg: DynamicMessage,
+        allocator: std.mem.Allocator,
+        inside: if (bounded) u32 else void,
+    ) CloneError(bounded)!Value {
+        var out: Value = .{ .message = .{ .name = try allocator.dupe(u8, msg.name) } };
+        errdefer out.deinit(allocator);
+        try out.message.fields.ensureTotalCapacity(allocator, msg.fields.items.len);
+        for (msg.fields.items) |field| {
+            const name = try allocator.dupe(u8, field.name);
+            errdefer allocator.free(name);
+            out.message.fields.appendAssumeCapacity(.{
+                .name = name,
+                .value = try field.value.cloneBody(bounded, allocator, inside),
+                .implicit = field.implicit,
+            });
+        }
+        return out;
     }
 
     /// CEL-semantic equality. Matches `==` in expressions:
@@ -337,9 +361,20 @@ pub const Value = union(enum) {
         if (tag_a != tag_b) return false;
 
         return switch (a) {
-            .int, .uint, .double => unreachable,
+            .optional => |opt| optionalEql(meter, opt, b.optional),
+            .list => |items| listEql(meter, items.items, b.list.items),
+            .map => |entries| mapEql(meter, entries.items, b.map.items),
+            .message => |msg| messageEql(meter, msg, b.message),
             .bool => |v| v == b.bool,
             .string => |v| bytesEql(meter, v, b.string),
+            else => leafEql(meter, a, b),
+        };
+    }
+
+    /// Whether two values of one tag that hold no value are equal.
+    fn leafEql(meter: ?*limits.Meter, a: Value, b: Value) limits.Error!bool {
+        return switch (a) {
+            .int, .uint, .double, .bool, .string, .optional, .list, .map, .message => unreachable,
             .bytes => |v| bytesEql(meter, v, b.bytes),
             .timestamp => |v| v.seconds == b.timestamp.seconds and v.nanos == b.timestamp.nanos,
             .duration => |v| v.seconds == b.duration.seconds and v.nanos == b.duration.nanos,
@@ -354,35 +389,34 @@ pub const Value = union(enum) {
             },
             .null => true,
             .unknown => |unknown| unknown.eql(&b.unknown),
-            .optional => |opt| blk: {
-                if (opt.value == null) break :blk b.optional.value == null;
-                if (b.optional.value == null) break :blk false;
-                break :blk opt.value.?.*.equalMetered(meter, b.optional.value.?.*);
-            },
             .type_name => |v| bytesEql(meter, v, b.type_name),
-            .list => |items| blk: {
-                if (items.items.len != b.list.items.len) break :blk false;
-                for (items.items, b.list.items) |lhs, rhs| {
-                    if (!try lhs.equalMetered(meter, rhs)) break :blk false;
-                }
-                break :blk true;
-            },
-            .map => |entries| blk: {
-                if (entries.items.len != b.map.items.len) break :blk false;
-                for (entries.items) |left_entry| {
-                    var found = false;
-                    for (b.map.items) |right_entry| {
-                        if (!try left_entry.key.equalMetered(meter, right_entry.key)) continue;
-                        if (!try left_entry.value.equalMetered(meter, right_entry.value)) break :blk false;
-                        found = true;
-                        break;
-                    }
-                    if (!found) break :blk false;
-                }
-                break :blk true;
-            },
-            .message => |msg| try messageEql(meter, msg, b.message),
         };
+    }
+
+    fn optionalEql(meter: ?*limits.Meter, a: OptionalValue, b: OptionalValue) limits.Error!bool {
+        const lhs = a.value orelse return b.value == null;
+        const rhs = b.value orelse return false;
+        return lhs.equalMetered(meter, rhs.*);
+    }
+
+    fn listEql(meter: ?*limits.Meter, a: []const Value, b: []const Value) limits.Error!bool {
+        if (a.len != b.len) return false;
+        for (a, b) |lhs, rhs| {
+            if (!try lhs.equalMetered(meter, rhs)) return false;
+        }
+        return true;
+    }
+
+    fn mapEql(meter: ?*limits.Meter, a: []const MapEntry, b: []const MapEntry) limits.Error!bool {
+        if (a.len != b.len) return false;
+        for (a) |left| {
+            for (b) |right| {
+                if (!try left.key.equalMetered(meter, right.key)) continue;
+                if (!try left.value.equalMetered(meter, right.value)) return false;
+                break;
+            } else return false;
+        }
+        return true;
     }
 
     /// A field that one message holds and the other does not makes no
