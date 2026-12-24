@@ -3481,10 +3481,12 @@ test "eval-limits-ignore-work-size: a budget counts the bytes that are allocated
     var program = try checker.compile(std.testing.allocator, &environment, source.items);
     defer program.deinit();
 
-    // Without the limit, the last stage alone allocates 16 GiB.
-    var memory: [256 << 10]u8 = undefined;
-    var buffer = std.heap.FixedBufferAllocator.init(&memory);
-    try std.testing.expectError(error.CostBudgetExceeded, evalWithBudget(buffer.allocator(), &program, &activation, 64));
+    // Without the limit, the last stage alone allocates 16 GiB. The budget is
+    // above what the nodes cost, so the bytes have to exceed it.
+    const memory = try std.testing.allocator.alloc(u8, 512 << 10);
+    defer std.testing.allocator.free(memory);
+    var buffer = std.heap.FixedBufferAllocator.init(memory);
+    try std.testing.expectError(error.CostBudgetExceeded, evalWithBudget(buffer.allocator(), &program, &activation, 200));
 }
 
 test "eval-limits-ignore-work-size: superlinear work ends at the deadline" {
@@ -3499,14 +3501,16 @@ test "eval-limits-ignore-work-size: superlinear work ends at the deadline" {
     const text: [4 << 10]u8 = @splat('a');
     try environment.addVarTyped("text", b.string_type);
     try activation.putString("text", &text);
-    // Strings that differ at the end.
-    var copies: [40][32 << 10]u8 = undefined;
+    // Strings that differ at the end. `put` copies them.
+    var copy: [32 << 10]u8 = @splat('a');
     var long: [40]value.Value = undefined;
-    for (&copies, &long, 0..) |*copy, *item, i| {
-        @memset(copy, 'a');
+    var texts: std.ArrayListUnmanaged(u8) = .empty;
+    defer texts.deinit(allocator);
+    for (0..long.len) |i| {
         copy[copy.len - 1] = @intCast(i);
-        item.* = .{ .string = copy };
+        try texts.appendSlice(allocator, &copy);
     }
+    for (&long, 0..) |*item, i| item.* = .{ .string = texts.items[i * copy.len ..][0..copy.len] };
     try environment.addVarTyped("long", try environment.types.listOf(b.string_type));
     try activation.put("long", .{ .list = .fromOwnedSlice(&long) });
 
