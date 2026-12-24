@@ -30,6 +30,13 @@ import (
 	"cel.dev/cel-go/common/types/traits"
 	"cel.dev/cel-go/ext"
 	"cel.dev/cel-go/ext/semver"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 var r = rand.New(rand.NewSource(20261224))
@@ -517,12 +524,205 @@ func zonesTable() {
 	list("errors", t.errors)
 }
 
+// userFile declares t.Inner and t.User, which the test declares too.
+func userFile() *descriptorpb.FileDescriptorProto {
+	field := func(name string, number int32, kind descriptorpb.FieldDescriptorProto_Type, repeated bool, typeName string) *descriptorpb.FieldDescriptorProto {
+		label := descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL
+		if repeated {
+			label = descriptorpb.FieldDescriptorProto_LABEL_REPEATED
+		}
+		f := &descriptorpb.FieldDescriptorProto{Name: &name, Number: &number, Type: &kind, Label: &label, JsonName: &name}
+		if typeName != "" {
+			f.TypeName = &typeName
+		}
+		return f
+	}
+	const (
+		str  = descriptorpb.FieldDescriptorProto_TYPE_STRING
+		i64  = descriptorpb.FieldDescriptorProto_TYPE_INT64
+		s32  = descriptorpb.FieldDescriptorProto_TYPE_SINT32
+		msg  = descriptorpb.FieldDescriptorProto_TYPE_MESSAGE
+		enum = descriptorpb.FieldDescriptorProto_TYPE_ENUM
+	)
+	return &descriptorpb.FileDescriptorProto{
+		Name:     proto.String("t.proto"),
+		Package:  proto.String("t"),
+		Syntax:   proto.String("proto3"),
+		EnumType: []*descriptorpb.EnumDescriptorProto{{Name: proto.String("K"), Value: []*descriptorpb.EnumValueDescriptorProto{{Name: proto.String("Z"), Number: proto.Int32(0)}}}},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{Name: proto.String("Inner"), Field: []*descriptorpb.FieldDescriptorProto{field("a", 1, i64, false, ""), field("b", 2, i64, false, "")}},
+			{
+				Name: proto.String("User"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					field("role", 1, str, false, ""), field("inner", 2, msg, false, ".t.Inner"),
+					field("labels", 3, msg, true, ".t.User.LabelsEntry"), field("nums", 4, s32, true, ""),
+					field("kind", 5, enum, false, ".t.K"), field("inners", 6, msg, true, ".t.Inner"),
+				},
+				NestedType: []*descriptorpb.DescriptorProto{{Name: proto.String("LabelsEntry"), Field: []*descriptorpb.FieldDescriptorProto{field("key", 1, str, false, ""), field("value", 2, str, false, "")}, Options: &descriptorpb.MessageOptions{MapEntry: proto.Bool(true)}}},
+			},
+		},
+	}
+}
+
+// wire makes the fields of a message, most of them well formed, whose numbers
+// run up to max. depth bounds the messages within.
+func wire(max, depth int) []byte {
+	var out []byte
+	for n := r.Intn(4); n > 0; n-- {
+		number := protowire.Number(1 + r.Intn(max))
+		switch r.Intn(9) {
+		case 0:
+			out = protowire.AppendTag(out, number, protowire.VarintType)
+			v := []uint64{0, 1, 2, 7, 1 << 32, 1<<32 + 1, math.MaxUint64}[r.Intn(7)]
+			out = protowire.AppendVarint(out, v)
+		case 1:
+			out = protowire.AppendTag(out, number, protowire.Fixed64Type)
+			out = protowire.AppendFixed64(out, math.Float64bits([]float64{0, 1.5, -2, 1e300}[r.Intn(4)]))
+		case 2:
+			out = protowire.AppendTag(out, number, protowire.BytesType)
+			out = protowire.AppendString(out, pick("", "a", "user", "admin", "role", "k", "é", "\xff", "\x01\x02"))
+		case 3, 4, 5:
+			if depth > 0 {
+				out = protowire.AppendTag(out, number, protowire.BytesType)
+				out = protowire.AppendBytes(out, wire(max, depth-1))
+			}
+		case 6:
+			out = protowire.AppendTag(out, number, protowire.Fixed32Type)
+			out = protowire.AppendFixed32(out, math.Float32bits(1.5))
+		case 7:
+			if r.Intn(3) == 0 {
+				out = protowire.AppendTag(out, number, protowire.StartGroupType)
+				out = append(out, wire(max, 0)...)
+				end := number
+				if r.Intn(6) == 0 {
+					end++
+				}
+				out = protowire.AppendTag(out, end, protowire.EndGroupType)
+			}
+		case 8:
+			// An entry of a map or of a struct.
+			var entry []byte
+			for i := r.Intn(3); i >= 0; i-- {
+				entry = protowire.AppendTag(entry, 1, protowire.BytesType)
+				entry = protowire.AppendString(entry, pick("role", "k", ""))
+				entry = protowire.AppendTag(entry, 2, protowire.BytesType)
+				if r.Intn(2) == 0 {
+					entry = protowire.AppendString(entry, pick("user", "admin"))
+				} else {
+					entry = protowire.AppendBytes(entry, wire(6, depth-1))
+				}
+			}
+			out = protowire.AppendTag(out, number, protowire.BytesType)
+			out = protowire.AppendBytes(out, entry)
+		}
+	}
+	if r.Intn(20) == 0 && len(out) > 0 {
+		out = out[:r.Intn(len(out))]
+	}
+	if r.Intn(30) == 0 {
+		out = append(out, byte(r.Intn(256)))
+	}
+	return out
+}
+
+func protobufTable() {
+	file, err := protodesc.NewFile(userFile(), nil)
+	if err != nil {
+		panic(err)
+	}
+	descriptor := file.Messages().ByName("User")
+	t := newTable(cel.TypeDescs(file), cel.Variable("m", cel.ObjectType("t.User")), ext.Math())
+	packed := func(name string, data []byte) string {
+		return "dyn(google.protobuf.Any{type_url: 'type.googleapis.com/" + name + "', value: " + quoteBytes(data) + "})"
+	}
+	// An equality with a NaN inside says nothing.
+	add := func(expr string) {
+		if out, ok := t.eval(expr); ok && out.Type() != types.DoubleType && strings.Contains(fmt.Sprint(out.Value()), "NaN") {
+			return
+		}
+		t.add(expr)
+	}
+	// A declared message is read by protobuf itself, and then given to cel-go.
+	user := func(data []byte) {
+		x := packed("t.User", data)
+		m := dynamicpb.NewMessage(descriptor)
+		if err := proto.Unmarshal(data, m); err != nil {
+			t.errors = append(t.errors, x)
+			return
+		}
+		record := func(of string, expr string) {
+			ast, issues := t.env.Compile(expr)
+			if issues.Err() != nil {
+				panic(issues.Err())
+			}
+			program, err := t.env.Program(ast)
+			if err != nil {
+				panic(err)
+			}
+			out, _, err := program.Eval(map[string]any{"m": m})
+			if err != nil {
+				panic(err)
+			}
+			t.trues = append(t.trues, of+" == "+literal(out))
+		}
+		for _, f := range []string{".role", ".labels", ".nums", ".kind", ".inner.a", ".inner.b"} {
+			record(x+f, "m"+f)
+		}
+		record("has("+x+".inner)", "has(m.inner)")
+		record("size("+x+".inners)", "size(m.inners)")
+		record(x+".inners.map(i, [i.a, i.b])", "m.inners.map(i, [i.a, i.b])")
+	}
+	// The reproductions of the review.
+	for _, d := range []string{"\x0a\x04user\x18\x07\x0a\x05admin", "\x1a\x09\x0a\x01k\x12\x04user\x1a\x0a\x0a\x01k\x12\x05admin", "\x12\x02\x08\x01\x12\x02\x10\x02", "\x22\x02\x01\x02", "\x28\x81\x80\x80\x80\x10", "\x0a\x01\xff", "\x12\x01\x08\x12\x01\x01"} {
+		user([]byte(d))
+	}
+	for i := 0; i < 80; i++ {
+		user(wire(7, 2))
+	}
+	g := "google.protobuf."
+	for _, c := range [][2]string{
+		{"BoolValue", "\x08\x01\x08\x00"}, {"BoolValue", "\x08\x01\xff\xff"}, {"Value", "\x20\x01\x20\x00"}, {"Value", "\x1a\x01a\xff"}, {"StringValue", "\x0a\x04user\x0a\x05admin"},
+		{"Struct", "\x0a\x0e\x0a\x04role\x12\x06\x1a\x04user\x0a\x0f\x0a\x04role\x12\x07\x1a\x05admin"},
+		{"Value", "\x2a\x00\x32\x00"}, {"Value", "\x32\x04\x0a\x02\x20\x01\x32\x04\x0a\x02\x20\x00"},
+	} {
+		add(packed(g+c[0], []byte(c[1])))
+	}
+	for _, name := range []string{"BoolValue", "Int32Value", "Int64Value", "UInt32Value", "UInt64Value", "FloatValue", "DoubleValue", "StringValue", "BytesValue", "Value", "Struct", "ListValue"} {
+		count := 25
+		if name == "Value" || name == "Struct" || name == "ListValue" {
+			count = 60
+		}
+		max := 2
+		if name == "Value" {
+			max = 7
+		}
+		for i := 0; i < count; i++ {
+			add(packed(g+name, wire(max, 3)))
+		}
+	}
+	// Seconds and nanos out of range are an error here and in protobuf's own
+	// check, but not in cel-go.
+	for i := 0; i < 80; i++ {
+		data := wire(3, 1)
+		stamp := &timestamppb.Timestamp{}
+		if proto.Unmarshal(data, stamp) != nil || stamp.CheckValid() == nil {
+			add("string(" + packed(g+"Timestamp", data) + ")")
+		}
+		span := &durationpb.Duration{}
+		if proto.Unmarshal(data, span) != nil || span.CheckValid() == nil {
+			add("string(" + packed(g+"Duration", data) + ")")
+		}
+	}
+	t.write("protobuf", "What cel-go gives for messages on the wire.")
+}
+
 func main() {
 	tables := map[string]func(){
-		"semver":  semverTable,
-		"network": networkTable,
-		"url":     urlTable,
-		"zones":   zonesTable,
+		"semver":   semverTable,
+		"network":  networkTable,
+		"url":      urlTable,
+		"zones":    zonesTable,
+		"protobuf": protobufTable,
 	}
 	if len(os.Args) != 2 || tables[os.Args[1]] == nil {
 		fmt.Fprintln(os.Stderr, "usage: parser_corpus NAME")
