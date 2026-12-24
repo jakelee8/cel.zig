@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 
 	expr "cel.dev/expr"
 	testpb "cel.dev/expr/conformance/test"
@@ -142,45 +143,36 @@ type enumValueJSON struct {
 	Value int32  `json:"value"`
 }
 
+// main extracts every suite that the arguments name, and the descriptor summary
+// of the conformance messages, into one directory.
 func main() {
-	var input string
-	var output string
-	var descriptorsOutput string
-	flag.StringVar(&input, "input", "", "input textproto path")
-	flag.StringVar(&output, "output", "", "output json path")
-	flag.StringVar(&descriptorsOutput, "descriptors-output", "", "output descriptor summary json path")
+	var protoRoot string
+	var out string
+	flag.StringVar(&protoRoot, "proto", "", "proto directory of cel-spec")
+	flag.StringVar(&out, "out", "", "output directory")
 	flag.Parse()
+	if protoRoot == "" || out == "" || flag.NArg() == 0 {
+		fail(errors.New("usage: --proto DIR --out DIR SUITE.textproto..."))
+	}
 
-	protoRoot := filepath.Join("..", "..", ".cache", "cel-spec", "proto")
-
-	if descriptorsOutput != "" {
-		if err := writeDescriptorSummary(protoRoot, descriptorsOutput); err != nil {
+	files, err := loadConformanceFiles(protoRoot, filepath.Join(out, "conformance-descriptors.pb"))
+	if err != nil {
+		fail(err)
+	}
+	if err := writeDescriptorSummary(files, filepath.Join(out, "descriptors.json")); err != nil {
+		fail(err)
+	}
+	resolver := newResolver(files)
+	for _, input := range flag.Args() {
+		name := strings.TrimSuffix(filepath.Base(input), ".textproto")
+		if err := writeSuiteJSON(resolver, input, filepath.Join(out, name+".json")); err != nil {
 			fail(err)
 		}
 	}
-
-	if input == "" && output == "" {
-		if descriptorsOutput != "" {
-			return
-		}
-		fail(errors.New("either --input/--output or --descriptors-output is required"))
-	}
-	if input == "" || output == "" {
-		fail(errors.New("both --input and --output are required"))
-	}
-
-	if err := writeSuiteJSON(protoRoot, input, output); err != nil {
-		fail(err)
-	}
 }
 
-func writeSuiteJSON(protoRoot, input, output string) error {
+func writeSuiteJSON(resolver *protoregistry.Types, input, output string) error {
 	data, err := os.ReadFile(input)
-	if err != nil {
-		return err
-	}
-
-	resolver, err := loadConformanceResolver(protoRoot)
 	if err != nil {
 		return err
 	}
@@ -209,12 +201,7 @@ func writeSuiteJSON(protoRoot, input, output string) error {
 	return writeJSON(output, out)
 }
 
-func writeDescriptorSummary(protoRoot, output string) error {
-	files, err := loadConformanceFiles(protoRoot)
-	if err != nil {
-		return err
-	}
-
+func writeDescriptorSummary(files *protoregistry.Files, output string) error {
 	out := descriptorSetJSON{}
 	files.RangeFiles(func(fd protoreflect.FileDescriptor) bool {
 		collectMessages(&out, fd.Messages())
@@ -629,8 +616,7 @@ func writeJSON(path string, data any) error {
 	return encoder.Encode(data)
 }
 
-func loadConformanceFiles(protoRoot string) (*protoregistry.Files, error) {
-	descriptorPath := filepath.Join("..", "..", ".cache", "conformance", "conformance-descriptors.pb")
+func loadConformanceFiles(protoRoot, descriptorPath string) (*protoregistry.Files, error) {
 	if err := ensureDescriptorSet(protoRoot, descriptorPath); err != nil {
 		return nil, err
 	}
@@ -1008,19 +994,14 @@ func descriptorDefaultValue(fd protoreflect.FieldDescriptor) *valueJSON {
 	}
 }
 
-func loadConformanceResolver(protoRoot string) (*protoregistry.Types, error) {
-	files, err := loadConformanceFiles(protoRoot)
-	if err != nil {
-		return nil, err
-	}
-
+func newResolver(files *protoregistry.Files) *protoregistry.Types {
 	types := &protoregistry.Types{}
 	files.RangeFiles(func(fd protoreflect.FileDescriptor) bool {
 		registerMessages(types, fd.Messages())
 		registerExtensions(types, fd.Extensions())
 		return true
 	})
-	return types, nil
+	return types
 }
 
 func ensureDescriptorSet(protoRoot, descriptorPath string) error {

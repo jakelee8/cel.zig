@@ -2,10 +2,10 @@
 
 A Zig implementation of the [Common Expression Language](https://cel.dev/) (CEL).
 
-**2,454/2,454 conformance tests passing · cel-go parity, except for [regular expressions, IPv4-mapped addresses and size limits](#limits) · 5-21x faster · Zero hidden allocations**
+**2,766/2,771 conformance tests passing · cel-go parity, except for [regular expressions, IPv4-mapped addresses, size limits, an uncapped `lists.range` and type parameters inside a type value](#limits) · 5-21x faster · Zero hidden allocations**
 
 ![Zig 0.17](https://img.shields.io/badge/zig-0.17-f7a41d?logo=zig)
-![Conformance](https://img.shields.io/badge/conformance-2%2C454%2F2%2C454-brightgreen)
+![Conformance](https://img.shields.io/badge/conformance-2%2C766%2F2%2C771-brightgreen)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 
 ## Why CEL? Why Zig?
@@ -241,6 +241,15 @@ Differences from RE2: `\pL`-style classes and octal escapes are rejected; `a{` a
 
 `ip` and `cidr` reject IPv4-mapped addresses, in each spelling.
 
+### Excluded conformance cases
+
+The conformance run excludes 5 cases by name:
+
+- `lists.range` has no cap of its own, and the specification case `range/limit_exceeded_error` expects one below 1,000,001. The specification calls that limit overridable. The budget of an evaluation bounds the call.
+- Every type value has the one type `type`, so a host cannot declare a function with a parameter `type(T)` that binds `T`. The 4 cases of `type_parameters_in_type_type` need that.
+
+The suites that name the zone `US/Central` need zone data that has it, which some systems keep in a package such as `tzdata-legacy`.
+
 ## Protobuf
 
 Descriptor-driven protobuf support:
@@ -276,7 +285,8 @@ Requires Zig 0.17. A native build links libc. A `wasm32-freestanding` build need
 zig build              # build library and perf binary
 zig test src/cel.zig -lc  # run unit tests
 zig build test         # run all tests including fuzz and perf regression
-zig build test-conformance  # run upstream CEL conformance suite (requires Go)
+zig build test-conformance  # run upstream CEL conformance suite (requires git, Go and protoc)
+zig build test-conformance -Dsuite=parse  # one suite
 zig build perf         # run benchmarks
 ```
 
@@ -303,7 +313,7 @@ src/
   types.zig      # type system re-exports (TypeRef, Value, TypeProvider)
   util.zig       # util/     index (diagnostics, formatting)
 test/
-  conformance.zig      # upstream CEL spec conformance (2,454 cases)
+  conformance.zig      # upstream CEL spec conformance (2,771 cases)
   differential.zig     # cel-go differential tests
   fuzz.zig             # lexer/parser/evaluator fuzz harness
   perf.zig             # benchmarks with allocation tracking
