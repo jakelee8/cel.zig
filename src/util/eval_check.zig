@@ -24,3 +24,22 @@ pub fn expectAllTrue(library: env.Library, exprs: []const []const u8) !void {
         try std.testing.expect(result.bool);
     }
 }
+
+/// Expects each expression to be an error, at the compile or at the
+/// evaluation, in the default environment with `library`.
+pub fn expectAllFail(library: env.Library, exprs: []const []const u8) !void {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    try environment.addLibrary(library);
+    var activation = Activation.init(std.testing.allocator);
+    defer activation.deinit();
+
+    for (exprs) |expr| {
+        errdefer std.debug.print("expression: {s}\n", .{expr});
+        var program = compile(std.testing.allocator, &environment, expr) catch continue;
+        defer program.deinit();
+        var result = evalWithOptions(std.testing.allocator, &program, &activation, .{}) catch continue;
+        result.deinit(std.testing.allocator);
+        return error.ExpectedAnError;
+    }
+}

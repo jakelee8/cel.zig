@@ -1,6 +1,8 @@
 const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const value = @import("../env/value.zig");
+const limits = @import("../eval/limits.zig");
+const go_number = @import("../util/go_number.zig");
 
 pub const semver_library = cel_env.Library{
     .name = "cel.lib.ext.semver",
@@ -12,11 +14,55 @@ const semver_vtable = value.HostValueVTable{
     .clone = cloneSemverValue,
     .deinit = deinitSemverValue,
     .eql = eqlSemverValue,
+    .size = sizeSemverValue,
 };
 
+/// A prerelease identifier. One of digits alone is a number.
+const Identifier = union(enum) {
+    number: u64,
+    text: []const u8,
+
+    fn order(a: Identifier, b: Identifier) std.math.Order {
+        // A number sorts before text.
+        return switch (a) {
+            .number => |x| if (b == .number) std.math.order(x, b.number) else .lt,
+            .text => |x| if (b == .text) std.mem.order(u8, x, b.text) else .gt,
+        };
+    }
+};
+
+/// A version, parsed once. Its build metadata decides nothing and is not kept.
 const SemverValue = struct {
-    raw: []u8,
-    version: std.SemanticVersion,
+    /// The text, which the identifiers of `pre` point into.
+    source: []u8,
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: []Identifier,
+
+    fn deinit(self: SemverValue, allocator: std.mem.Allocator) void {
+        allocator.free(self.pre);
+        allocator.free(self.source);
+    }
+
+    /// The bytes that a comparison can read.
+    fn size(self: SemverValue) usize {
+        return self.source.len + self.pre.len * @sizeOf(Identifier);
+    }
+
+    fn order(a: SemverValue, b: SemverValue) std.math.Order {
+        for ([_][2]u64{ .{ a.major, b.major }, .{ a.minor, b.minor }, .{ a.patch, b.patch } }) |pair| {
+            const found = std.math.order(pair[0], pair[1]);
+            if (found != .eq) return found;
+        }
+        // A version without a prerelease follows each of its prereleases.
+        if (a.pre.len == 0 or b.pre.len == 0) return std.math.order(b.pre.len, a.pre.len);
+        for (a.pre[0..@min(a.pre.len, b.pre.len)], b.pre[0..@min(a.pre.len, b.pre.len)]) |x, y| {
+            const found = x.order(y);
+            if (found != .eq) return found;
+        }
+        return std.math.order(a.pre.len, b.pre.len);
+    }
 };
 
 fn installSemverLibrary(environment: *cel_env.Env) !void {
@@ -59,99 +105,142 @@ fn isValidSemver(allocator: std.mem.Allocator, text: []const u8, normalize: bool
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .bool = false },
     };
-    allocator.free(parsed.raw);
+    parsed.deinit(allocator);
     return .{ .bool = true };
 }
 
 fn evalSemverMajor(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     _ = allocator;
     const semver = try extractSemver(args);
-    return componentValue(semver.version.major);
+    return componentValue(semver.major);
 }
 
 fn evalSemverMinor(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     _ = allocator;
     const semver = try extractSemver(args);
-    return componentValue(semver.version.minor);
+    return componentValue(semver.minor);
 }
 
 fn evalSemverPatch(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     _ = allocator;
     const semver = try extractSemver(args);
-    return componentValue(semver.version.patch);
+    return componentValue(semver.patch);
 }
 
-fn componentValue(component: usize) value.RuntimeError!value.Value {
+fn componentValue(component: u64) value.RuntimeError!value.Value {
     return .{ .int = std.math.cast(i64, component) orelse return value.RuntimeError.Overflow };
 }
 
 fn evalSemverGreaterThan(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
-    const lhs = try extractSemver(args[0..1]);
-    const rhs = try extractSemver(args[1..2]);
-    return .{ .bool = lhs.version.order(rhs.version) == .gt };
+    return .{ .bool = try orderArguments(allocator, args) == .gt };
 }
 
 fn evalSemverLessThan(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
-    const lhs = try extractSemver(args[0..1]);
-    const rhs = try extractSemver(args[1..2]);
-    return .{ .bool = lhs.version.order(rhs.version) == .lt };
+    return .{ .bool = try orderArguments(allocator, args) == .lt };
 }
 
 fn evalSemverCompareTo(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
-    const lhs = try extractSemver(args[0..1]);
-    const rhs = try extractSemver(args[1..2]);
-    return .{ .int = switch (lhs.version.order(rhs.version)) {
+    return .{ .int = switch (try orderArguments(allocator, args)) {
         .lt => -1,
         .eq => 0,
         .gt => 1,
     } };
 }
 
+/// The order of two versions, charged by their size.
+fn orderArguments(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!std.math.Order {
+    const lhs = try extractSemver(args[0..1]);
+    const rhs = try extractSemver(args[1..2]);
+    if (limits.Meter.of(allocator)) |meter| try meter.spend(@max(lhs.size(), rhs.size()));
+    return lhs.order(rhs.*);
+}
+
+/// A version as `Parse` of blang/semver reads it, which cel-go uses. With
+/// `normalize` a `v` before it, zeros before a part and a missing minor or
+/// patch are allowed, as in cel-go.
 fn parseSemver(allocator: std.mem.Allocator, text: []const u8, normalize: bool) cel_env.EvalError!SemverValue {
-    const owned = if (normalize)
-        try normalizeSemverText(allocator, text)
-    else
-        try allocator.dupe(u8, text);
-    errdefer allocator.free(owned);
-    const version = std.SemanticVersion.parse(owned) catch return value.RuntimeError.TypeMismatch;
-    return .{ .raw = owned, .version = version };
-}
+    const source = try allocator.dupe(u8, text);
+    errdefer allocator.free(source);
 
-fn normalizeSemverText(allocator: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]u8 {
-    const without_v = if (std.mem.startsWith(u8, text, "v")) text[1..] else text;
-    var parts_it = std.mem.splitScalar(u8, without_v, '.');
-    var parts: [3][]const u8 = .{ "", "", "" };
+    var parts: [3][]const u8 = undefined;
     var count: usize = 0;
-    while (count < 3 and parts_it.peek() != null) : (count += 1) {
-        // The third part keeps every later dot, so the strict parser sees it all.
-        parts[count] = if (count == 2) parts_it.rest() else parts_it.next().?;
+    var rest: []const u8 = if (normalize and std.mem.startsWith(u8, source, "v")) source[1..] else source;
+    while (count < 2) : (count += 1) {
+        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse break;
+        parts[count] = rest[0..dot];
+        rest = rest[dot + 1 ..];
     }
-    if (count < 3 and std.mem.indexOfAny(u8, parts[count - 1], "+-") != null) {
-        return allocator.dupe(u8, without_v);
-    }
+    parts[count] = rest;
+    count += 1;
 
-    var normalized: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer normalized.deinit(allocator);
-
-    for (0..3) |i| {
-        if (i != 0) try normalized.append(allocator, '.');
-        const part = if (i < count) parts[i] else "0";
-        const trimmed = std.mem.trimStart(u8, part, "0");
-        if (trimmed.len == 0 or !std.ascii.isDigit(trimmed[0])) {
-            try normalized.append(allocator, '0');
+    // cel-go writes a zero before a longer part that has no digit after its
+    // zeros, so a patch may then start with `-` or `+`.
+    var implied_patch = false;
+    if (normalize) {
+        for (parts[0..count], 0..) |*part, i| {
+            if (part.len <= 1) continue;
+            const trimmed = std.mem.trimStart(u8, part.*, "0");
+            const has_digit = trimmed.len != 0 and std.ascii.isDigit(trimmed[0]);
+            if (i == 2) implied_patch = !has_digit;
+            part.* = if (trimmed.len == 0) "0" else trimmed;
         }
-        try normalized.appendSlice(allocator, trimmed);
+        if (count < 3 and std.mem.indexOfAny(u8, parts[count - 1], "+-") != null) return value.RuntimeError.TypeMismatch;
+        while (count < 3) : (count += 1) parts[count] = "0";
+    }
+    if (count != 3) return value.RuntimeError.TypeMismatch;
+
+    var patch = parts[2];
+    if (std.mem.indexOfScalar(u8, patch, '+')) |plus| {
+        var build = std.mem.splitScalar(u8, patch[plus + 1 ..], '.');
+        while (build.next()) |identifier| {
+            if (!isIdentifier(identifier)) return value.RuntimeError.TypeMismatch;
+        }
+        patch = patch[0..plus];
+    }
+    var prerelease: ?[]const u8 = null;
+    if (std.mem.indexOfScalar(u8, patch, '-')) |dash| {
+        prerelease = patch[dash + 1 ..];
+        patch = patch[0..dash];
     }
 
-    return normalized.toOwnedSlice(allocator);
+    const major = try parseComponent(parts[0]);
+    const minor = try parseComponent(parts[1]);
+    const patch_number = if (implied_patch and patch.len == 0) 0 else try parseComponent(patch);
+
+    const pre: []Identifier = if (prerelease) |list|
+        try allocator.alloc(Identifier, std.mem.count(u8, list, ".") + 1)
+    else
+        &.{};
+    errdefer allocator.free(pre);
+    if (prerelease) |list| {
+        var identifiers = std.mem.splitScalar(u8, list, '.');
+        for (pre) |*slot| {
+            const identifier = identifiers.next().?;
+            if (!isIdentifier(identifier)) return value.RuntimeError.TypeMismatch;
+            slot.* = for (identifier) |byte| {
+                if (!std.ascii.isDigit(byte)) break .{ .text = identifier };
+            } else .{ .number = try parseComponent(identifier) };
+        }
+    }
+    return .{ .source = source, .major = major, .minor = minor, .patch = patch_number, .pre = pre };
 }
 
-/// Takes ownership of `semver.raw`, also when it fails.
+fn isIdentifier(text: []const u8) bool {
+    for (text) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '-') return false;
+    }
+    return text.len != 0;
+}
+
+/// A number with no zero before it, which fits a u64.
+fn parseComponent(text: []const u8) value.RuntimeError!u64 {
+    if (text.len > 1 and text[0] == '0') return value.RuntimeError.TypeMismatch;
+    return go_number.parseInt(u64, text) catch value.RuntimeError.TypeMismatch;
+}
+
+/// Takes ownership of `semver`, also when it fails.
 fn wrapSemver(allocator: std.mem.Allocator, semver: SemverValue) std.mem.Allocator.Error!value.Value {
-    errdefer allocator.free(semver.raw);
+    errdefer semver.deinit(allocator);
     const ptr = try allocator.create(SemverValue);
     ptr.* = semver;
     return value.hostValue(ptr, &semver_vtable);
@@ -166,22 +255,34 @@ fn cloneSemverValue(allocator: std.mem.Allocator, ptr: *const anyopaque) std.mem
     const typed: *const SemverValue = @ptrCast(@alignCast(ptr));
     const out = try allocator.create(SemverValue);
     errdefer allocator.destroy(out);
-    const raw = try allocator.dupe(u8, typed.raw);
-    // `raw` is a copy of a version that parsed.
-    out.* = .{ .raw = raw, .version = std.SemanticVersion.parse(raw) catch unreachable };
+    const source = try allocator.dupe(u8, typed.source);
+    errdefer allocator.free(source);
+    const pre = try allocator.dupe(Identifier, typed.pre);
+    for (pre) |*identifier| switch (identifier.*) {
+        .number => {},
+        .text => |text| identifier.* = .{ .text = source[@intFromPtr(text.ptr) - @intFromPtr(typed.source.ptr) ..][0..text.len] },
+    };
+    out.* = typed.*;
+    out.source = source;
+    out.pre = pre;
     return out;
 }
 
 fn deinitSemverValue(allocator: std.mem.Allocator, ptr: *anyopaque) void {
     const typed: *SemverValue = @ptrCast(@alignCast(ptr));
-    allocator.free(typed.raw);
+    typed.deinit(allocator);
     allocator.destroy(typed);
 }
 
 fn eqlSemverValue(lhs: *const anyopaque, rhs: *const anyopaque) bool {
     const left: *const SemverValue = @ptrCast(@alignCast(lhs));
     const right: *const SemverValue = @ptrCast(@alignCast(rhs));
-    return left.version.order(right.version) == .eq;
+    return left.order(right.*) == .eq;
+}
+
+fn sizeSemverValue(ptr: *const anyopaque) usize {
+    const typed: *const SemverValue = @ptrCast(@alignCast(ptr));
+    return typed.size();
 }
 
 test "semver library supports validation and comparison" {
@@ -190,16 +291,6 @@ test "semver library supports validation and comparison" {
         "semver('v01.01', true) == semver('1.1.0')",
         "semver('1.2.3').compareTo(semver('2.0.0')) == -1",
     });
-}
-
-test "semver normalization helper handles prefixes padding and prerelease" {
-    const normalized = try normalizeSemverText(std.testing.allocator, "v01.002");
-    defer std.testing.allocator.free(normalized);
-    try std.testing.expectEqualStrings("1.2.0", normalized);
-
-    const prerelease = try normalizeSemverText(std.testing.allocator, "1.2.3-alpha");
-    defer std.testing.allocator.free(prerelease);
-    try std.testing.expectEqualStrings("1.2.3-alpha", prerelease);
 }
 
 test "semver helpers reject invalid versions and compare prereleases" {
@@ -252,6 +343,22 @@ test "allocation-failure-double-free: semver values report OutOfMemory" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneAndFree, .{source});
 }
 
+test "a prerelease number beyond a u64 is no version" {
+    // Comparing this version panicked.
+    try expectAllTrue(semver_library, &.{
+        "!isSemver('1.0.0-99999999999999999999a') || semver('1.0.0-99999999999999999999a').isLessThan(semver('1.0.0-b'))",
+        "!isSemver('1.0.0-99999999999999999999')",
+        "semver('1.0.0-99999999999999999999a').compareTo(semver('1.0.0-b')) == -1",
+    });
+}
+
+test "versions are read and compared as Go reads and compares them" {
+    try expectAllTrue(semver_library, &go_semver.trues);
+    try expectAllFail(semver_library, &go_semver.errors);
+}
+
+const go_semver = @import("go_semver.zig");
 const expectAllTrue = @import("../util/eval_check.zig").expectAllTrue;
+const expectAllFail = @import("../util/eval_check.zig").expectAllFail;
 const callAndFree = @import("../util/alloc_check.zig").callAndFree;
 const cloneAndFree = @import("../util/alloc_check.zig").cloneAndFree;

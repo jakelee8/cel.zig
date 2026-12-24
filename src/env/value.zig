@@ -42,6 +42,10 @@ pub const HostValueVTable = struct {
         ptr: *const anyopaque,
         field: []const u8,
     ) (RuntimeError || std.mem.Allocator.Error)!?Value = null,
+    /// The bytes that a value holds and that `eql` can read. A comparison is
+    /// charged by it, and so is a capture of the value. A type without it is
+    /// charged as its handle.
+    size: ?*const fn (ptr: *const anyopaque) usize = null,
 };
 
 pub const HostValue = struct {
@@ -301,7 +305,13 @@ pub const Value = union(enum) {
             .duration => |v| v.seconds == b.duration.seconds and v.nanos == b.duration.nanos,
             .enum_value => |enum_value| enum_value.value == b.enum_value.value and
                 try bytesEql(meter, enum_value.type_name, b.enum_value.type_name),
-            .host => |host| host.vtable == b.host.vtable and host.vtable.eql(host.ptr, b.host.ptr),
+            .host => |host| blk: {
+                if (host.vtable != b.host.vtable) break :blk false;
+                if (meter) |m| {
+                    if (host.vtable.size) |size| try m.spend(@max(size(host.ptr), size(b.host.ptr)));
+                }
+                break :blk host.vtable.eql(host.ptr, b.host.ptr);
+            },
             .null => true,
             .unknown => |unknown| unknown.eql(&b.unknown),
             .optional => |opt| blk: {
@@ -470,13 +480,13 @@ pub const Value = union(enum) {
     }
 
     /// The bytes that a clone of this value holds. A host value counts as its
-    /// handle, because its vtable gives no size.
+    /// handle and what its vtable says it holds.
     pub fn heapSize(self: Value) u64 {
         return switch (self) {
             .int, .uint, .double, .bool, .timestamp, .duration, .null, .unknown => 0,
             .string, .bytes, .type_name => |text| text.len,
             .enum_value => |enum_value| enum_value.type_name.len,
-            .host => @sizeOf(HostValue),
+            .host => |host| @sizeOf(HostValue) +| if (host.vtable.size) |size| size(host.ptr) else 0,
             .optional => |opt| if (opt.value) |inner| @sizeOf(Value) + inner.heapSize() else 0,
             .list => |items| blk: {
                 var size: u64 = items.items.len * @sizeOf(Value);
@@ -1051,4 +1061,26 @@ test "cloneBounded counts nested containers and clone does not" {
     bounded.deinit(allocator);
     var unbounded = try nested.clone(allocator);
     unbounded.deinit(allocator);
+}
+
+test "host-equality-escapes-limits: a comparison of host values is charged by their size" {
+    const Text = struct {
+        fn clone(_: std.mem.Allocator, ptr: *const anyopaque) std.mem.Allocator.Error!*anyopaque {
+            return @constCast(ptr);
+        }
+        fn deinit(_: std.mem.Allocator, _: *anyopaque) void {}
+        fn eql(_: *const anyopaque, _: *const anyopaque) bool {
+            return true;
+        }
+        fn size(_: *const anyopaque) usize {
+            return 4096;
+        }
+    };
+    const vtable: HostValueVTable = .{ .type_name = "test.Text", .clone = Text.clone, .deinit = Text.deinit, .eql = Text.eql, .size = Text.size };
+    var anchor: u8 = 0;
+    const held = hostValue(&anchor, &vtable);
+    try std.testing.expect(held.heapSize() >= 4096);
+
+    var meter = limits.Meter.init(std.testing.allocator, .{ .budget = 2 }).?;
+    try std.testing.expectError(error.CostBudgetExceeded, Value.equal(meter.allocator(), held, held));
 }
