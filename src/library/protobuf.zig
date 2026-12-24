@@ -1999,16 +1999,13 @@ fn installCorpusTypes(environment: *env.Env) !void {
 test "messages on the wire are read as protobuf reads them" {
     const corpus: env.Library = .{ .name = "test.corpus", .install = installCorpusTypes };
     try @import("../util/eval_check.zig").expectAllTrue(corpus, &go_protobuf.trues);
+    // A repeated field without an element is absent: an empty packed field,
+    // and a fixed64 on a list of numbers.
+    try @import("../util/eval_check.zig").expectAllTrue(corpus, &.{
+        "dyn(google.protobuf.Any{type_url: 'type.googleapis.com/t.User', value: b'\\x22\\x00'}) == t.User{}",
+        "dyn(google.protobuf.Any{type_url: 'type.googleapis.com/t.User', value: b'\\x21\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00'}) == t.User{}",
+    });
     try @import("../util/eval_check.zig").expectAllFail(corpus, &go_protobuf.errors);
 }
 
 const go_protobuf = @import("go_protobuf.zig");
-
-test "a repeated field without an element is absent" {
-    const corpus: env.Library = .{ .name = "test.corpus", .install = installCorpusTypes };
-    try @import("../util/eval_check.zig").expectAllTrue(corpus, &.{
-        // An empty packed field, and a fixed64 on a list of numbers.
-        "dyn(google.protobuf.Any{type_url: 'type.googleapis.com/t.User', value: b'\\x22\\x00'}) == t.User{}",
-        "dyn(google.protobuf.Any{type_url: 'type.googleapis.com/t.User', value: b'\\x21\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00'}) == t.User{}",
-    });
-}

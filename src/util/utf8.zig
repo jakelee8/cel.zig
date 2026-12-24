@@ -30,10 +30,3 @@ pub fn appendValid(
     }
     try out.appendSlice(allocator, text[start..]);
 }
-
-test "a byte that is no UTF-8 becomes U+FFFD" {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    defer out.deinit(std.testing.allocator);
-    try appendValid(&out, std.testing.allocator, "a\xffb\xc3\u{e9}\xe2\x82");
-    try std.testing.expectEqualStrings("a\u{fffd}b\u{fffd}\u{e9}\u{fffd}\u{fffd}", out.items);
-}

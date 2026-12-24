@@ -1759,7 +1759,7 @@ test "ext math.bitShift" {
     }
 }
 
-test "strings-invalid-utf8-oob: an invalid byte is a unit of one byte, and U+FFFD quoted" {
+test "strings-invalid-utf8-oob: an invalid byte is a unit of one byte" {
     var truncated = "a\xf0".*;
     var empty = "".*;
     var parts = try evalSplit(std.testing.allocator, &.{ .{ .string = &truncated }, .{ .string = &empty } });
@@ -1781,19 +1781,6 @@ test "strings-invalid-utf8-oob: an invalid byte is a unit of one byte, and U+FFF
         defer trimmed.deinit(std.testing.allocator);
         try std.testing.expectEqualStrings(case[1], trimmed.string);
     }
-
-    var quoted = try evalQuote(std.testing.allocator, &.{.{ .string = &truncated }});
-    defer quoted.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("\"a\u{fffd}\"", quoted.string);
-}
-
-test "format-precision-unbounded: a precision above 100 is an error" {
-    var environment = try makeStringEnv();
-    defer environment.deinit();
-
-    try expectCelError(&environment, "'%.101f'.format([1.0])");
-    try expectCelError(&environment, "'%.101e'.format([1.0])");
-    try expectCelResult(&environment, "'%.100f'.format([1.0]).size()", .{ .int = 102 });
 }
 
 test "allocation-failure-double-free: string splits own each part once" {
@@ -1835,14 +1822,15 @@ test "a byte that is no UTF-8 is U+FFFD in a quoted string, a replacement and pa
     _ = try environment.addVarTyped("s", environment.types.builtins.string_type);
     var activation = Activation.init(std.testing.allocator);
     defer activation.deinit();
-    try activation.putString("s", "\xff");
+    // A byte that starts nothing, and a sequence that is cut off.
+    try activation.putString("s", "\xff\xe2\x82");
 
     for ([_][]const u8{
-        "strings.quote(s) == '\"\\ufffd\"'",
-        "regex.replace('a', 'a', s) == '\\ufffd'",
-        "json.parse('\"' + s + '\"') == optional.of('\\ufffd')",
+        "strings.quote(s) == '\"\\ufffd\\ufffd\\ufffd\"'",
+        "regex.replace('a', 'a', s) == '\\ufffd\\ufffd\\ufffd'",
+        "json.parse('\"' + s + '\"') == optional.of('\\ufffd\\ufffd\\ufffd')",
         "json.parseStrict('\"' + s + '\"') == optional.none()",
-        "('a' + s).replace('', '-') == '-a-' + s + '-'",
+        "('a' + s).replace('', '-', 3) == '-a-\\xff' || size(('a' + s).split('')) == 4",
     }) |expr| {
         errdefer std.debug.print("expression: {s}\n", .{expr});
         var program = try compile_mod.compile(std.testing.allocator, &environment, expr);

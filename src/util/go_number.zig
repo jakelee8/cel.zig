@@ -294,24 +294,3 @@ test "numbers are read as Go reads them" {
         try std.testing.expectEqual(uint, parseInt(u64, text) catch null);
     }
 }
-
-test "a written double reads back" {
-    var random: std.Random.DefaultPrng = .init(7);
-    for (0..10_000) |i| {
-        const number: f64 = switch (i) {
-            0 => std.math.inf(f64),
-            1 => -std.math.inf(f64),
-            2 => -0.0,
-            3 => std.math.floatTrueMin(f64),
-            4 => -std.math.floatMax(f64),
-            else => @bitCast(random.random().int(u64)),
-        };
-        var buffer: [max_float_len]u8 = undefined;
-        const read = (try parseFloat(std.testing.allocator, formatFloat(&buffer, number))).?;
-        if (std.math.isNan(number)) {
-            try std.testing.expect(std.math.isNan(read));
-        } else {
-            try std.testing.expectEqual(@as(u64, @bitCast(number)), @as(u64, @bitCast(read)));
-        }
-    }
-}

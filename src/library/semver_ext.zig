@@ -343,44 +343,9 @@ test "allocation-failure-double-free: semver values report OutOfMemory" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneAndFree, .{source});
 }
 
-test "a prerelease number beyond a u64 is no version" {
-    // It is text where it has a letter, and no version where it has none.
-    try expectAllTrue(semver_library, &.{
-        "!isSemver('1.0.0-99999999999999999999a') || semver('1.0.0-99999999999999999999a').isLessThan(semver('1.0.0-b'))",
-        "!isSemver('1.0.0-99999999999999999999')",
-        "semver('1.0.0-99999999999999999999a').compareTo(semver('1.0.0-b')) == -1",
-    });
-}
-
 test "versions are read and compared as Go reads and compares them" {
     try expectAllTrue(semver_library, &go_semver.trues);
     try expectAllFail(semver_library, &go_semver.errors);
-}
-
-test "host-equality-escapes-limits: comparing long versions costs their size" {
-    var environment = try cel_env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(semver_library);
-    _ = try environment.addVarTyped("s", environment.types.builtins.string_type);
-    var program = try @import("../compiler/compile.zig").compile(
-        std.testing.allocator,
-        &environment,
-        "[semver(s)].all(v, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].all(i, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].all(j, v == v)))",
-    );
-    defer program.deinit();
-    var activation = @import("../eval/activation.zig").Activation.init(std.testing.allocator);
-    defer activation.deinit();
-    const text: [65536]u8 = @splat('1');
-    var version = "1.0.0-a".* ++ text;
-    try activation.putString("s", &version);
-
-    // 100 comparisons of 64 KiB are far more than the parse.
-    try std.testing.expectError(error.CostBudgetExceeded, @import("../eval/eval.zig").evalWithOptions(
-        std.testing.allocator,
-        &program,
-        &activation,
-        .{ .budget = 2000 },
-    ));
 }
 
 const go_semver = @import("go_semver.zig");

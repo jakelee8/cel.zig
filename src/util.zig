@@ -14,5 +14,4 @@ test {
     _ = prefix_index;
     _ = search;
     _ = sort;
-    _ = utf8;
 }

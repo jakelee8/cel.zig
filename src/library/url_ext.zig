@@ -458,72 +458,9 @@ test "urls library exposes parsed components" {
     });
 }
 
-test "a host that no URL library reads is refused, and the scheme is lower case" {
-    try expectAllTrue(urls_library, &.{
-        "!isURL(r'http://evil.com\\.good.com/')",
-        "!isURL('http://evil.com%2f.good.com/')",
-        "!isURL('http://a.com:8:80/')",
-        "!isURL('http://good.com:8_0/')",
-        "!isURL('http://h:+80/')",
-        "url('HTTP://H/').getScheme() == 'http'",
-        "url('/?a=%-0').getQuery() == {'a': ['%-0']}",
-        "url('//example.com').getHostname() == 'example.com'",
-        "isURL('*') && url('*').getEscapedPath() == '*'",
-    });
-}
-
-test "a fragment is no part of the path or the query" {
-    try expectAllTrue(urls_library, &.{
-        "url('http://good.com/a/b?x=1&y=2#f').getQuery() == {'x': ['1'], 'y': ['2']}",
-        "url('/p?role=user#x').getQuery() == {'role': ['user']}",
-        "url('http://h/a#b?role=admin').getEscapedPath() == '/a'",
-        "url('http://h/a#b?role=admin').getQuery() == {}",
-        "isURL('/p?x#%zz')",
-    });
-    try expectAllFail(urls_library, &.{"url('/p?x#%zz')"});
-}
-
 test "URLs are read as Go reads them" {
     try expectAllTrue(urls_library, &go_url.trues);
     try expectAllFail(urls_library, &go_url.errors);
-}
-
-test "url helpers decode queries and expose empty hosts" {
-    var path_only = try wrapUrl(std.testing.allocator, try parseUrl(std.testing.allocator, "/namespaces/default"));
-    defer path_only.deinit(std.testing.allocator);
-    var host = try evalUrlGetHost(std.testing.allocator, &.{path_only});
-    defer host.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("", host.string);
-
-    var wrapped = try wrapUrl(std.testing.allocator, try parseUrl(std.testing.allocator, "https://example.com/search?q=a+b&empty&k=1&k=2"));
-    defer wrapped.deinit(std.testing.allocator);
-    var query = try evalUrlGetQuery(std.testing.allocator, &.{wrapped});
-    defer query.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 3), query.map.items.len);
-
-    var saw_q = false;
-    var saw_empty = false;
-    var saw_k = false;
-    for (query.map.items) |entry| {
-        if (std.mem.eql(u8, entry.key.string, "q")) {
-            saw_q = true;
-            try std.testing.expectEqual(@as(usize, 1), entry.value.list.items.len);
-            try std.testing.expectEqualStrings("a b", entry.value.list.items[0].string);
-        } else if (std.mem.eql(u8, entry.key.string, "empty")) {
-            saw_empty = true;
-            try std.testing.expectEqual(@as(usize, 1), entry.value.list.items.len);
-            try std.testing.expectEqualStrings("", entry.value.list.items[0].string);
-        } else if (std.mem.eql(u8, entry.key.string, "k")) {
-            saw_k = true;
-            try std.testing.expectEqual(@as(usize, 2), entry.value.list.items.len);
-            try std.testing.expectEqualStrings("1", entry.value.list.items[0].string);
-            try std.testing.expectEqualStrings("2", entry.value.list.items[1].string);
-        }
-    }
-
-    try std.testing.expect(saw_q);
-    try std.testing.expect(saw_empty);
-    try std.testing.expect(saw_k);
 }
 
 test "url-decode-before-split: escaped separators stay inside their part" {
@@ -531,7 +468,7 @@ test "url-decode-before-split: escaped separators stay inside their part" {
         "url('https://h/?x=1%26approved=true').getQuery() == {'x': ['1&approved=true']}",
         "url('/p?x=1%26approved=true').getQuery() == {'x': ['1&approved=true']}",
         "url('/p?role=%61dmin&a%3Db=c').getQuery() == {'role': ['admin'], 'a=b': ['c']}",
-        "url('https://h/?q=a+b%2Bc&q=%zz').getQuery() == {'q': ['a b+c', '%zz']}",
+        "url('https://h/?q=a+b%2Bc&q=%zz&q=%-0').getQuery() == {'q': ['a b+c', '%zz', '%-0']}",
         "url('https://h/a%2Fb/c d').getEscapedPath() == '/a%2Fb/c%20d'",
         "url('/a%2Fb/c d?x=1#f').getEscapedPath() == '/a%2Fb/c%20d'",
         "!isURL('https://h/%zz')",

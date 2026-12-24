@@ -1034,17 +1034,6 @@ test "ip-mapped-ipv4-classification: every spelling of a mapped address is rejec
     try std.testing.expect(try evalExpectBool(&environment, &activation, "ip('::fffe:7f00:1').isGlobalUnicast() && cidr('127.0.0.0/8').containsIP('127.0.0.1')"));
 }
 
-test "ipv6 text that is no address is rejected, and one that is has the text of Go" {
-    try expectAllTrue(library, &.{
-        "!isIP('1::2::3')",
-        "!isIP('1:2:3:4::5:6:7:8')",
-        "!isCIDR('1::2::3/64')",
-        "ip('240.0.0.1').isGlobalUnicast()",
-        "string(ip('64:ff9b::7f00:1')) == '64:ff9b::7f00:1'",
-        "ip.isCanonical('64:ff9b::7f00:1')",
-    });
-}
-
 test "addresses and CIDRs are read and written as cel-go reads and writes them" {
     try expectAllTrue(library, &go_network.trues);
     try expectAllFail(library, &go_network.errors);

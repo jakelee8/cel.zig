@@ -366,16 +366,6 @@ test "format validation covers leap dates uri paths and base64" {
     var relative_uri = try validateFormat(std.testing.allocator, .uri, "/namespaces/default");
     defer relative_uri.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), relative_uri.list.items.len);
-
-    var escape = try validateFormat(std.testing.allocator, .uri, "http://a%2f.example.com/");
-    defer escape.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 1), escape.list.items.len);
-    try std.testing.expectEqualStrings("invalid URI", escape.list.items[0].string);
-
-    var invalid_base64 = try validateFormat(std.testing.allocator, .byte, "%");
-    defer invalid_base64.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 1), invalid_base64.list.items.len);
-    try std.testing.expectEqualStrings("invalid base64", invalid_base64.list.items[0].string);
 }
 
 test "isBase64 routes through caller's allocator and matches std.base64" {

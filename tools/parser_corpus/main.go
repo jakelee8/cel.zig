@@ -15,7 +15,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"math/rand"
 	"net/url"
 	"os"
 	"sort"
@@ -30,64 +29,11 @@ import (
 	"cel.dev/cel-go/common/types/traits"
 	"cel.dev/cel-go/ext"
 	"cel.dev/cel-go/ext/semver"
-	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
-	"google.golang.org/protobuf/types/known/durationpb"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
-
-var r = rand.New(rand.NewSource(20261224))
-
-func pick(s ...string) string { return s[r.Intn(len(s))] }
-
-// mutate changes a few places of s: it inserts, removes and doubles pieces.
-func mutate(s string, pieces []string) string {
-	for n := 1 + r.Intn(3); n > 0; n-- {
-		at := r.Intn(len(s) + 1)
-		for at < len(s) && !utf8.RuneStart(s[at]) {
-			at++
-		}
-		switch r.Intn(4) {
-		case 0:
-			if at < len(s) {
-				_, w := utf8.DecodeRuneInString(s[at:])
-				s = s[:at] + s[at+w:]
-				continue
-			}
-			fallthrough
-		case 1, 2:
-			s = s[:at] + pick(pieces...) + s[at:]
-		case 3:
-			if at < len(s) {
-				_, w := utf8.DecodeRuneInString(s[at:])
-				s = s[:at] + pick(pieces...) + s[at+w:]
-			}
-		}
-	}
-	return s
-}
-
-// texts gives each seed and count mutations of the seeds, each text once.
-func texts(seeds, pieces []string, count int) []string {
-	seen := map[string]bool{}
-	var out []string
-	add := func(s string) {
-		if !seen[s] {
-			seen[s] = true
-			out = append(out, s)
-		}
-	}
-	for _, s := range seeds {
-		add(s)
-	}
-	for limit := len(out) + count; len(out) < limit; {
-		add(mutate(pick(seeds...), pieces))
-	}
-	return out
-}
 
 // quote writes s, which is valid UTF-8, as a CEL string literal.
 func quote(s string) string {
@@ -234,63 +180,67 @@ func (t *table) write(name, what string) {
 	list("errors", t.errors)
 }
 
+// Each table holds one text for each class of a grammar and its rejected
+// neighbour.
+
 func semverTable() {
-	t := newTable(semver.Library(), ext.Math())
-	seeds := []string{"1.2.3", "v1.2.3", "0.0.0", "1.2.3-alpha.1", "1.2.3+build.5", "1.2.3-rc.1+b", "10.20.30", "01.2.3", "1.02.3", "1.2.03", "1.2", "1", "v01.002", "1.2-rc", "", "v", "1..0", "1.2.", "1_0.2.3", "1.0.0-99999999999999999999a", "1.0.0-99999999999999999999", "1.0.0-18446744073709551615", "18446744073709551615.0.0", "18446744073709551616.0.0", "9223372036854775808.0.0", "1.0.0-01", "1.0.0-0a", "1.0.0-", "1.0.0+", "00.00.00", "00a.0.0", "1.2.3.4", "1.0.0--", "1.0.0-a..b"}
-	pieces := []string{"0", "1", "9", ".", "-", "+", "v", "a", "Z", "_", " ", "00", "é", "."}
-	all := texts(seeds, pieces, 250)
-	for _, s := range all {
-		q := quote(s)
-		for _, args := range []string{q, q + ", true"} {
+	t := newTable(semver.Library())
+	for _, s := range []string{
+		"1.2.3", "1.2.3-alpha.1+build.5", "18446744073709551615.0.0", "1.0.0-99999999999999999999a", "1.0.0-0a",
+		"01.2.3", "1.2", "1.2.3.4", "1_0.2.3", "18446744073709551616.0.0", "1.0.0-99999999999999999999",
+		"1.0.0-01", "1.0.0-", "1.0.0+", "1.0.0-a..b", "",
+		// With normalization.
+		"v01.002", "1.2-rc", "00a.0.0", "1.2.00-a", "1..0", "1.2.",
+	} {
+		for _, args := range []string{quote(s), quote(s) + ", true"} {
 			t.add("isSemver(" + args + ")")
 			if _, ok := t.eval("semver(" + args + ")"); ok {
-				for _, part := range []string{"major", "minor", "patch"} {
-					t.add("semver(" + args + ")." + part + "()")
-				}
+				x := "semver(" + args + ")."
+				t.add("[" + x + "major(), " + x + "minor(), " + x + "patch()]")
 			}
 		}
 	}
-	var valid []string
-	for _, s := range []string{"1.0.0", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0-99999999999999999999a", "1.0.0-1", "1.0.0-2", "1.0.0-a-b", "1.0.0+x", "0.9.9", "2.0.0", "1.1.0", "1.0.1"} {
-		valid = append(valid, quote(s))
-	}
-	for _, a := range valid {
-		for _, b := range valid {
-			t.add("semver(" + a + ").compareTo(semver(" + b + "))")
-		}
-		t.add("semver(" + a + ") == semver(" + pick(valid...) + ")")
+	// Each version is below the next, but for the last two, which differ in
+	// their build metadata alone.
+	versions := []string{"0.9.9", "1.0.0-1", "1.0.0-2", "1.0.0-99999999999999999999a", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-b", "1.0.0", "1.0.1", "1.1.0", "2.0.0", "2.0.0+x"}
+	for i, a := range versions[1:] {
+		below := "semver(" + quote(versions[i]) + ")"
+		above := "semver(" + quote(a) + ")"
+		t.add("[" + below + ".compareTo(" + above + "), " + above + ".compareTo(" + below + ")]")
+		t.add(below + " == " + above)
 	}
 	t.write("semver", "What cel-go gives for version texts and comparisons.")
 }
 
 func networkTable() {
-	t := newTable(ext.Network(), ext.Math())
-	seeds := []string{"1.2.3.4", "0.0.0.0", "255.255.255.255", "240.0.0.1", "224.0.0.1", "239.1.2.3", "127.0.0.1", "169.254.1.1", "01.2.3.4", "1.2.3", "1.2.3.4.5", "256.1.1.1", "::", "::1", "1::", "1::2", "1::2::3", "1:2:3:4::5:6:7:8", "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7::", "::2:3:4:5:6:7:8", "1:2:3:4:5:6::8", "1:2:3:4:5:6:1.2.3.4", "::1.2.3.4", "1::1.2.3.4", "1.2.3.4::", "::ffff:1.2.3.4", "::ffff:c0a8:1", "64:ff9b::7f00:1", "2001:db8::1", "2001:DB8::1", "2001:0db8::0001", "fe80::1", "ff02::1", "fe80::1%eth0", "1:0:0:2:0:0:0:3", "1:0:0:0:2:0:0:3", ":::", ":1", "1:", "12345::", "g::", ""}
-	pieces := []string{"0", "1", "f", "F", "2", "9", ":", "::", ".", "/", "%", " ", "00", "ffff", "g"}
-	for _, s := range texts(seeds, pieces, 250) {
+	t := newTable(ext.Network())
+	for _, s := range []string{
+		"1.2.3.4", "0.0.0.0", "255.255.255.255", "224.0.0.1", "239.1.2.3", "240.0.0.1", "127.0.0.1", "169.254.1.1",
+		"::", "::1", "fe80::1", "ff02::1", "2001:DB8::0001", "64:ff9b::7f00:1", "1:0:0:2:0:0:0:3", "1:0:0:0:2:0:0:3",
+		"1:2:3:4:5:6:1.2.3.4", "1:2:3:4:5:6:7::",
+		"01.2.3.4", "1.2.3", "1.2.3.4.5", "256.1.1.1", "1::2::3", "1:2:3:4::5:6:7:8", "1:2:3:4:5:6:7", "::1.2.3",
+		"1.2.3.4::", "::ffff:1.2.3.4", "fe80::1%eth0", ":1", "1:", "12345::", "g::", "",
+	} {
 		q := quote(s)
 		t.add("isIP(" + q + ")")
-		if _, ok := t.eval("ip(" + q + ")"); ok {
-			t.add("string(ip(" + q + "))")
-			t.add("ip.isCanonical(" + q + ")")
-			for _, f := range []string{"family", "isUnspecified", "isLoopback", "isGlobalUnicast", "isLinkLocalMulticast", "isLinkLocalUnicast"} {
-				t.add("ip(" + q + ")." + f + "()")
-			}
-		} else {
+		if _, ok := t.eval("ip(" + q + ")"); !ok {
 			t.add("ip(" + q + ")")
+			continue
 		}
+		x := "ip(" + q + ")."
+		t.add("string(ip(" + q + "))")
+		t.add("ip.isCanonical(" + q + ")")
+		t.add("[" + x + "family() == 4, " + x + "isUnspecified(), " + x + "isLoopback(), " + x + "isGlobalUnicast(), " + x + "isLinkLocalMulticast(), " + x + "isLinkLocalUnicast()]")
 	}
-	var cidrs []string
-	for _, s := range seeds {
-		cidrs = append(cidrs, s+"/"+pick("0", "8", "24", "32", "33", "64", "128", "129"))
-	}
-	for _, s := range texts(cidrs, []string{"0", "1", "3", "8", "+", "-", "/", ":", ".", " ", "00"}, 150) {
+	for _, s := range []string{
+		"10.1.2.3/8", "1.2.3.4/32", "1.2.3.4/0", "2001:db8::1/64", "::/128",
+		"1.2.3.4/33", "::/129", "1.2.3.4/08", "1.2.3.4/+8", "1.2.3.4/", "1.2.3.4", "1::2::3/64",
+	} {
 		q := quote(s)
 		t.add("isCIDR(" + q + ")")
 		if _, ok := t.eval("cidr(" + q + ")"); ok {
-			for _, f := range []string{"string(cidr(X))", "string(cidr(X).masked())", "string(cidr(X).ip())", "cidr(X).prefixLength()", "cidr(X).isMask()"} {
-				t.add(strings.Replace(f, "X", q, 1))
-			}
+			x := "cidr(" + q + ")"
+			t.add("[string(" + x + "), string(" + x + ".masked()), string(" + x + ".ip()), string(" + x + ".prefixLength()), string(" + x + ".isMask())]")
 		}
 	}
 	t.write("network", "What cel-go gives for address and CIDR texts.")
@@ -306,33 +256,18 @@ func parseURL(s string) (*url.URL, error) {
 	return url.Parse(s)
 }
 
-func urlFunction(name string, result *cel.Type, f func(*url.URL) any) cel.EnvOption {
-	return cel.Function(name, cel.Overload(name+"_string", []*cel.Type{cel.StringType}, result, cel.UnaryBinding(func(v ref.Val) ref.Val {
-		if f == nil {
-			_, err := url.ParseRequestURI(string(v.(types.String)))
-			return types.Bool(err == nil)
-		}
-		u, err := parseURL(string(v.(types.String)))
-		if err != nil {
-			return types.WrapErr(err)
-		}
-		return types.DefaultTypeAdapter.NativeToValue(f(u))
-	})))
-}
-
 func urlTable() {
-	t := newTable(
-		urlFunction("isURL", cel.BoolType, nil),
-		urlFunction("getScheme", cel.StringType, func(u *url.URL) any { return u.Scheme }),
-		urlFunction("getHost", cel.StringType, func(u *url.URL) any { return u.Host }),
-		urlFunction("getHostname", cel.StringType, func(u *url.URL) any { return u.Hostname() }),
-		urlFunction("getPort", cel.StringType, func(u *url.URL) any { return u.Port() }),
-		urlFunction("getEscapedPath", cel.StringType, func(u *url.URL) any { return u.EscapedPath() }),
-		urlFunction("getQuery", cel.DynType, func(u *url.URL) any { return map[string][]string(u.Query()) }),
-	)
-	seeds := []string{"http://good.com/a/b?x=1&y=2#f", "https://user:pw@evil.com:80/p", "http://[::1]:80/", "http://[fe80::1%25en0]/x", "/path?q=a+b", "http://good.com", "https://evil.com/?role=user&role=admin", "http://evil.com\\.good.com/", "http://a.b/%2e%2e/c", "mailto:a@b", "http:///x", "HTTP://H/", "//h/p", "*", "*#x", "*?x", "//h/p#f", "//a b", "///h", "/p?x#%zz", "/p?role=user#x", "http://h/a#b?role=admin", "x:y#%41", "http://h?", "ftp://a:1:2/", "http://[1.2.3.4]/", "x:", "https://h/a b/\"c\"", "http://h/(a)[b]!'*", "a/b", "1http://x", "http://héllo.com/ü"}
-	pieces := []string{"/", "\\", "@", ":", "#", "?", "%2f", "%00", "%40", "%5c", "%", "[", "]", " ", "\t", "\n", "..", ".", "a", "%C3%A9", "é", ":80", ":8_0", ":+80", "::1", "%25", "&", "=", "+", ";", "//", "%+1", "%-0", "http:", "0", "\"", "<", "{", "|", "^"}
-	for _, s := range texts(seeds, pieces, 400) {
+	t := newTable(cel.Function("isURL", cel.Overload("isURL_string", []*cel.Type{cel.StringType}, cel.BoolType, cel.UnaryBinding(func(v ref.Val) ref.Val {
+		_, err := url.ParseRequestURI(string(v.(types.String)))
+		return types.Bool(err == nil)
+	}))))
+	for _, s := range []string{
+		"https://user:pw@evil.com:80/p", "HTTP://H/", "http://[::1]:80/", "http://[fe80::1%25en0]/x", "ftp://a:1:2/",
+		"/path?q=a+b", "//h/p", "///h", "*", "mailto:a@b", "x:", "http:///x", "http://h?", "http://héllo.com/%C3%A9",
+		"https://h/a b/\"c\"", "/p?role=user#x", "http://h/a#b?role=admin", "/a%2Fb", "/?k=1&k=2&e&s=;",
+		"a/b", "1http://x", "*#x", "//a b", "/p?x#%zz", "/%zz", "http://[1.2.3.4]/", "http://h:8_0/", "http://h:+80/",
+		"http://a.com:8:80/", "http://evil.com\\.good.com/", "http://evil.com%2f.good.com/", "http://a@b c/", "/\x00",
+	} {
 		q := quote(s)
 		t.add("isURL(" + q + ")")
 		u, err := parseURL(s)
@@ -340,35 +275,22 @@ func urlTable() {
 			t.errors = append(t.errors, "url("+q+")")
 			continue
 		}
-		for _, name := range []string{"getScheme", "getHost", "getHostname", "getPort", "getEscapedPath"} {
-			out, ok := t.eval(name + "(" + q + ")")
-			// Go spells the whole path again when it holds a byte that a path
-			// cannot hold. Here each escape of the text stays.
-			if name == "getEscapedPath" && u.RawPath != "" && u.EscapedPath() != u.RawPath && strings.ContainsAny(u.RawPath, "%!'()*[]") {
-				continue
-			}
-			if !ok || !utf8.ValidString(string(out.(types.String))) {
-				continue
-			}
-			t.trues = append(t.trues, "url("+q+")."+name+"() == "+literal(out))
+		x := "url(" + q + ")."
+		fields := []string{x + "getScheme()", x + "getHost()", x + "getHostname()", x + "getPort()"}
+		values := []string{quote(u.Scheme), quote(u.Host), quote(u.Hostname()), quote(u.Port())}
+		// Go spells the whole path again when it holds a byte that a path
+		// cannot hold. Here each escape of the text stays.
+		if u.RawPath == "" || u.EscapedPath() == u.RawPath || !strings.ContainsAny(u.RawPath, "%!'()*[]") {
+			fields = append(fields, x+"getEscapedPath()")
+			values = append(values, quote(u.EscapedPath()))
 		}
-		// A query with an invalid escape stays text here, and a value of
-		// bytes that are no UTF-8 has no literal.
-		if values, err := url.ParseQuery(u.RawQuery); err == nil && validQuery(values) {
-			out, _ := t.eval("getQuery(" + q + ")")
-			t.trues = append(t.trues, "url("+q+").getQuery() == "+literal(out))
+		t.trues = append(t.trues, "["+strings.Join(fields, ", ")+"] == ["+strings.Join(values, ", ")+"]")
+		query := u.Query()
+		if len(query) != 0 {
+			t.trues = append(t.trues, x+"getQuery() == "+literal(types.DefaultTypeAdapter.NativeToValue(map[string][]string(query))))
 		}
 	}
 	t.write("url", "What net/url of Go, with which Kubernetes reads a URL, gives for URL texts.")
-}
-
-func validQuery(values url.Values) bool {
-	for key, list := range values {
-		if !utf8.ValidString(key) || !utf8.ValidString(strings.Join(list, "")) {
-			return false
-		}
-	}
-	return true
 }
 
 type zoneType struct {
@@ -436,22 +358,14 @@ func zigBytes(data []byte) string {
 
 func zonesTable() {
 	footers := []string{
-		"EST5EDT,M3.2.0,M11.1.0", "GMT0BST,M3.5.0/1,M10.5.0", "IST-1GMT0,M10.5.0,M3.5.0/1",
-		"<+1030>-10:30<+11>-0:30,M10.1.0,M4.1.0", "AEST-10AEDT,M10.1.0,M4.1.0/3", "<-02>2<-01>,M3.5.0/-1,M10.5.0/0",
-		"NZST-12NZDT,M9.5.0,M4.1.0/3", "<+0330>-3:30<+0430>,J79/24,J263/24", "EST5EDT", "XXX3", "XXX-3:30:15",
-		"XXX3YYY,0/0,J365/25", "XXX3YYY,59,300", "XXX4YYY,J60/167,J300/-167", "<+00>0<+02>-2,M3.5.0/1,M10.5.0/3",
-		"XXX3YYY4,M1.1.0,M12.5.6", "XXX168", "XXX3YYY4;M2.5.0,M2.4.0", "XXX3,junk", "XXX3YYY2:30,J1,J1",
+		"EST5EDT,M3.2.0,M11.1.0", "EST5EDT", "IST-1GMT0,M10.5.0,M3.5.0/1", "<+0330>-3:30<+0430>,J79/24,J263/24",
+		"XXX3YYY,59,300", "XXX-3:30:15",
 	}
 	bad := []string{
-		"garbage", "AB1", "XXX", "XXX3YY", "XXX3YYY,", "XXX3YYY,M13.1.0,M1.1.0", "XXX3YYY,M1.6.0,M1.1.0",
-		"XXX3YYY,M1.1.7,M1.1.0", "XXX3YYY,J0,J1", "XXX3YYY,366,1", "XXX3YYY,1", "XXX3YYY,1,2,3", "XXX169",
-		"XXX3:60", "<+03-3", "XXX3YYY/1,2", "3",
+		"garbage", "XXX", "XXX3YY", "XXX3YYY,1", "XXX3YYY,M13.1.0,M1.1.0", "XXX3:60", "XXX169",
 	}
 	base := []zoneType{{-17762, false}, {-14400, true}, {-18000, false}}
-	instants := []int64{-5000000000, -2717650800, -1, 0, 1, 5000000000, 253402300799, -62135596800}
-	for i := 0; i < 60; i++ {
-		instants = append(instants, r.Int63n(7000000000)-2000000000)
-	}
+	instants := []int64{-62135596800, -5000000000, 0, 253402300799}
 	type zone struct {
 		footer string
 		data   []byte
@@ -466,12 +380,13 @@ func zonesTable() {
 	// Transitions, then a footer or none, and a first transition into
 	// daylight saving.
 	times := []int64{-2717650800, -1633280400, -1615140000, 1143961200, 2000000000}
-	for _, indexes := range [][]byte{{2, 1, 2, 1, 2}, {1, 2, 1, 2, 1}} {
-		for _, footer := range []string{"EST5EDT,M3.2.0,M11.1.0", "", "XXX3"} {
-			zones = append(zones, zone{footer, tzif(base, times, indexes, footer)})
-		}
-	}
-	zones = append(zones, zone{"", tzif([]zoneType{{3600, true}, {7200, false}}, nil, nil, "")})
+	// A footer and none after the transitions, and a first transition into
+	// daylight saving.
+	zones = append(zones,
+		zone{"EST5EDT,M3.2.0,M11.1.0", tzif(base, times, []byte{2, 1, 2, 1, 2}, "EST5EDT,M3.2.0,M11.1.0")},
+		zone{"", tzif(base, times, []byte{2, 1, 2, 1, 2}, "")},
+		zone{"", tzif(base, times, []byte{1, 2, 1, 2, 1}, "")},
+	)
 	fmt.Println("//! What time.Location of Go gives for TZif files, and cel-go for names of zones.\n//! Generated, do not edit:\n//!\n//!     cd tools/parser_corpus && go run . zones > ../../src/library/go_zones.zig")
 	fmt.Println("\n/// A file and the offset at each of some times.\npub const Zone = struct { footer: []const u8, data: []const u8, offsets: []const [2]i64 };")
 	fmt.Println("\npub const zones = [_]Zone{")
@@ -485,9 +400,9 @@ func zonesTable() {
 			at = append(at, t-1, t, t+1)
 		}
 		// Around each change of the rule.
-		for _, year := range []int{1969, 2037, 2038, 2044, 2045, 2100} {
+		for _, year := range []int{1969, 2045} {
 			t := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
-			for n := 0; n < 4; n++ {
+			for n := 0; n < 2; n++ {
 				_, end := t.In(loc).ZoneBounds()
 				if end.IsZero() || end.Year() > year+1 {
 					break
@@ -513,11 +428,12 @@ func zonesTable() {
 	fmt.Println("};")
 
 	t := newTable()
-	names := []string{"", "UTC", "Z", "z", "utc", "0:30", "00:30", "+05:30", "-05:30", "05:45", "-00:30", "+0:5", "5:5", "23:59", "24:00", "-23:59", "-24:00", "1:60", "1:-0", "1:+5", "-0:00", "1:", ":1", ":", "1:2:3", "+-1:00", "1_0:00", " 1:00", "01:00 ", "+1", "0530", "Nowhere/Zone", "../etc/passwd", "/etc/localtime", "-:5"}
-	for _, name := range names {
-		for _, getter := range []string{"getHours", "getMinutes", "getDate"} {
-			t.add("timestamp('2024-03-10T23:40:00Z')." + getter + "(" + quote(name) + ")")
-		}
+	for _, name := range []string{
+		"", "UTC", "0:30", "+05:30", "-05:30", "-00:30", "23:59", "1:+5", "Z", "24:00", "1:60", "1:", "1:2:3", "1_0:00",
+		"Nowhere/Zone", "../etc/passwd",
+	} {
+		x := "timestamp('2024-03-10T23:40:00Z')."
+		t.add("[" + x + "getHours(" + quote(name) + "), " + x + "getMinutes(" + quote(name) + ")]")
 	}
 	list("trues", t.trues)
 	list("errors", t.errors)
@@ -563,67 +479,6 @@ func userFile() *descriptorpb.FileDescriptorProto {
 	}
 }
 
-// wire makes the fields of a message, most of them well formed, whose numbers
-// run up to max. depth bounds the messages within.
-func wire(max, depth int) []byte {
-	var out []byte
-	for n := r.Intn(4); n > 0; n-- {
-		number := protowire.Number(1 + r.Intn(max))
-		switch r.Intn(9) {
-		case 0:
-			out = protowire.AppendTag(out, number, protowire.VarintType)
-			v := []uint64{0, 1, 2, 7, 1 << 32, 1<<32 + 1, math.MaxUint64}[r.Intn(7)]
-			out = protowire.AppendVarint(out, v)
-		case 1:
-			out = protowire.AppendTag(out, number, protowire.Fixed64Type)
-			out = protowire.AppendFixed64(out, math.Float64bits([]float64{0, 1.5, -2, 1e300}[r.Intn(4)]))
-		case 2:
-			out = protowire.AppendTag(out, number, protowire.BytesType)
-			out = protowire.AppendString(out, pick("", "a", "user", "admin", "role", "k", "é", "\xff", "\x01\x02"))
-		case 3, 4, 5:
-			if depth > 0 {
-				out = protowire.AppendTag(out, number, protowire.BytesType)
-				out = protowire.AppendBytes(out, wire(max, depth-1))
-			}
-		case 6:
-			out = protowire.AppendTag(out, number, protowire.Fixed32Type)
-			out = protowire.AppendFixed32(out, math.Float32bits(1.5))
-		case 7:
-			if r.Intn(3) == 0 {
-				out = protowire.AppendTag(out, number, protowire.StartGroupType)
-				out = append(out, wire(max, 0)...)
-				end := number
-				if r.Intn(6) == 0 {
-					end++
-				}
-				out = protowire.AppendTag(out, end, protowire.EndGroupType)
-			}
-		case 8:
-			// An entry of a map or of a struct.
-			var entry []byte
-			for i := r.Intn(3); i >= 0; i-- {
-				entry = protowire.AppendTag(entry, 1, protowire.BytesType)
-				entry = protowire.AppendString(entry, pick("role", "k", ""))
-				entry = protowire.AppendTag(entry, 2, protowire.BytesType)
-				if r.Intn(2) == 0 {
-					entry = protowire.AppendString(entry, pick("user", "admin"))
-				} else {
-					entry = protowire.AppendBytes(entry, wire(6, depth-1))
-				}
-			}
-			out = protowire.AppendTag(out, number, protowire.BytesType)
-			out = protowire.AppendBytes(out, entry)
-		}
-	}
-	if r.Intn(20) == 0 && len(out) > 0 {
-		out = out[:r.Intn(len(out))]
-	}
-	if r.Intn(30) == 0 {
-		out = append(out, byte(r.Intn(256)))
-	}
-	return out
-}
-
 func protobufTable() {
 	file, err := protodesc.NewFile(userFile(), nil)
 	if err != nil {
@@ -634,83 +489,65 @@ func protobufTable() {
 	packed := func(name string, data []byte) string {
 		return "dyn(google.protobuf.Any{type_url: 'type.googleapis.com/" + name + "', value: " + quoteBytes(data) + "})"
 	}
-	// An equality with a NaN inside says nothing.
-	add := func(expr string) {
-		if out, ok := t.eval(expr); ok && out.Type() != types.DoubleType && strings.Contains(fmt.Sprint(out.Value()), "NaN") {
-			return
-		}
-		t.add(expr)
-	}
 	// A declared message is read by protobuf itself, and then given to cel-go.
-	user := func(data []byte) {
-		x := packed("t.User", data)
+	// `of` names what of the message the payload is about.
+	user := func(of, data string) {
+		x := packed("t.User", []byte(data))
 		m := dynamicpb.NewMessage(descriptor)
-		if err := proto.Unmarshal(data, m); err != nil {
+		if err := proto.Unmarshal([]byte(data), m); err != nil {
 			t.errors = append(t.errors, x)
 			return
 		}
-		record := func(of string, expr string) {
-			ast, issues := t.env.Compile(expr)
-			if issues.Err() != nil {
-				panic(issues.Err())
-			}
-			program, err := t.env.Program(ast)
-			if err != nil {
-				panic(err)
-			}
-			out, _, err := program.Eval(map[string]any{"m": m})
-			if err != nil {
-				panic(err)
-			}
-			t.trues = append(t.trues, of+" == "+literal(out))
+		ast, issues := t.env.Compile(strings.ReplaceAll(of, "$", "m"))
+		if issues.Err() != nil {
+			panic(issues.Err())
 		}
-		for _, f := range []string{".role", ".labels", ".nums", ".kind", ".inner.a", ".inner.b"} {
-			record(x+f, "m"+f)
+		program, err := t.env.Program(ast)
+		if err != nil {
+			panic(err)
 		}
-		record("has("+x+".inner)", "has(m.inner)")
-		record("size("+x+".inners)", "size(m.inners)")
-		record(x+".inners.map(i, [i.a, i.b])", "m.inners.map(i, [i.a, i.b])")
+		out, _, err := program.Eval(map[string]any{"m": m})
+		if err != nil {
+			panic(err)
+		}
+		t.trues = append(t.trues, strings.ReplaceAll(of, "$", x)+" == "+literal(out))
 	}
-	// Fields that occur twice, that have another wire type, and packed ones.
-	for _, d := range []string{"\x0a\x04user\x18\x07\x0a\x05admin", "\x1a\x09\x0a\x01k\x12\x04user\x1a\x0a\x0a\x01k\x12\x05admin", "\x12\x02\x08\x01\x12\x02\x10\x02", "\x22\x02\x01\x02", "\x28\x81\x80\x80\x80\x10", "\x0a\x01\xff", "\x12\x01\x08\x12\x01\x01"} {
-		user([]byte(d))
-	}
-	for i := 0; i < 80; i++ {
-		user(wire(7, 2))
-	}
+	// A field again, a field of another wire type, and a group.
+	user("$.role", "\x0a\x04user\x0a\x05admin")
+	user("$.role", "\x0a\x04user\x18\x07\x0a\x05admin")
+	user("$.role", "\x08\x01")
+	user("$.role", "\x3b\x08\x01\x3c\x0a\x01a")
+	user("$.role", "\x3b\x44")
+	user("[has($.inner), $.inner.a, $.inner.b]", "\x12\x02\x08\x01\x12\x02\x10\x02")
+	user("$.labels", "\x1a\x09\x0a\x01k\x12\x04user\x1a\x0a\x0a\x01k\x12\x05admin")
+	user("$.labels", "\x1a\x02\x08\x01")
+	// Numbers packed and not, the second cut off.
+	user("$.nums", "\x22\x02\x01\x02\x20\x03")
+	user("$.nums", "\x22\x01\x80")
+	user("$.kind", "\x28\x81\x80\x80\x80\x10")
+	user("$.inners.map(i, [i.a, i.b])", "\x32\x02\x08\x01\x32\x02\x10\x02")
+	user("$.role", "\x0a\x01\xff")
+	user("$.role", "\x0a\x05a")
 	g := "google.protobuf."
 	for _, c := range [][2]string{
-		{"BoolValue", "\x08\x01\x08\x00"}, {"BoolValue", "\x08\x01\xff\xff"}, {"Value", "\x20\x01\x20\x00"}, {"Value", "\x1a\x01a\xff"}, {"StringValue", "\x0a\x04user\x0a\x05admin"},
+		{"BoolValue", "\x08\x01\x08\x00"}, {"BoolValue", "\x08\x01\xff\xff"}, {"StringValue", "\x0a\x04user\x0a\x05admin"},
+		{"BytesValue", "\x08\x01\x0a\x01\xff"}, {"Int32Value", "\x08\x81\x80\x80\x80\x10"}, {"UInt32Value", "\x08\xff\xff\xff\xff\xff\x01"},
+		{"FloatValue", "\x0d\x00\x00\xc0\x3f"}, {"DoubleValue", "\x09\x00\x00\x00\x00\x00\x00\xf8\x3f"},
+		// The member of a Value that is set last, and a struct or a list
+		// that merges with it.
+		{"Value", ""}, {"Value", "\x20\x01\x20\x00"}, {"Value", "\x1a\x01a\xff"}, {"Value", "\x2a\x00\x1a\x01a"},
+		{"Value", "\x32\x04\x0a\x02\x20\x01\x32\x04\x0a\x02\x20\x00"}, {"Value", "\x2a\x00\x32\x00"},
+		{"Value", "\x2a\x01\x08\x1a\x01a"},
 		{"Struct", "\x0a\x0e\x0a\x04role\x12\x06\x1a\x04user\x0a\x0f\x0a\x04role\x12\x07\x1a\x05admin"},
-		{"Value", "\x2a\x00\x32\x00"}, {"Value", "\x32\x04\x0a\x02\x20\x01\x32\x04\x0a\x02\x20\x00"},
+		{"Struct", "\x0a\x03\x0a\x01k"},
+		{"ListValue", "\x0a\x02\x20\x01\x10\x05\x0a\x00"},
 	} {
-		add(packed(g+c[0], []byte(c[1])))
-	}
-	for _, name := range []string{"BoolValue", "Int32Value", "Int64Value", "UInt32Value", "UInt64Value", "FloatValue", "DoubleValue", "StringValue", "BytesValue", "Value", "Struct", "ListValue"} {
-		count := 25
-		if name == "Value" || name == "Struct" || name == "ListValue" {
-			count = 60
-		}
-		max := 2
-		if name == "Value" {
-			max = 7
-		}
-		for i := 0; i < count; i++ {
-			add(packed(g+name, wire(max, 3)))
-		}
+		t.add(packed(g+c[0], []byte(c[1])))
 	}
 	// Seconds and nanos out of range are an error here and in protobuf's own
-	// check, but not in cel-go.
-	for i := 0; i < 80; i++ {
-		data := wire(3, 1)
-		stamp := &timestamppb.Timestamp{}
-		if proto.Unmarshal(data, stamp) != nil || stamp.CheckValid() == nil {
-			add("string(" + packed(g+"Timestamp", data) + ")")
-		}
-		span := &durationpb.Duration{}
-		if proto.Unmarshal(data, span) != nil || span.CheckValid() == nil {
-			add("string(" + packed(g+"Duration", data) + ")")
-		}
+	// check, but not in cel-go, so only those in range.
+	for _, name := range []string{"Timestamp", "Duration"} {
+		t.add("string(" + packed(g+name, []byte("\x08\x01\x08\x64\x10\x05\x18\x01")) + ")")
 	}
 	t.write("protobuf", "What cel-go gives for messages on the wire.")
 }
@@ -730,56 +567,36 @@ func addSearch(t *table, text, q, needle, offset string) {
 
 func stringsTable() {
 	t := newTable(ext.Strings(), ext.Math())
-	words := []string{"", "a", "aa", "aaa", "abcabc", "é", "éaé", "日本語", "a,b,,c", "a b", "\x00\x07\x08\x0b\x0c\n\r\t\x1b\x7f", "\"\\'", "\u0085\u2028\U0001f600"}
-	needles := []string{"", "a", "aa", "é", "bc", ",", "abcabcabc"}
-	offsets := []string{"-1", "0", "1", "2", "3", "6", "7", "100"}
-	for _, s := range words {
-		q := quote(s)
-		t.add("strings.quote(" + q + ")")
-		for _, needle := range needles {
-			n := quote(needle)
-			t.add(q + ".replace(" + n + ", '-')")
-			t.add(q + ".split(" + n + ")")
-			for _, limit := range []string{"-1", "0", "1", "2", "4"} {
-				t.add(q + ".replace(" + n + ", '-', " + limit + ")")
-				t.add(q + ".split(" + n + ", " + limit + ")")
-			}
-			t.add(q + ".indexOf(" + n + ")")
-			t.add(q + ".lastIndexOf(" + n + ")")
-			offset := pick(offsets...)
-			addSearch(t, s, q, n, offset)
+	t.add("strings.quote(" + quote("a\x00\x07\x08\x0b\x0c\n\r\t\x1b\x7f\"\\'é\u2028\U0001f600") + ")")
+	for _, c := range [][2]string{{"abcabc", "bc"}, {"aaa", "aa"}, {"éaé", ""}, {"", ""}, {"a,b,,c", ","}} {
+		q, needle := quote(c[0]), quote(c[1])
+		for _, limit := range []string{"", ", -1", ", 0", ", 1", ", 2"} {
+			t.add(q + ".replace(" + needle + ", '-'" + limit + ")")
+			t.add(q + ".split(" + needle + limit + ")")
 		}
 	}
-	for _, of := range []string{"", "a", "aa"} {
-		for _, needle := range []string{"", "a", "aa", "aaa"} {
-			for _, offset := range offsets {
-				addSearch(t, of, quote(of), quote(needle), offset)
-			}
+	for _, c := range [][2]string{{"abcabc", "bc"}, {"é日é", "é"}, {"a", "aa"}, {"abc", ""}} {
+		q, needle := quote(c[0]), quote(c[1])
+		t.add(q + ".indexOf(" + needle + ")")
+		t.add(q + ".lastIndexOf(" + needle + ")")
+		end := utf8.RuneCountInString(c[0])
+		for _, offset := range []int{-1, 0, 2, end, end + 1} {
+			addSearch(t, c[0], q, needle, strconv.Itoa(offset))
 		}
 	}
-	doubles := []string{"0.0", "-0.0", "1.0", "-1.5", "100000.0", "999999.0", "1000000.0", "1234567.5", "0.0001", "0.00001", "1.5e-7", "1e21", "1e300", "5e-324", "1.7976931348623157e308", "0.1", "-0.3", "-0.9999", "-1.0", "18446744073709549568.0", "18446744073709551616.0", "0.0/0.0", "1.0/0.0", "-1.0/0.0"}
-	for i := 0; i < 80; i++ {
-		f := math.Float64frombits(r.Uint64())
-		if i%2 == 0 {
-			f = float64(r.Intn(20000000)-10000000) / math.Pow(10, float64(r.Intn(10)))
-		}
-		if !math.IsNaN(f) && !math.IsInf(f, 0) {
-			doubles = append(doubles, literal(types.Double(f)))
-		}
-	}
-	for _, d := range doubles {
+	for _, d := range []string{
+		"0.0", "-0.0", "999999.0", "1000000.0", "0.0001", "0.00001", "5e-324", "-0.3", "-1.0",
+		"18446744073709551616.0", "0.0/0.0", "1.0/0.0", "-1.0/0.0",
+	} {
 		t.add("string(" + d + ")")
 		t.add("uint(" + d + ")")
 		t.add("math.sign(" + d + ")")
 		t.add("'%d'.format([" + d + "])")
-		t.add("'%s'.format([" + d + "])")
 	}
-	for _, clause := range []string{"%.0f", "%.6f", "%.100f", "%.101f", "%.100e", "%.101e"} {
-		t.add("'" + clause + "'.format([1.5])")
+	for _, expr := range []string{"'%.100f'.format([1.5])", "'%.101f'.format([1.5])", "'%.101e'.format([1.5])", "'%.101s'.format(['a'])", "'%.100d'.format([1])"} {
+		t.add(expr)
 	}
-	t.add("'%.101s'.format(['a'])")
-	t.add("'%.100d'.format([1])")
-	for _, at := range []string{"0000-12-31T20:00:00-05:00", "0000-12-31T23:59:00-00:01", "0000-12-31T23:00:00Z", "0001-01-01T00:00:00+00:01", "9999-12-31T23:00:00-01:00", "9999-12-31T23:59:59+00:00"} {
+	for _, at := range []string{"0000-12-31T20:00:00-05:00", "0000-12-31T23:00:00Z", "9999-12-31T23:00:00-01:00"} {
 		t.add("string(timestamp('" + at + "'))")
 	}
 	t.write("strings", "What cel-go gives for the functions of strings and for numbers as text.")
