@@ -851,3 +851,23 @@ fn exerciseOptions(allocator: std.mem.Allocator) !void {
 test "allocation failures in the options and in an expansion" {
     try std.testing.checkAllAllocationFailures(gpa, exerciseOptions, .{});
 }
+
+fn restore(allocator: std.mem.Allocator, environment: *cel.Env, data: []const u8) !void {
+    var program = try cel.restoreFromSource(allocator, environment, data);
+    program.deinit();
+}
+
+test "restoreFromSource passes a resource failure and a validator's rejection on" {
+    var environment = try cel.Env.init(gpa, &.{cel.validators(&.{cel.checker.validate.nodeLimit(3)})});
+    defer environment.deinit();
+    try cel.prepareEnvironment(&environment);
+    const small = try cel.cacheSource(gpa, "1 + 2");
+    defer gpa.free(small);
+    try std.testing.checkAllAllocationFailures(gpa, restore, .{ &environment, small });
+    const large = try cel.cacheSource(gpa, "1 + 2 + 3");
+    defer gpa.free(large);
+    try std.testing.expectError(error.ValidationFailed, restore(gpa, &environment, large));
+    const broken = try cel.cacheSource(gpa, "1 +");
+    defer gpa.free(broken);
+    try std.testing.expectError(error.InvalidData, restore(gpa, &environment, broken));
+}

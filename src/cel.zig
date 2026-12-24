@@ -74,6 +74,7 @@ pub fn variable(name: []const u8, typ: Type) EnvOption {
     return .{ .variable = .{ .name = name, .type = typ } };
 }
 
+/// `Env.init` takes `val`, also when it fails.
 pub fn constant(name: []const u8, typ: Type, val: Value) EnvOption {
     return .{ .constant = .{ .name = name, .type = typ, .value = val } };
 }
@@ -437,13 +438,16 @@ pub fn restoreFromSource(
     allocator: std.mem.Allocator,
     environment: *Env,
     data: []const u8,
-) error{ InvalidData, OutOfMemory }!Program {
+) error{ InvalidData, OutOfMemory, ValidationFailed }!Program {
     if (data.len < 8) return error.InvalidData;
     if (!std.mem.eql(u8, data[0..4], "CEL0")) return error.InvalidData;
     const source_len = std.mem.readInt(u32, data[4..8], .little);
     if (source_len > data.len -| 8) return error.InvalidData;
     const source = data[8..][0..source_len];
-    return compiler.compile.compile(allocator, environment, source) catch error.InvalidData;
+    return compiler.compile.compile(allocator, environment, source) catch |err| switch (err) {
+        error.OutOfMemory, error.ValidationFailed => |passed| passed,
+        else => error.InvalidData,
+    };
 }
 
 // ---------------------------------------------------------------------------

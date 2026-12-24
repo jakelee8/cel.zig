@@ -9,6 +9,8 @@ pub fn prepareEnvironment(environment: *env.Env) PrepareError!void {
 }
 
 fn ensureStandardLibrary(environment: *env.Env) std.mem.Allocator.Error!void {
+    // A host's library under this name takes its place.
+    if (environment.hasLibrary(stdlib.standard_library.name)) return;
     environment.addLibrary(stdlib.standard_library) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => unreachable,

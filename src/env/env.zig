@@ -40,6 +40,9 @@ pub const Overload = struct {
     denoted_params: []const ?types.Denoted = &.{},
     /// What a result of type `type` denotes.
     result_denoted: ?types.Denoted = null,
+    /// `Library.pure` of the library that added it, null for one that the host
+    /// added itself.
+    pure: ?bool = null,
 
     /// Whether a type value takes part in the declaration.
     pub fn hasTypeValues(self: *const Overload) bool {
@@ -102,6 +105,8 @@ pub const DynamicFunction = struct {
     implementation: FunctionImpl,
     precompile: ?Precompile = null,
     rank: Rank = .ordinary,
+    /// As `Overload.pure`.
+    pure: ?bool = null,
 };
 
 pub const ResolutionRef = struct {
@@ -133,6 +138,10 @@ pub const LibraryInstaller = *const fn (environment: *Env) anyerror!void;
 pub const Library = struct {
     name: []const u8,
     install: LibraryInstaller,
+    /// Whether each function and operator that `install` adds gives the same
+    /// result for the same arguments and has no effects. A library that
+    /// `install` adds says it for its own.
+    pure: bool = false,
 };
 
 pub const EnvOption = union(enum) {
@@ -221,7 +230,7 @@ pub const Env = struct {
     constant_names: std.StringHashMapUnmanaged(u32) = .empty,
     overloads: std.ArrayListUnmanaged(Overload) = .empty,
     dynamic_functions: std.ArrayListUnmanaged(DynamicFunction) = .empty,
-    libraries: std.StringHashMapUnmanaged(void) = .empty,
+    libraries: std.StringHashMapUnmanaged(LibraryInstaller) = .empty,
     /// The qualified name of each abbreviation, under its last segment.
     abbreviations: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Run by a checked compile after those of the parents.
@@ -237,7 +246,19 @@ pub const Env = struct {
         return init(allocator, &.{});
     }
 
+    /// Takes the value of each `constant` option, also when it fails. All
+    /// other options are copied or borrowed as their declarations say.
     pub fn init(allocator: std.mem.Allocator, options: []const EnvOption) !Env {
+        // Starts at the first option whose constant no `addConst` has taken.
+        var pending = options;
+        errdefer for (pending) |opt| switch (opt) {
+            .constant => |c| {
+                var unused = c.value;
+                unused.deinit(allocator);
+            },
+            else => {},
+        };
+
         // Check for a custom type provider
         var custom_provider: ?*types.TypeProvider = null;
         for (options) |opt| {
@@ -261,7 +282,7 @@ pub const Env = struct {
             try registerWellKnownTypes(&environment);
         }
 
-        for (options) |opt| {
+        for (options, 1..) |opt, end| {
             switch (opt) {
                 .object => |obj| _ = try environment.types.defineMessage(obj.name, obj.fields),
                 .variable => |v| {
@@ -270,6 +291,7 @@ pub const Env = struct {
                 },
                 .constant => |c| {
                     const resolved = try c.type.resolve(environment.types);
+                    pending = options[end..];
                     try environment.addConst(c.name, resolved, c.value);
                 },
                 .library => |lib| try environment.addLibrary(lib),
@@ -374,13 +396,10 @@ pub const Env = struct {
         if (scope) |name| {
             if (self.expansionOf(name) != null) return error.InvalidAbbreviation;
         }
-        if (self.container) |existing| {
-            self.allocator.free(existing);
-            self.container = null;
-        }
-        if (scope) |name| {
-            self.container = try self.allocator.dupe(u8, name);
-        }
+        // `scope` can be a part of the old container.
+        const copy = if (scope) |name| try self.allocator.dupe(u8, name) else null;
+        if (self.container) |existing| self.allocator.free(existing);
+        self.container = copy;
     }
 
     /// Makes the last segment of `qualified` stand for it: a relative name
@@ -834,20 +853,31 @@ pub const Env = struct {
         return idx;
     }
 
+    /// Installs `library` unless this environment or a parent holds it. A name
+    /// that is installed with another installer is `error.LibraryExists`, such
+    /// as `cel.listsWith` beside `cel.lists`.
     pub fn addLibrary(self: *Env, library: Library) !void {
-        if (self.libraries.contains(library.name)) return;
-        if (self.parent) |parent| {
-            if (parent.hasLibrary(library.name)) return;
+        if (self.installerOf(library.name)) |installer| {
+            return if (installer == library.install) {} else error.LibraryExists;
         }
         const owned_name = try self.allocator.dupe(u8, library.name);
         errdefer self.allocator.free(owned_name);
-        try self.libraries.put(self.allocator, owned_name, {});
+        try self.libraries.put(self.allocator, owned_name, library.install);
         errdefer _ = self.libraries.remove(owned_name);
+        const overloads = self.overloads.items.len;
+        const dynamic_functions = self.dynamic_functions.items.len;
         try library.install(self);
+        // A library that `install` added has marked its own functions.
+        for (self.overloads.items[overloads..]) |*added| added.pure = added.pure orelse library.pure;
+        for (self.dynamic_functions.items[dynamic_functions..]) |*added| added.pure = added.pure orelse library.pure;
     }
 
     pub fn hasLibrary(self: *const Env, name: []const u8) bool {
-        return self.libraries.contains(name) or if (self.parent) |parent| parent.hasLibrary(name) else false;
+        return self.installerOf(name) != null;
+    }
+
+    fn installerOf(self: *const Env, name: []const u8) ?LibraryInstaller {
+        return self.libraries.get(name) orelse if (self.parent) |parent| parent.installerOf(name) else null;
     }
 
     pub fn addUnaryOperator(
@@ -1843,4 +1873,87 @@ fn buildEnvAndDeinit(allocator: std.mem.Allocator) !void {
 
 test "an environment frees each value once when an allocation fails" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, buildEnvAndDeinit, .{});
+}
+
+fn pureProbeInstaller(environment: *Env) anyerror!void {
+    const bool_type = environment.types.builtins.bool_type;
+    _ = try environment.addFunction("outer", false, &.{}, bool_type, stubImpl);
+    try environment.addLibrary(.{ .name = "inner", .install = innerProbeInstaller });
+    _ = try environment.addBinaryOperator(.add, bool_type, bool_type, bool_type, stubImpl);
+}
+
+fn innerProbeInstaller(environment: *Env) anyerror!void {
+    _ = try environment.addDynamicFunction("inner", false, matchingDynamicMatcher, stubImpl);
+}
+
+test "a library marks the functions that it adds, and an inner library its own" {
+    var environment = try Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    const bool_type = environment.types.builtins.bool_type;
+    const own = try environment.addFunction("own", false, &.{}, bool_type, stubImpl);
+    try environment.addLibrary(.{ .name = "outer", .install = pureProbeInstaller, .pure = true });
+
+    try std.testing.expectEqual(@as(?bool, null), environment.overloads.items[own].pure);
+    // `outer` and the operator.
+    for (environment.overloads.items[own + 1 ..]) |added| try std.testing.expectEqual(@as(?bool, true), added.pure);
+    // The inner library says nothing about purity, so it is not pure.
+    try std.testing.expectEqual(@as(?bool, false), environment.dynamic_functions.items[0].pure);
+}
+
+test "setContainer keeps the container when it fails, and takes a part of it" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var environment = try Env.init(failing.allocator(), &.{.{ .container = "acme.v1" }});
+    defer environment.deinit();
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, environment.setContainer("other"));
+    try std.testing.expectEqualStrings("acme.v1", environment.container.?);
+    failing.fail_index = std.math.maxInt(usize);
+    try environment.setContainer(environment.container.?[0..4]);
+    try std.testing.expectEqualStrings("acme", environment.container.?);
+}
+
+fn failingInstaller(_: *Env) anyerror!void {
+    return error.LibraryBroken;
+}
+
+fn initWithConstants(allocator: std.mem.Allocator, options: []const EnvOption) !void {
+    var environment = try Env.init(allocator, options);
+    environment.deinit();
+}
+
+test "init takes each constant, wherever it fails" {
+    const failing: EnvOption = .{ .library = .{ .name = "broken", .install = failingInstaller } };
+    // A constant before the failing option, one after it, and one of each.
+    inline for (.{ .{ true, false }, .{ false, true }, .{ true, true } }) |around| {
+        var options: [3]EnvOption = undefined;
+        var len: usize = 0;
+        if (around[0]) {
+            options[len] = .{ .constant = .{ .name = "a", .type = .string, .value = .{ .string = try std.testing.allocator.dupe(u8, "a") } } };
+            len += 1;
+        }
+        options[len] = failing;
+        len += 1;
+        if (around[1]) {
+            options[len] = .{ .constant = .{ .name = "b", .type = .string, .value = .{ .string = try std.testing.allocator.dupe(u8, "b") } } };
+            len += 1;
+        }
+        try std.testing.expectError(error.LibraryBroken, initWithConstants(std.testing.allocator, options[0..len]));
+    }
+}
+
+fn initTwoConstants(allocator: std.mem.Allocator) !void {
+    var first: value.Value = .{ .string = try allocator.dupe(u8, "a") };
+    const second = allocator.dupe(u8, "b") catch |err| {
+        first.deinit(allocator);
+        return err;
+    };
+    try initWithConstants(allocator, &.{
+        .{ .constant = .{ .name = "a", .type = .string, .value = first } },
+        .{ .container = "acme" },
+        .{ .constant = .{ .name = "b", .type = .string, .value = .{ .string = second } } },
+    });
+}
+
+test "init takes each constant when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, initTwoConstants, .{});
 }

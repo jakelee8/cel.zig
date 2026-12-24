@@ -463,10 +463,50 @@ test "lists.range up to the cap of its library" {
     try expectEvalError(error.InvalidIndex, &environment, "lists.range(4)");
     try expectEvalError(error.InvalidIndex, &environment, "list.range(4)");
 
-    // The first library of the name stays.
-    try environment.addLibrary(cel.lists);
-    try expectEvalError(error.InvalidIndex, &environment, "lists.range(4)");
+    // The same library again is no conflict, another cap under its name is.
+    try environment.addLibrary(cel.listsWith(.{ .max_range = 3 }));
+    try std.testing.expectError(error.LibraryExists, environment.addLibrary(cel.lists));
     var uncapped = try cel.Env.init(gpa, &.{cel.withLibrary(cel.lists)});
     defer uncapped.deinit();
     try expectAllTrue(&uncapped, &.{"lists.range(1000001).size() == 1000001"});
+    try std.testing.expectError(error.LibraryExists, uncapped.addLibrary(cel.listsWith(.{ .max_range = 3 })));
+    var child = try uncapped.extend(gpa);
+    defer child.deinit();
+    try std.testing.expectError(error.LibraryExists, child.addLibrary(cel.listsWith(.{ .max_range = 3 })));
+    try child.addLibrary(cel.lists);
+}
+
+test "an evaluation costs the same on each allocator and entry point" {
+    var environment = try testEnv();
+    defer environment.deinit();
+    var debug: std.heap.DebugAllocator(.{}) = .init;
+    defer std.testing.expectEqual(.ok, debug.deinit()) catch @panic("leak");
+    for ([_][]const u8{
+        "json.parse(json.encode(lists.range(3000))).hasValue()",
+        "lists.range(3000).map(x, string(x)).filter(s, s.size() > 1).size()",
+    }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        var program = try cel.compile(gpa, &environment, source);
+        defer program.deinit();
+        var activation = cel.Activation.init(gpa);
+        defer activation.deinit();
+        var expected: ?u64 = null;
+        for ([_]std.mem.Allocator{ std.heap.c_allocator, debug.allocator(), std.heap.smp_allocator, gpa }) |allocator| {
+            var cost: u64 = 0;
+            var direct = try cel.evaluate(allocator, &program, &activation, .{ .cost = &cost });
+            direct.deinit(allocator);
+            if (expected) |units| try std.testing.expectEqual(units, cost);
+            expected = cost;
+
+            var scratch = cel.EvalScratch.init(allocator);
+            defer scratch.deinit();
+            // Twice: the second one finds the memory of the first.
+            for (0..2) |_| {
+                // The cost is enough as a budget.
+                var scratched = try cel.evaluateWithScratchOptions(&scratch, &program, &activation, .{ .cost = &cost, .budget = expected });
+                scratched.deinit(allocator);
+                try std.testing.expectEqual(expected.?, cost);
+            }
+        }
+    }
 }
