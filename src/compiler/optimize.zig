@@ -215,7 +215,7 @@ fn foldNode(
 
             // Partial folding for logical operators.
             if (b.op == .logical_and or b.op == .logical_or) {
-                return tryFoldLogical(meter.child, program, bindings, index, b, place, changed);
+                return tryFoldLogical(allocator, program, bindings, index, b, place, changed);
             }
 
             return false;

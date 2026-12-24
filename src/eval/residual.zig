@@ -161,36 +161,14 @@ fn overrideNode(
     // Try simplification rewrites.
     switch (node.data) {
         .binary => |binary| switch (binary.op) {
-            .logical_or => {
-                if (knownBool(ctx.state, binary.left)) |known| {
-                    if (known) {
-                        try writer.buffer.appendSlice(writer.allocator, "true");
-                        return true;
-                    }
-                    return writeAlone(ctx, writer, binary.right, parent_prec, pos);
-                }
-                if (knownBool(ctx.state, binary.right)) |known| {
-                    if (known) {
-                        try writer.buffer.appendSlice(writer.allocator, "true");
-                        return true;
-                    }
-                    return writeAlone(ctx, writer, binary.left, parent_prec, pos);
-                }
-            },
-            .logical_and => {
-                if (knownBool(ctx.state, binary.left)) |known| {
-                    if (!known) {
-                        try writer.buffer.appendSlice(writer.allocator, "false");
-                        return true;
-                    }
-                    return writeAlone(ctx, writer, binary.right, parent_prec, pos);
-                }
-                if (knownBool(ctx.state, binary.right)) |known| {
-                    if (!known) {
-                        try writer.buffer.appendSlice(writer.allocator, "false");
-                        return true;
-                    }
-                    return writeAlone(ctx, writer, binary.left, parent_prec, pos);
+            .logical_or, .logical_and => {
+                // The bool that gives the result on its own.
+                const deciding = binary.op == .logical_or;
+                for ([_][2]ast.Index{ .{ binary.left, binary.right }, .{ binary.right, binary.left } }) |side| {
+                    const known = knownBool(ctx.state, side[0]) orelse continue;
+                    if (known != deciding) return writeAlone(ctx, writer, side[1], parent_prec, pos);
+                    try writer.buffer.appendSlice(writer.allocator, if (deciding) "true" else "false");
+                    return true;
                 }
             },
             .in_set => if (ctx.program.operator_resolution.items[@intFromEnum(index)] == null and knownEmptyList(ctx.state, binary.right) and
@@ -1353,19 +1331,7 @@ test "a residual decides as the original under every assignment of the unknowns"
                 var partly = eval.Activation.init(allocator);
                 defer partly.deinit();
                 try assignment.bind(&partly, unknown);
-                var partial_result = partialEvaluate(allocator, &program, &partly) catch |err| {
-                    // An error that no unknown can change.
-                    try want.expectEqual(.{ .err = err });
-                    continue;
-                };
-                defer partial_result.deinit();
-                errdefer std.debug.print("residual: {s}\n", .{partial_result.residual});
-
-                var residual = try checker.compile(allocator, &environment, partial_result.residual);
-                defer residual.deinit();
-                var got = Outcome.of(&residual, &full);
-                defer got.deinit();
-                try want.expectEqual(got);
+                try expectResidualDecides(&environment, &program, &partly, &full, want);
             }
         }
     }
@@ -1447,17 +1413,7 @@ test "residuals of select and index chains decide as the original" {
                     try partly.addUnknownVariable(variable[0]);
                 } else try partly.put(variable[0], variable[1]);
             }
-            var partial_result = partialEvaluate(allocator, &program, &partly) catch |err| {
-                try want.expectEqual(.{ .err = err });
-                continue;
-            };
-            defer partial_result.deinit();
-            errdefer std.debug.print("residual: {s}\n", .{partial_result.residual});
-            var residual = try checker.compile(allocator, &environment, partial_result.residual);
-            defer residual.deinit();
-            var got = Outcome.of(&residual, &full);
-            defer got.deinit();
-            try want.expectEqual(got);
+            try expectResidualDecides(&environment, &program, &partly, &full, want);
         }
     }
     try std.testing.expect(checked > 200);
@@ -1489,20 +1445,7 @@ test "pruning a conditional does not form a declared name" {
         var want = Outcome.of(&program, &full);
         defer want.deinit();
         try std.testing.expectEqual(1, want.value.int);
-
-        var optimized = try @import("../cel.zig").compileOptimized(allocator, &environment, source);
-        defer optimized.deinit();
-        var folded = Outcome.of(&optimized, &full);
-        defer folded.deinit();
-        try want.expectEqual(folded);
-
-        var partial_result = try partialEvaluate(allocator, &program, &partly);
-        defer partial_result.deinit();
-        var residual = try checker.compile(allocator, &environment, partial_result.residual);
-        defer residual.deinit();
-        var got = Outcome.of(&residual, &full);
-        defer got.deinit();
-        try want.expectEqual(got);
+        try expectDecides(&environment, source, &program, &full, &partly);
     }
 }
 
@@ -1669,17 +1612,7 @@ test "residual, optimized and unparsed text resolve the functions of the origina
         defer program.deinit();
         var want = Outcome.of(&program, &full);
         defer want.deinit();
-
-        if (partialEvaluate(allocator, &program, &partly)) |partial_result| {
-            var result = partial_result;
-            defer result.deinit();
-            errdefer std.debug.print("residual: {s}\n", .{result.residual});
-            var residual = try checker.compile(allocator, &environment, result.residual);
-            defer residual.deinit();
-            var got = Outcome.of(&residual, &full);
-            defer got.deinit();
-            try want.expectEqual(got);
-        } else |err| try want.expectEqual(.{ .err = err });
+        try expectResidualDecides(&environment, &program, &partly, &full, want);
 
         var optimized = try compileOptimized(allocator, &environment, expr);
         defer optimized.deinit();
@@ -1852,6 +1785,27 @@ test "a type name stands for the full name of the message it finds" {
             try expectDecides(&environment, source, &program, &full, &partly);
         }
     }
+}
+
+/// The residual of `program` under `partly` decides as `want` under `full`. An
+/// error that the partial evaluation gives is one that no unknown can change.
+fn expectResidualDecides(
+    environment: *env.Env,
+    program: *const compiler_program.Program,
+    partly: *const eval.Activation,
+    full: *const eval.Activation,
+    want: Outcome,
+) !void {
+    const allocator = std.testing.allocator;
+    var partial_result = partialEvaluate(allocator, program, partly) catch |err|
+        return want.expectEqual(.{ .err = err });
+    defer partial_result.deinit();
+    errdefer std.debug.print("residual: {s}\n", .{partial_result.residual});
+    var residual = try checker.compile(allocator, environment, partial_result.residual);
+    defer residual.deinit();
+    var got = Outcome.of(&residual, full);
+    defer got.deinit();
+    try want.expectEqual(got);
 }
 
 /// The optimized program and the residual of `partly` both compile and decide

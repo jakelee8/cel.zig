@@ -1,6 +1,6 @@
-//! What a rewrite of a program may assume without running it. A `Program`
-//! keeps no node types, so the facts come from the tree and its resolutions.
-//! The optimizer and the residual writer share them.
+//! What a rewrite of a program may assume without running it. A static type
+//! does not bound the values of a node at run time, so the facts come from the
+//! tree and its resolutions. The optimizer and the residual writer share them.
 
 const std = @import("std");
 const ast = @import("../parse/ast.zig");
