@@ -775,12 +775,12 @@ pub const Env = struct {
         implementation: FunctionImpl,
         precompile: ?Precompile,
     ) !u32 {
-        return self.addFallbackFunction(name, receiver_style, matcher, implementation, precompile, .ordinary);
+        return self.addRankedFunction(name, receiver_style, matcher, implementation, precompile, .ordinary);
     }
 
     /// A dynamic function that a call reaches only when no function of an
     /// earlier rank fits, in this environment and its parents.
-    pub fn addFallbackFunction(
+    pub fn addRankedFunction(
         self: *Env,
         name: []const u8,
         receiver_style: bool,

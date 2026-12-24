@@ -43,7 +43,7 @@ pub fn installStandardLibrary(environment: *cel_env.Env) !void {
     _ = try environment.addDynamicFunction("contains", true, matchStringBinaryReceiver, evalContains);
     // The small engine. `cel.re2` comes before it.
     for ([_]bool{ true, false }) |receiver_style| {
-        _ = try environment.addFallbackFunction("matches", receiver_style, matchStringBinaryReceiver, evalMatches, cel_regex.matches_precompile, .default);
+        _ = try environment.addRankedFunction("matches", receiver_style, matchStringBinaryReceiver, evalMatches, cel_regex.matches_precompile, .default);
     }
 
     _ = try environment.addDynamicFunction("base64.encode", false, matchBase64Encode, base64Encoder(std.base64.standard));

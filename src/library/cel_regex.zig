@@ -91,7 +91,7 @@ pub const re2_library = cel_env.Library{
 
 fn installRe2Library(environment: *cel_env.Env) !void {
     for ([_]bool{ true, false }) |receiver_style| {
-        _ = try environment.addFallbackFunction("matches", receiver_style, stdlib.matchStringBinaryReceiver, evalRe2Matches, re2_precompile, .engine);
+        _ = try environment.addRankedFunction("matches", receiver_style, stdlib.matchStringBinaryReceiver, evalRe2Matches, re2_precompile, .engine);
     }
 }
 
