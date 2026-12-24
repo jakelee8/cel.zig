@@ -5,6 +5,7 @@ const span = @import("span.zig");
 const token = @import("token.zig");
 const strings = @import("string_table.zig");
 const InlineList = @import("../util/inline_list.zig").InlineList;
+const repeated = @import("test_source.zig").repeated;
 
 pub const Error = std.mem.Allocator.Error ||
     std.fmt.ParseIntError ||
@@ -1291,15 +1292,6 @@ test "parse accepts expressions at exactly max nesting depth" {
     }
     var tree = try parse(std.testing.allocator, expr.items);
     tree.deinit();
-}
-
-fn repeated(open: []const u8, core: []const u8, close: []const u8, levels: usize) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(std.testing.allocator);
-    for (0..levels) |_| try out.appendSlice(std.testing.allocator, open);
-    try out.appendSlice(std.testing.allocator, core);
-    for (0..levels) |_| try out.appendSlice(std.testing.allocator, close);
-    return out.toOwnedSlice(std.testing.allocator);
 }
 
 test "parse rejects chains that are too tall for the stack" {

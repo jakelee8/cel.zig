@@ -50,11 +50,17 @@ pub const TypeMappings = struct {
         entry.value_ptr.* = replacement;
     }
 
-    /// Returns the end of the chain that starts at `ty`, and points each link
-    /// of the chain at it, so that the next walk takes one step.
-    pub fn resolve(self: *TypeMappings, allocator: std.mem.Allocator, ty: types.TypeRef) std.mem.Allocator.Error!types.TypeRef {
+    /// The end of the chain of mappings that starts at `ty`.
+    pub fn chainEnd(self: *const TypeMappings, ty: types.TypeRef) types.TypeRef {
         var end = ty;
         while (self.get(end)) |next| end = next;
+        return end;
+    }
+
+    /// `chainEnd`, which also points each link of the chain at it, so that the
+    /// next walk takes one step.
+    pub fn resolve(self: *TypeMappings, allocator: std.mem.Allocator, ty: types.TypeRef) std.mem.Allocator.Error!types.TypeRef {
+        const end = self.chainEnd(ty);
         var link = ty;
         while (link != end) {
             const next = self.get(link).?;
@@ -211,8 +217,7 @@ pub fn notReferencedIn(self: anytype, param: types.TypeRef, within: types.TypeRe
 
 /// A chain deeper than `room` counts as a reference: the binding is refused.
 fn notReferencedWithin(self: anytype, param: types.TypeRef, within: types.TypeRef, room: u32) bool {
-    var end = within;
-    while (self.type_mappings.get(end)) |next| end = next;
+    const end = self.type_mappings.chainEnd(within);
     if (param == end) return false;
     if (room == 0) return self.env.types.isDeclared(end);
 

@@ -7,6 +7,7 @@ const compiler_program = @import("../compiler/program.zig");
 const env = @import("../env/env.zig");
 const InlineList = @import("../util/inline_list.zig").InlineList;
 const parser = @import("../parse/parser.zig");
+const repeated = @import("../parse/test_source.zig").repeated;
 const resolve = @import("resolve.zig");
 const stdlib = @import("../library/stdlib.zig");
 const strings = @import("../parse/string_table.zig");
@@ -99,7 +100,7 @@ fn compileParsedMode(
     // compile, so that the shared type table does not keep them. `view`
     // borrows all else from `environment`.
     var overlay = environment.types.extend(analysis_allocator);
-    defer overlay.deinit();
+    errdefer overlay.deinit();
     overlay.bounded = true;
     var view = environment.*;
     view.types = &overlay;
@@ -159,8 +160,7 @@ fn compileParsedMode(
     const keeps_overlay = for (node_types) |ty| {
         if (@intFromEnum(ty) >= overlay.parent_len) break true;
     } else false;
-    const type_overlay = if (keeps_overlay) overlay else null;
-    if (keeps_overlay) overlay = environment.types.extend(analysis_allocator);
+    if (!keeps_overlay) overlay.deinit();
     return .{
         .env = environment,
         .ast = tree,
@@ -169,7 +169,7 @@ fn compileParsedMode(
         .operator_resolution = operator_resolutions,
         .result_type = result_type,
         .node_types = node_types,
-        .type_overlay = type_overlay,
+        .type_overlay = if (keeps_overlay) overlay else null,
     };
 }
 
@@ -472,25 +472,11 @@ const UncheckedCompiler = struct {
     }
 
     fn receiverTargetIsNamespace(self: *UncheckedCompiler, target: ast.Index, namespace: []const u8) bool {
-        const ident_id = self.extractSimpleIdent(target) orelse return false;
-        return std.mem.eql(u8, self.ast.strings.get(ident_id), namespace);
+        return check_macro.receiverTargetIsNamespace(self, target, namespace);
     }
 
-    fn extractSimpleIdent(self: *UncheckedCompiler, index: ast.Index) ?strings.StringTable.Id {
-        const node = self.ast.node(index);
-        const name_ref = switch (node.data) {
-            .ident => |name| name,
-            else => return null,
-        };
-        if (name_ref.absolute or name_ref.segments.len != 1) return null;
-        return self.ast.name_segments.items[name_ref.segments.start];
-    }
-
-    fn joinNameRef(self: *UncheckedCompiler, name_ref: ast.NameRef) parser.Error![]u8 {
-        var out = std.ArrayListUnmanaged(u8).empty;
-        defer out.deinit(self.allocator);
-        const joined = try self.joinNameRefInto(name_ref, &out, &.{});
-        return self.allocator.dupe(u8, joined);
+    pub fn extractSimpleIdent(self: *UncheckedCompiler, index: ast.Index) ?strings.StringTable.Id {
+        return resolve.extractSimpleIdent(self, index);
     }
 
     fn joinNameRefInto(
@@ -499,15 +485,7 @@ const UncheckedCompiler = struct {
         dynamic: *std.ArrayListUnmanaged(u8),
         fixed: []u8,
     ) parser.Error![]const u8 {
-        const needed = resolve.joinedNameRefLen(self.ast, name_ref);
-        const out = if (needed <= fixed.len)
-            fixed[0..needed]
-        else blk: {
-            try dynamic.resize(self.allocator, needed);
-            break :blk dynamic.items[0..needed];
-        };
-        resolve.writeJoinedNameRef(self.ast, name_ref, out);
-        return out;
+        return resolve.joinNameRefInto(parser.Error, self, name_ref, dynamic, fixed);
     }
 };
 
@@ -651,17 +629,9 @@ const Checker = struct {
                 if ((lhs_base == rhs_base and self.env.types.isSimpleComparable(lhs_base)) or lhs_spec == .dyn or rhs_spec == .dyn or lhs_base_spec == .dyn or rhs_base_spec == .dyn) {
                     break :blk self.env.types.builtins.bool_type;
                 }
-                const mark = self.type_mappings.mark();
-                if (try self.isAssignableType(lhs_base, rhs_base)) {
-                    const joined = try self.mostGeneral(lhs_base, rhs_base);
-                    if (self.env.types.isSimpleComparable(joined)) break :blk self.env.types.builtins.bool_type;
+                if (try self.joinMatching(lhs_base, rhs_base, types.TypeProvider.isSimpleComparable) != null) {
+                    break :blk self.env.types.builtins.bool_type;
                 }
-                self.type_mappings.rollback(mark);
-                if (try self.isAssignableType(rhs_base, lhs_base)) {
-                    const joined = try self.mostGeneral(rhs_base, lhs_base);
-                    if (self.env.types.isSimpleComparable(joined)) break :blk self.env.types.builtins.bool_type;
-                }
-                self.type_mappings.rollback(mark);
                 if (lhs_base_spec == .type_param or rhs_base_spec == .type_param) break :blk self.env.types.builtins.bool_type;
                 if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved| break :blk resolved;
                 break :blk Error.InvalidBinaryOperand;
@@ -669,7 +639,7 @@ const Checker = struct {
             .add => blk: {
                 if (lhs_base == rhs_base and self.env.types.isNumeric(lhs_base)) break :blk lhs_base;
                 if (lhs == rhs and (lhs_spec == .string or lhs_spec == .bytes or lhs_spec == .list)) break :blk lhs;
-                if (try self.joinNumericTypes(lhs_base, rhs_base)) |joined| break :blk joined;
+                if (try self.joinMatching(lhs_base, rhs_base, types.TypeProvider.isNumeric)) |joined| break :blk joined;
                 if (lhs_base_spec == .type_param or rhs_base_spec == .type_param) break :blk self.env.types.builtins.dyn_type;
                 switch (lhs_spec) {
                     .list => |lhs_elem| switch (rhs_spec) {
@@ -695,7 +665,7 @@ const Checker = struct {
                     if (lhs_base == self.env.types.builtins.duration_type and rhs_base == self.env.types.builtins.duration_type) break :blk lhs_base;
                 }
                 if (lhs_base == rhs_base and self.env.types.isNumeric(lhs_base)) break :blk lhs_base;
-                if (try self.joinNumericTypes(lhs_base, rhs_base)) |joined| break :blk joined;
+                if (try self.joinMatching(lhs_base, rhs_base, types.TypeProvider.isNumeric)) |joined| break :blk joined;
                 if (lhs_base_spec == .type_param or rhs_base_spec == .type_param) break :blk self.env.types.builtins.dyn_type;
                 if (lhs_spec == .dyn or rhs_spec == .dyn or lhs_base_spec == .dyn or rhs_base_spec == .dyn) break :blk self.env.types.builtins.dyn_type;
                 if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved| break :blk resolved;
@@ -723,18 +693,23 @@ const Checker = struct {
         };
     }
 
-    /// The numeric type that both operands of an arithmetic operator fit, if
+    /// The type that `accepts` and that both operands of an operator fit, if
     /// there is one. A failed match leaves no type mapping.
-    fn joinNumericTypes(self: *Checker, lhs: types.TypeRef, rhs: types.TypeRef) Error!?types.TypeRef {
+    fn joinMatching(
+        self: *Checker,
+        lhs: types.TypeRef,
+        rhs: types.TypeRef,
+        comptime accepts: fn (*const types.TypeProvider, types.TypeRef) bool,
+    ) Error!?types.TypeRef {
         const mark = self.type_mappings.mark();
         if (try self.isAssignableType(lhs, rhs)) {
             const joined = try self.mostGeneral(lhs, rhs);
-            if (self.env.types.isNumeric(joined)) return joined;
+            if (accepts(self.env.types, joined)) return joined;
         }
         self.type_mappings.rollback(mark);
         if (try self.isAssignableType(rhs, lhs)) {
             const joined = try self.mostGeneral(rhs, lhs);
-            if (self.env.types.isNumeric(joined)) return joined;
+            if (accepts(self.env.types, joined)) return joined;
         }
         self.type_mappings.rollback(mark);
         return null;
@@ -825,7 +800,7 @@ const Checker = struct {
     /// The type of a select that names a declaration as a whole.
     pub fn qualifiedSelectType(self: *Checker, index: ast.Index, select: ast.Select) Error!?types.TypeRef {
         if (select.optional or self.qualifiedExprShadowedByLocal(index)) return null;
-        return self.lookupQualifiedExpr(index);
+        return resolve.lookupQualifiedExpr(Error, self, index);
     }
 
     pub fn selectType(self: *Checker, target_ty: types.TypeRef, select: ast.Select) Error!types.TypeRef {
@@ -880,17 +855,7 @@ const Checker = struct {
         }
         if (self.env.enum_mode == .strong) {
             if (try self.env.lookupEnumScoped(self.allocator, joined_name, call.name.absolute)) |enum_decl| {
-                if (call.args.len != 1) return Error.InvalidCall;
-                const arg_ty = try self.check(self.ast.expr_ranges.items[call.args.start]);
-                const arg_spec = self.env.types.spec(arg_ty);
-                if (arg_ty != self.env.types.builtins.int_type and
-                    arg_ty != self.env.types.builtins.string_type and
-                    arg_spec != .dyn)
-                {
-                    return Error.InvalidCall;
-                }
-                self.resolutions[@intFromEnum(index)] = .{ .enum_ctor = enum_decl.ty };
-                return enum_decl.ty;
+                return self.checkEnumCtor(index, call.args, enum_decl.ty);
             }
         }
 
@@ -898,6 +863,20 @@ const Checker = struct {
         defer args.deinit();
         try self.checkArgs(call.args, &args);
         return try self.resolveFunction(index, joined_name, call.name.absolute, false, args.items()) orelse Error.InvalidCall;
+    }
+
+    /// A call of a strong enum's name converts its argument to the enum.
+    fn checkEnumCtor(self: *Checker, index: ast.Index, args: ast.Range, enum_ty: types.TypeRef) Error!types.TypeRef {
+        if (args.len != 1) return Error.InvalidCall;
+        const arg_ty = try self.check(self.ast.expr_ranges.items[args.start]);
+        if (arg_ty != self.env.types.builtins.int_type and
+            arg_ty != self.env.types.builtins.string_type and
+            self.env.types.spec(arg_ty) != .dyn)
+        {
+            return Error.InvalidCall;
+        }
+        self.resolutions[@intFromEnum(index)] = .{ .enum_ctor = enum_ty };
+        return enum_ty;
     }
 
     fn checkArgs(self: *Checker, range: ast.Range, out: *InlineList(types.TypeRef, 8)) Error!void {
@@ -990,17 +969,7 @@ const Checker = struct {
                 defer self.allocator.free(qualified.text);
                 if (self.env.enum_mode == .strong) {
                     if (try self.env.lookupEnumScoped(self.allocator, qualified.text, qualified.absolute)) |enum_decl| {
-                        if (call.args.len != 1) return Error.InvalidCall;
-                        const arg_ty = try self.check(self.ast.expr_ranges.items[call.args.start]);
-                        const arg_spec = self.env.types.spec(arg_ty);
-                        if (arg_ty != self.env.types.builtins.int_type and
-                            arg_ty != self.env.types.builtins.string_type and
-                            arg_spec != .dyn)
-                        {
-                            return Error.InvalidCall;
-                        }
-                        self.resolutions[@intFromEnum(index)] = .{ .enum_ctor = enum_decl.ty };
-                        return enum_decl.ty;
+                        return self.checkEnumCtor(index, call.args, enum_decl.ty);
                     }
                 }
                 try self.checkArgs(call.args, &args);
@@ -1214,14 +1183,7 @@ const Checker = struct {
     }
 
     pub fn extractSimpleIdent(self: *Checker, index: ast.Index) ?strings.StringTable.Id {
-        const node = self.ast.node(index);
-        return switch (node.data) {
-            .ident => |name_ref| blk: {
-                if (name_ref.absolute or name_ref.segments.len != 1) break :blk null;
-                break :blk self.ast.name_segments.items[name_ref.segments.start];
-            },
-            else => null,
-        };
+        return resolve.extractSimpleIdent(self, index);
     }
 
     fn nameRefText(self: *Checker, name_ref: ast.NameRef) ?[]const u8 {
@@ -1231,62 +1193,8 @@ const Checker = struct {
         return self.ast.strings.get(id);
     }
 
-    fn lookupQualifiedExpr(self: *Checker, index: ast.Index) Error!?types.TypeRef {
-        const qualified = try self.joinQualifiedExpr(index);
-        defer if (qualified) |name| self.allocator.free(name.text);
-        const name = qualified orelse return null;
-        if (try self.env.lookupVarScoped(self.allocator, name.text, name.absolute)) |resolved| {
-            return resolved;
-        }
-        if (try self.env.lookupConstScoped(self.allocator, name.text, name.absolute)) |constant| {
-            return constant.ty;
-        }
-        if (types.isBuiltinTypeDenotation(name.text)) {
-            return self.env.types.builtins.type_type;
-        }
-        if (try self.env.lookupMessageScoped(self.allocator, name.text, name.absolute)) |_| {
-            return self.env.types.builtins.type_type;
-        }
-        return null;
-    }
-
-    fn joinQualifiedExpr(self: *Checker, index: ast.Index) Error!?QualifiedName {
-        return resolve.joinQualifiedExpr(Error, self, index);
-    }
-
-    fn appendQualifiedExpr(
-        self: *Checker,
-        index: ast.Index,
-        buffer: *std.ArrayListUnmanaged(u8),
-        absolute: *bool,
-    ) Error!bool {
-        switch (self.ast.node(index).data) {
-            .ident => |name_ref| {
-                absolute.* = name_ref.absolute;
-                for (0..name_ref.segments.len) |i| {
-                    if (buffer.items.len > 0) try buffer.append(self.allocator, '.');
-                    const id = self.ast.name_segments.items[name_ref.segments.start + i];
-                    try buffer.appendSlice(self.allocator, self.ast.strings.get(id));
-                }
-                return true;
-            },
-            .select => |select| {
-                if (select.optional) return false;
-                if (!try self.appendQualifiedExpr(select.target, buffer, absolute)) return false;
-                try buffer.append(self.allocator, '.');
-                try buffer.appendSlice(self.allocator, self.ast.strings.get(select.field));
-                return true;
-            },
-            else => return false,
-        }
-    }
-
     fn joinQualifiedCallName(self: *Checker, target: ast.Index, field: strings.StringTable.Id) Error!?QualifiedName {
         return resolve.joinQualifiedCallName(Error, self, target, field);
-    }
-
-    fn joinNameRef(self: *Checker, name_ref: ast.NameRef) Error![]u8 {
-        return resolve.joinNameRef(Error, self, name_ref);
     }
 
     fn joinNameRefInto(
@@ -1300,10 +1208,6 @@ const Checker = struct {
 
     fn qualifiedExprShadowedByLocal(self: *Checker, index: ast.Index) bool {
         return resolve.qualifiedExprShadowedByLocal(self, index);
-    }
-
-    fn isLocalBinding(self: *Checker, id: strings.StringTable.Id) bool {
-        return resolve.isLocalBinding(self, id);
     }
 };
 
@@ -1803,38 +1707,32 @@ test "checker checks each node of nested has and receiver calls once" {
     _ = try environment.addDynamicFunction("counted", false, countedMatch, unusedImpl);
 
     const levels = 80;
-    const nests = [_]struct { open: []const u8, core: []const u8, close: []const u8 }{
-        .{ .open = "has({'a': counted(", .core = "true", .close = ")}.a)" },
-        .{ .open = "has([counted(", .core = "true", .close = ")][0])" },
-        .{ .open = "s.contains(counted(", .core = "true", .close = ") ? 'a' : 'b')" },
+    const nests = [_][3][]const u8{
+        .{ "has({'a': counted(", "true", ")}.a)" },
+        .{ "has([counted(", "true", ")][0])" },
+        .{ "s.contains(counted(", "true", ") ? 'a' : 'b')" },
     };
     for (nests) |nest| {
-        var source: std.ArrayListUnmanaged(u8) = .empty;
-        defer source.deinit(std.testing.allocator);
-        for (0..levels) |_| try source.appendSlice(std.testing.allocator, nest.open);
-        try source.appendSlice(std.testing.allocator, nest.core);
-        for (0..levels) |_| try source.appendSlice(std.testing.allocator, nest.close);
+        const source = try repeated(nest[0], nest[1], nest[2], levels);
+        defer std.testing.allocator.free(source);
 
         counted_matches = 0;
-        var program = try compile(std.testing.allocator, &environment, source.items);
+        var program = try compile(std.testing.allocator, &environment, source);
         defer program.deinit();
         try std.testing.expectEqual(levels, counted_matches);
     }
 
     // The expressions that the doubled checks made exponential.
-    const triggers = [_]struct { open: []const u8, core: []const u8, close: []const u8 }{
-        .{ .open = "has({'a': ", .core = "true", .close = "}.a)" },
-        .{ .open = "s.contains(", .core = "true", .close = " ? 'a' : 'b')" },
+    const triggers = [_][3][]const u8{
+        .{ "has({'a': ", "true", "}.a)" },
+        .{ "s.contains(", "true", " ? 'a' : 'b')" },
     };
     for (triggers) |trigger| {
-        var source: std.ArrayListUnmanaged(u8) = .empty;
-        defer source.deinit(std.testing.allocator);
-        for (0..100) |_| try source.appendSlice(std.testing.allocator, trigger.open);
-        try source.appendSlice(std.testing.allocator, trigger.core);
-        for (0..100) |_| try source.appendSlice(std.testing.allocator, trigger.close);
+        const source = try repeated(trigger[0], trigger[1], trigger[2], 100);
+        defer std.testing.allocator.free(source);
 
         const start = nanoseconds();
-        var program = try compile(std.testing.allocator, &environment, source.items);
+        var program = try compile(std.testing.allocator, &environment, source);
         defer program.deinit();
         try std.testing.expect(nanoseconds() - start < std.time.ns_per_s);
     }
