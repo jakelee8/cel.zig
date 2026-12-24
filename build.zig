@@ -147,6 +147,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&b.addRunArtifact(fuzz_tests).step);
     test_step.dependOn(&b.addRunArtifact(perf_regression_tests).step);
+    if (!freestanding) addRegexPrograms(b, target, test_step);
 
     addConformanceStep(b, target, optimize, cel_mod);
 
@@ -187,6 +188,50 @@ pub fn build(b: *std.Build) void {
 
     const custom_lib_example_step = b.step("example-custom-library", "Run custom library example");
     custom_lib_example_step.dependOn(&b.addRunArtifact(custom_lib_example_exe).step);
+}
+
+/// Runs `test/regex_program.zig` in each build of the regex engines, and checks
+/// that a build holds the sources of `cel.re2` and its tables only when it uses
+/// them.
+fn addRegexPrograms(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *std.Build.Step) void {
+    for ([_]struct { name: []const u8, re2: bool, unicode: bool }{
+        .{ .name = "regex-small", .re2 = false, .unicode = true },
+        .{ .name = "regex-re2", .re2 = true, .unicode = true },
+        .{ .name = "regex-re2-no-unicode", .re2 = true, .unicode = false },
+    }) |build_of| {
+        const config = b.addOptions();
+        config.addOption(bool, "re2", build_of.re2);
+        config.addOption(bool, "unicode", build_of.unicode);
+        const program = b.addExecutable(.{
+            .name = build_of.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/regex_program.zig"),
+                .target = target,
+                .optimize = .Debug,
+                .link_libc = true,
+            }),
+        });
+        program.root_module.addOptions("config", config);
+        // A module of its own, so that the root file of each build sets the
+        // options of the library.
+        program.root_module.addImport("cel", b.createModule(.{
+            .root_source_file = b.path("src/cel.zig"),
+            .target = target,
+            .optimize = .Debug,
+            .link_libc = true,
+        }));
+        test_step.dependOn(&b.addRunArtifact(program).step);
+
+        for ([_]struct { symbols: []const u8, present: bool }{
+            .{ .symbols = "library.re2.", .present = build_of.re2 },
+            .{ .symbols = "library.re2.unicode_tables", .present = build_of.re2 and build_of.unicode },
+        }) |expected| {
+            const script = if (expected.present) "grep -qF \"$1\" \"$2\"" else "! grep -qF \"$1\" \"$2\"";
+            const search = b.addSystemCommand(&.{ "sh", "-c", script, "sh", expected.symbols });
+            search.addArtifactArg(program);
+            test_step.dependOn(&search.step);
+        }
+    }
 }
 
 /// Adds `test-conformance`, which needs git, Go and protoc: it fetches the

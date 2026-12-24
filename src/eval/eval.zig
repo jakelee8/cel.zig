@@ -4171,6 +4171,7 @@ const library_calls = [_][]const u8{
     // maps
     "{'a': ['x'], 'b': ['y']}.merge({'a': ['z'], 'c': ['w']})",
     // regex
+    "['abab'.matches('a(b)'), matches('abab', 'ab'), 'abab'.matches('(?i)' + 'AB'), matches('abab', '^' + 'a')]",
     "['abab'.find('ab'), 'abab'.findAll('ab'), 'abab'.findAll('ab', 1), regex.extract('abab', 'ab')]",
     "[regex.extractAll('abab', 'ab'), regex.replace('abab', 'ab', 'c'), regex.replaceN('abab', 'ab', 'c', 1)]",
     // json, hash, jsonpatch
@@ -4262,6 +4263,8 @@ test "every allocation failure in each library function is returned and leaves n
         missing = true;
     }
     for (environment.dynamic_functions.items, 0..) |function, i| {
+        // `cel.re2` comes before these, and cel_regex.zig calls them.
+        if (function.rank == .default) continue;
         if (called.contains(.{ true, @intCast(i) })) continue;
         std.debug.print("no call of {s}\n", .{function.name});
         missing = true;

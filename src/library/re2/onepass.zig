@@ -1,3 +1,5 @@
+// Changed for cel.zig, see CHANGES.md: the analysis gives up when its tables
+// pass the limit on class ranges.
 //! "One-pass" regular-expression analysis, porting Go's `regexp/onepass.go`.
 //!
 //! Some (always *anchored*) regexps can be analyzed to prove that at every
@@ -11,6 +13,7 @@ const std = @import("std");
 const prog = @import("prog.zig");
 const ast = @import("ast.zig");
 const unicode = @import("unicode.zig");
+const max_class_ranges = @import("parse.zig").max_class_ranges;
 
 const InstOp = prog.InstOp;
 const Prog = prog.Prog;
@@ -204,6 +207,11 @@ const Builder = struct {
     inst_queue: *Queue,
     visit_queue: *Queue,
     one_pass_runes: [][]const u21,
+    /// Ranges that the dispatch tables may still hold. Each instruction copies
+    /// the ranges that follow it, so a large class before many instructions
+    /// would multiply. At 0 the program is not one-pass, and another engine
+    /// gives the same result.
+    ranges_left: usize = max_class_ranges,
 
     fn foldExpand(b: *Builder, r0: u21) ![]const u21 {
         var list: std.ArrayList(u21) = .empty;
@@ -224,9 +232,11 @@ const Builder = struct {
         for (nx) |*x| x.* = out;
         b.one_pass_runes[pc] = runes;
         b.p.insts[pc].next = nx;
+        b.ranges_left -|= n;
     }
 
     fn check(b: *Builder, pc: u32, m: []bool) error{OutOfMemory}!bool {
+        if (b.ranges_left == 0) return false;
         if (b.visit_queue.contains(pc)) return true;
         b.visit_queue.insert(pc);
         const inst = &b.p.insts[pc];
@@ -252,6 +262,7 @@ const Builder = struct {
                 const mr = try mergeRuneSets(b.al, b.one_pass_runes[inst.out], b.one_pass_runes[inst.arg], inst.out, inst.arg);
                 b.one_pass_runes[pc] = mr.merged;
                 inst.next = mr.next;
+                b.ranges_left -|= mr.next.len;
                 if (mr.next.len > 0 and mr.next[0] == merge_failed) return false;
                 return ok;
             },

@@ -1,3 +1,5 @@
+// Changed for cel.zig, see CHANGES.md: searches go through `testing.zig`, and
+// the tests of splitting are gone.
 //! Sharing one `Scratch` between interleaved searches: nested
 //! `matchesScratch` loops (same and different regexps, any capture count),
 //! and `*Scratch` calls inside a loop. Every test runs under
@@ -5,22 +7,23 @@
 //! shared buffer fails it.
 const std = @import("std");
 const regex = @import("regexp.zig");
+const testing = @import("testing.zig");
 
 const ta = std.testing.allocator;
 
-/// Every match of `re` in `input`, via the allocating API.
+/// Every match of `re` in `input`, on a scratch of its own.
 fn allMatches(re: *const regex.Regexp, input: []const u8) ![][]i64 {
-    return (try re.findAllSubmatchIndex(ta, input, -1)) orelse try ta.alloc([]i64, 0);
+    return (try testing.findAllSubmatchIndex(re, ta, input, -1)) orelse try ta.alloc([]i64, 0);
 }
 
 /// Runs `inner` to exhaustion on `scratch` once per match of `outer`,
-/// checking both against the allocating API, and that each outer slice is
+/// checking both against `allMatches`, and that each outer slice is
 /// still intact after the inner loop ran.
 fn checkNested(scratch: *regex.Scratch, outer: *const regex.Regexp, inner: *const regex.Regexp, input: []const u8) !void {
     const want_outer = try allMatches(outer, input);
-    defer regex.Regexp.freeAllSubmatchIndex(ta, want_outer);
+    defer testing.freeAllSubmatchIndex(ta, want_outer);
     const want_inner = try allMatches(inner, input);
-    defer regex.Regexp.freeAllSubmatchIndex(ta, want_inner);
+    defer testing.freeAllSubmatchIndex(ta, want_inner);
 
     var it = try outer.matchesScratch(scratch, input, -1);
     defer it.deinit();
@@ -102,7 +105,7 @@ test "scratch searches inside a matchesScratch loop leave the iterator intact" {
     defer scratch.deinit();
     const input = "me@example you@test them@there";
     const want = try allMatches(&re, input);
-    defer regex.Regexp.freeAllSubmatchIndex(ta, want);
+    defer testing.freeAllSubmatchIndex(ta, want);
 
     var it = try re.matchesScratch(&scratch, input, -1);
     defer it.deinit();
@@ -185,55 +188,5 @@ test "a matchesScratch loop run to exhaustion without deinit returns its buffer"
     var early = try re.matchesScratch(&scratch, "ab ab ab", -1);
     _ = (try early.next()).?;
     early.deinit();
-    try std.testing.expectEqual(@as(usize, 1), scratch.iter_bufs.items.len);
-}
-
-/// Nested splits (lines, then fields), counting the fields' bytes.
-fn nestedSplits(lines: *const regex.Regexp, fields: *const regex.Regexp, scratch: *regex.Scratch) !usize {
-    var total: usize = 0;
-    var outer = try lines.splitIteratorScratch(scratch, "a,bb\nccc,d\ne", -1);
-    defer outer.deinit();
-    while (try outer.next()) |line| {
-        var inner = try fields.splitIteratorScratch(scratch, line, -1);
-        defer inner.deinit();
-        while (try inner.next()) |field| total += field.len;
-    }
-    return total;
-}
-
-test "nested splitIteratorScratch allocates nothing once warm" {
-    var lines = try regex.compile(ta, "\n");
-    defer lines.deinit();
-    var fields = try regex.compile(ta, "(,)|(;)");
-    defer fields.deinit();
-    var scratch = regex.Scratch.init(ta);
-    defer scratch.deinit();
-    try std.testing.expectEqual(@as(usize, 8), try nestedSplits(&lines, &fields, &scratch));
-    var failing = std.testing.FailingAllocator.init(ta, .{ .fail_index = 0 });
-    scratch.allocator = failing.allocator();
-    defer scratch.allocator = ta;
-    try std.testing.expectEqual(@as(usize, 8), try nestedSplits(&lines, &fields, &scratch));
-    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
-}
-
-test "splitIteratorScratch returns its buffer on exhaustion and on deinit" {
-    var re = try regex.compile(ta, ",");
-    defer re.deinit();
-    var scratch = regex.Scratch.init(ta);
-    defer scratch.deinit();
-    // Run to completion without `deinit`: all pieces, stopped by the limit,
-    // and the empty input.
-    const Case = struct { s: []const u8, n: i64, pieces: usize };
-    for ([_]Case{ .{ .s = "a,b,c", .n = -1, .pieces = 3 }, .{ .s = "a,b,c", .n = 2, .pieces = 2 }, .{ .s = "", .n = -1, .pieces = 1 } }) |c| {
-        var it = try re.splitIteratorScratch(&scratch, c.s, c.n);
-        var k: usize = 0;
-        while (try it.next()) |_| k += 1;
-        try std.testing.expectEqual(c.pieces, k);
-        try std.testing.expect(!scratch.iter_bufs.items[0].in_use);
-    }
-    var early = try re.splitIteratorScratch(&scratch, "a,b,c", -1);
-    try std.testing.expectEqualStrings("a", (try early.next()).?);
-    early.deinit();
-    try std.testing.expect(!scratch.iter_bufs.items[0].in_use);
     try std.testing.expectEqual(@as(usize, 1), scratch.iter_bufs.items.len);
 }

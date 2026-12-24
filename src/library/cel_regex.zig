@@ -1,10 +1,15 @@
-//! The `matches` builtin and the regex extension library. `regex_engine.zig`
-//! holds the syntax and the matcher.
+//! The `matches` builtin, the `cel.re2` library and the regex extension
+//! library. Two engines serve `matches`: `regex_engine.zig`, the small one of
+//! the standard library, and `re2/`, which `cel.re2` adds. Only the functions
+//! of the two libraries refer to `re2/`, so a program that names neither holds
+//! none of it.
 
 const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const value_mod = @import("../env/value.zig");
 const engine = @import("regex_engine.zig");
+const re2 = @import("re2/regexp.zig");
+const stdlib = @import("stdlib.zig");
 const alloc_check = @import("../util/alloc_check.zig");
 const cpu_time = @import("../util/cpu_time.zig");
 const limits = @import("../eval/limits.zig");
@@ -84,6 +89,70 @@ pub const matches_precompile = cel_env.Precompile{
     .destroy = destroyMatchesPattern,
 };
 
+// ---------------------------------------------------------------------------
+// The `cel.re2` library
+// ---------------------------------------------------------------------------
+
+pub const re2_library = cel_env.Library{
+    .name = "cel.lib.ext.re2",
+    .install = installRe2Library,
+};
+
+fn installRe2Library(environment: *cel_env.Env) !void {
+    for ([_]bool{ true, false }) |receiver_style| {
+        _ = try environment.addFallbackFunction("matches", receiver_style, stdlib.matchStringBinaryReceiver, evalRe2Matches, re2_precompile, .engine);
+    }
+}
+
+const re2_precompile = cel_env.Precompile{
+    .prepare = prepareRe2,
+    .eval = evalRe2Prepared,
+    .destroy = destroyRe2,
+};
+
+fn compileRe2(allocator: std.mem.Allocator, pattern: []const u8) Error!re2.Regexp {
+    return re2.compile(allocator, pattern) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidPattern,
+    };
+}
+
+/// The scratch is on the allocator of the function, which carries the limits
+/// that the searches charge.
+fn re2Matches(allocator: std.mem.Allocator, regexp: *const re2.Regexp, text: []const u8) cel_env.EvalError!value_mod.Value {
+    var scratch = re2.Scratch.init(allocator);
+    defer scratch.deinit();
+    return .{ .bool = try regexp.matchScratch(&scratch, text) };
+}
+
+fn evalRe2Matches(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
+    if (args.len != 2 or args[0] != .string or args[1] != .string) return value_mod.RuntimeError.TypeMismatch;
+    var regexp = compileRe2(allocator, args[1].string) catch |err| return evalError(err);
+    defer regexp.deinit();
+    return re2Matches(allocator, &regexp, args[0].string);
+}
+
+fn prepareRe2(allocator: std.mem.Allocator, args: []const ?value_mod.Value) anyerror!*anyopaque {
+    if (args.len != 2) return error.Skip;
+    const pattern = args[1] orelse return error.Skip;
+    if (pattern != .string) return error.Skip;
+    const regexp = try allocator.create(re2.Regexp);
+    errdefer allocator.destroy(regexp);
+    regexp.* = try compileRe2(allocator, pattern.string);
+    return regexp;
+}
+
+fn evalRe2Prepared(allocator: std.mem.Allocator, ctx: *anyopaque, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
+    if (args.len != 2 or args[0] != .string) return value_mod.RuntimeError.TypeMismatch;
+    return re2Matches(allocator, @ptrCast(@alignCast(ctx)), args[0].string);
+}
+
+fn destroyRe2(allocator: std.mem.Allocator, ctx: *anyopaque) void {
+    const regexp: *re2.Regexp = @ptrCast(@alignCast(ctx));
+    regexp.deinit();
+    allocator.destroy(regexp);
+}
+
 /// The program of a function that returns match spans. A quantifier that
 /// prefers the shorter match has no meaning under longest match.
 fn compileLongest(allocator: std.mem.Allocator, pattern_text: []const u8) Error!Program {
@@ -145,6 +214,9 @@ fn installRegexLibrary(environment: *cel_env.Env) !void {
     const int = t.int_type;
     const list_str = try environment.types.listOf(str);
 
+    // The functions need captures and leftmost-first matches, so all patterns
+    // of the environment go to this engine.
+    try environment.addLibrary(re2_library);
     _ = try environment.addFunction("find", true, &.{ str, str }, str, evalFind);
     _ = try environment.addFunction("findAll", true, &.{ str, str }, list_str, evalFindAllMatches);
     _ = try environment.addFunction("findAll", true, &.{ str, str, int }, list_str, evalFindAllLimit);
@@ -528,6 +600,8 @@ test "find helpers reject invalid patterns" {
 
 test {
     _ = @import("regex_table_test.zig");
+    _ = @import("re2/root.zig");
+    _ = @import("re2_test.zig");
 }
 
 fn repeated(comptime unit: []const u8, comptime count: usize) *const [unit.len * count]u8 {

@@ -1,3 +1,4 @@
+// Changed for cel.zig, see CHANGES.md: the package-level `match` is gone.
 //! zoptia0regex — a faithful Zig port of Go's `regexp` package (RE2 design).
 //!
 //! Pipeline: parse → simplify → compile (→ one-pass program when the regexp
@@ -25,8 +26,6 @@ pub const compileDiagnostic = regexp.compileDiagnostic;
 pub const compilePOSIXDiagnostic = regexp.compilePOSIXDiagnostic;
 pub const mustCompile = regexp.mustCompile;
 pub const mustCompilePOSIX = regexp.mustCompilePOSIX;
-/// Go's package-level `regexp.MatchString`: compile, match once, free.
-pub const match = regexp.match;
 pub const quoteMeta = regexp.quoteMeta;
 /// Go's `syntax.ErrorCode` text for a `ParseError`.
 pub const errorString = regexp.errorString;

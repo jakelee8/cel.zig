@@ -1,21 +1,24 @@
+// Changed for cel.zig, see CHANGES.md: searches go through `testing.zig`, and
+// the tests of replacement and splitting are gone.
 //! Behaviour tests for the public API, checking match results against the
 //! semantics of Go's `regexp` package.
 
 const std = @import("std");
 const regex = @import("regexp.zig");
+const testing = @import("testing.zig");
 
 const ta = std.testing.allocator;
 
 fn expectMatch(pattern: []const u8, input: []const u8, want: bool) !void {
     var re = try regex.compile(ta, pattern);
     defer re.deinit();
-    try std.testing.expectEqual(want, try re.match(ta, input));
+    try std.testing.expectEqual(want, try testing.match(re, ta, input));
 }
 
 fn expectFind(pattern: []const u8, input: []const u8, want: ?[]const u8) !void {
     var re = try regex.compile(ta, pattern);
     defer re.deinit();
-    const got = try re.find(ta, input);
+    const got = try testing.find(re, ta, input);
     if (want) |wstr| {
         try std.testing.expect(got != null);
         try std.testing.expectEqualStrings(wstr, got.?);
@@ -76,7 +79,7 @@ test "case insensitive" {
 test "submatches" {
     var re = try regex.compile(ta, "(\\w+)@(\\w+)");
     defer re.deinit();
-    const subs = (try re.findSubmatch(ta, "contact me@example here")).?;
+    const subs = (try testing.findSubmatch(re, ta, "contact me@example here")).?;
     defer ta.free(subs);
     try std.testing.expectEqualStrings("me@example", subs[0].?);
     try std.testing.expectEqualStrings("me", subs[1].?);
@@ -94,67 +97,12 @@ test "named groups and index" {
 test "find all" {
     var re = try regex.compile(ta, "\\d+");
     defer re.deinit();
-    const all = (try re.findAll(ta, "a1b22c333", -1)).?;
+    const all = (try testing.findAll(re, ta, "a1b22c333", -1)).?;
     defer ta.free(all);
     try std.testing.expectEqual(@as(usize, 3), all.len);
     try std.testing.expectEqualStrings("1", all[0]);
     try std.testing.expectEqualStrings("22", all[1]);
     try std.testing.expectEqualStrings("333", all[2]);
-}
-
-test "replace all with expansion" {
-    var re = try regex.compile(ta, "(\\w+)@(\\w+)");
-    defer re.deinit();
-    const out = try re.replaceAll(ta, "me@here you@there", "$2.$1");
-    defer ta.free(out);
-    try std.testing.expectEqualStrings("here.me there.you", out);
-}
-
-test "replace literal" {
-    var re = try regex.compile(ta, "\\s+");
-    defer re.deinit();
-    const out = try re.replaceAllLiteral(ta, "a  b   c", "-");
-    defer ta.free(out);
-    try std.testing.expectEqualStrings("a-b-c", out);
-}
-
-test "split" {
-    var re = try regex.compile(ta, ",");
-    defer re.deinit();
-    const parts = (try re.split(ta, "a,b,c", -1)).?;
-    defer ta.free(parts);
-    try std.testing.expectEqual(@as(usize, 3), parts.len);
-    try std.testing.expectEqualStrings("a", parts[0]);
-    try std.testing.expectEqualStrings("c", parts[2]);
-}
-
-test "splitIterator: Go 1.28's splitTests" {
-    // The empty-match and limit rows of splitTests in Go 1.28's
-    // src/regexp/all_test.go.
-    const Row = struct { s: []const u8, r: []const u8, n: i64, out: []const []const u8 };
-    const rows = [_]Row{
-        .{ .s = "", .r = ".*", .n = -1, .out = &.{""} },
-        .{ .s = "", .r = "", .n = -1, .out = &.{} },
-        .{ .s = "", .r = "", .n = 2, .out = &.{} },
-        .{ .s = "foobar", .r = "", .n = -1, .out = &.{ "f", "o", "o", "b", "a", "r" } },
-        .{ .s = "foobar", .r = "", .n = 3, .out = &.{ "f", "o", "obar" } },
-        .{ .s = "abc", .r = "x*", .n = 2, .out = &.{ "a", "bc" } },
-        .{ .s = "abaabaccadaaae", .r = "a*", .n = 5, .out = &.{ "", "b", "b", "c", "cadaaae" } },
-        .{ .s = ":x:y:z:", .r = ":", .n = -1, .out = &.{ "", "x", "y", "z", "" } },
-    };
-    for (rows) |row| {
-        var re = try regex.compile(ta, row.r);
-        defer re.deinit();
-        var it = try re.splitIterator(ta, row.s, row.n);
-        defer it.deinit();
-        for (row.out) |want| try std.testing.expectEqualStrings(want, (try it.next()).?);
-        try std.testing.expect((try it.next()) == null);
-        try std.testing.expect((try it.next()) == null); // stays exhausted
-
-        const parts = (try re.split(ta, row.s, row.n)).?;
-        defer ta.free(parts);
-        try std.testing.expectEqual(row.out.len, parts.len);
-    }
 }
 
 test "word boundary" {
@@ -177,7 +125,9 @@ test "matches iterator: limits, empty-match rule, reuse" {
     var re = try regex.compile(ta, "a*");
     defer re.deinit();
     // Same sequence Go's FindAllStringIndex("baaab", -1) yields: [0,0] [1,4] [5,5].
-    var it = try re.matches(ta, "baaab", -1);
+    var scratch = regex.Scratch.init(ta);
+    defer scratch.deinit();
+    var it = try re.matchesScratch(&scratch, "baaab", -1);
     defer it.deinit();
     const want = [_][2]i64{ .{ 0, 0 }, .{ 1, 4 }, .{ 5, 5 } };
     for (want) |w| {
@@ -189,19 +139,19 @@ test "matches iterator: limits, empty-match rule, reuse" {
     try std.testing.expect((try it.next()) == null); // stays exhausted
 
     // n limits the count; n == 0 yields nothing.
-    var two = try re.matches(ta, "baaab", 2);
+    var two = try re.matchesScratch(&scratch, "baaab", 2);
     defer two.deinit();
     _ = (try two.next()).?;
     _ = (try two.next()).?;
     try std.testing.expect((try two.next()) == null);
-    var none = try re.matches(ta, "baaab", 0);
+    var none = try re.matchesScratch(&scratch, "baaab", 0);
     defer none.deinit();
     try std.testing.expect((try none.next()) == null);
 
     // Submatch slots are padded to 2*(numSubexp+1) and reused between calls.
     var grp = try regex.compile(ta, "(a)|(b)");
     defer grp.deinit();
-    var git = try grp.matches(ta, "ab", -1);
+    var git = try grp.matchesScratch(&scratch, "ab", -1);
     defer git.deinit();
     const m1 = (try git.next()).?;
     try std.testing.expectEqual(@as(usize, 6), m1.len);
@@ -215,7 +165,7 @@ test "posix longest" {
     var re = try regex.compilePOSIX(ta, "a|ab");
     defer re.deinit();
     // POSIX leftmost-longest prefers "ab" over "a".
-    const got = (try re.find(ta, "ab")).?;
+    const got = (try testing.find(re, ta, "ab")).?;
     try std.testing.expectEqualStrings("ab", got);
 }
 
@@ -223,7 +173,7 @@ test "leftmost-first vs longest" {
     var re = try regex.compile(ta, "a|ab");
     defer re.deinit();
     // Perl leftmost-first prefers the first alternative "a".
-    const got = (try re.find(ta, "ab")).?;
+    const got = (try testing.find(re, ta, "ab")).?;
     try std.testing.expectEqualStrings("a", got);
 }
 
@@ -284,11 +234,11 @@ test "linear time on ReDoS-style pattern" {
     var re = try regex.compile(ta, "(a*)*$");
     defer re.deinit();
     const input: [201]u8 = @as([200]u8, @splat('a')) ++ "b".*; // no '$' reachable after the trailing b
-    try std.testing.expect(try re.match(ta, &input));
+    try std.testing.expect(try testing.match(re, ta, &input));
     var re2 = try regex.compile(ta, "(a+)+b");
     defer re2.deinit();
     const input2: [500]u8 = @splat('a'); // never a 'b' -> no match, but must not blow up
-    try std.testing.expect(!try re2.match(ta, &input2));
+    try std.testing.expect(!try testing.match(re2, ta, &input2));
 }
 
 test "empty and nullable edge cases" {
@@ -303,7 +253,7 @@ test "empty and nullable edge cases" {
 test "multiline flag" {
     var re = try regex.compile(ta, "(?m)^\\w+");
     defer re.deinit();
-    const all = (try re.findAll(ta, "foo\nbar\nbaz", -1)).?;
+    const all = (try testing.findAll(re, ta, "foo\nbar\nbaz", -1)).?;
     defer ta.free(all);
     try std.testing.expectEqual(@as(usize, 3), all.len);
     try std.testing.expectEqualStrings("bar", all[1]);
@@ -315,11 +265,11 @@ test "submatch padding for compiled-away group" {
     var re = try regex.compile(ta, "(a){0}");
     defer re.deinit();
     try std.testing.expectEqual(@as(usize, 1), re.numSubexp());
-    const idx = (try re.findSubmatchIndex(ta, "bc")).?;
+    const idx = (try testing.findSubmatchIndex(re, ta, "bc")).?;
     defer ta.free(idx);
     try std.testing.expectEqualSlices(i64, &[_]i64{ 0, 0, -1, -1 }, idx);
 
-    const subs = (try re.findSubmatch(ta, "bc")).?;
+    const subs = (try testing.findSubmatch(re, ta, "bc")).?;
     defer ta.free(subs);
     try std.testing.expectEqual(@as(usize, 2), subs.len);
     try std.testing.expectEqualStrings("", subs[0].?);
@@ -331,8 +281,8 @@ test "U+FFFD literal matches an invalid input byte" {
     // width 1); minInputLen must not over-reject the 1-byte input.
     var re = try regex.compile(ta, "\\x{FFFD}");
     defer re.deinit();
-    try std.testing.expect(try re.match(ta, "\xff"));
-    const m = (try re.findIndex(ta, "\xff")).?;
+    try std.testing.expect(try testing.match(re, ta, "\xff"));
+    const m = (try testing.findIndex(re, ta, "\xff")).?;
     try std.testing.expectEqual(@as(usize, 0), m.start);
     try std.testing.expectEqual(@as(usize, 1), m.end);
 }
@@ -349,22 +299,6 @@ test "deep nesting returns NestingDepth (no stack overflow)" {
     try std.testing.expectError(error.NestingDepth, regex.compile(ta, &pat));
 }
 
-test "unicode names in replacement templates match Go" {
-    var re = try regex.compile(ta, "(a)");
-    defer re.deinit();
-    // "café" is all Unicode letters -> a (missing) group name -> expands empty.
-    const a = try re.replaceAll(ta, "a", "[$café]");
-    defer ta.free(a);
-    try std.testing.expectEqualStrings("[]", a);
-    const b = try re.replaceAll(ta, "a", "x${café}y");
-    defer ta.free(b);
-    try std.testing.expectEqualStrings("xy", b);
-    // "$1é" -> the name is "1é" (digit+letter), not group 1.
-    const c = try re.replaceAll(ta, "a", "$1é");
-    defer ta.free(c);
-    try std.testing.expectEqualStrings("", c);
-}
-
 test "one-pass engine on anchored patterns" {
     // Anchored regexps qualify for the one-pass engine; results must match the
     // other engines exactly.
@@ -372,28 +306,28 @@ test "one-pass engine on anchored patterns" {
         var re = try regex.compile(ta, "\\A(?i)performance\\z");
         defer re.deinit();
         try std.testing.expect(re.onepass != null); // one-pass active
-        try std.testing.expect(try re.match(ta, "PERFORMANCE"));
-        try std.testing.expect(try re.match(ta, "Performance"));
-        try std.testing.expect(!try re.match(ta, "performances"));
-        try std.testing.expect(!try re.match(ta, "xperformance"));
+        try std.testing.expect(try testing.match(re, ta, "PERFORMANCE"));
+        try std.testing.expect(try testing.match(re, ta, "Performance"));
+        try std.testing.expect(!try testing.match(re, ta, "performances"));
+        try std.testing.expect(!try testing.match(re, ta, "xperformance"));
     }
     {
         var re = try regex.compile(ta, "\\A([\\w.]+)@(\\w+)\\.(\\w+)\\z");
         defer re.deinit();
         try std.testing.expect(re.onepass != null);
-        const subs = (try re.findSubmatch(ta, "john.doe@example.com")).?;
+        const subs = (try testing.findSubmatch(re, ta, "john.doe@example.com")).?;
         defer ta.free(subs);
         try std.testing.expectEqualStrings("john.doe", subs[1].?);
         try std.testing.expectEqualStrings("example", subs[2].?);
         try std.testing.expectEqualStrings("com", subs[3].?);
-        try std.testing.expect((try re.findSubmatch(ta, "not an email")) == null);
+        try std.testing.expect((try testing.findSubmatch(re, ta, "not an email")) == null);
     }
     {
         var re = try regex.compile(ta, "\\A\\d{4}-\\d{2}-\\d{2}\\z");
         defer re.deinit();
         try std.testing.expect(re.onepass != null);
-        try std.testing.expect(try re.match(ta, "2024-01-15"));
-        try std.testing.expect(!try re.match(ta, "2024-1-15"));
+        try std.testing.expect(try testing.match(re, ta, "2024-01-15"));
+        try std.testing.expect(!try testing.match(re, ta, "2024-1-15"));
     }
 }
 
@@ -417,7 +351,7 @@ test "scratch reuse carries no stale state across patterns" {
     for (cases) |c| {
         var re = try regex.compile(ta, c.p);
         defer re.deinit();
-        const want = try re.match(ta, c.in); // fresh, allocating reference
+        const want = try testing.match(re, ta, c.in); // fresh, allocating reference
         try std.testing.expectEqual(want, try re.matchScratch(&scratch, c.in));
         // Repeat to prove steady-state reuse stays stable.
         try std.testing.expectEqual(want, try re.matchScratch(&scratch, c.in));
@@ -435,7 +369,7 @@ test "scratch reuse carries no stale state across patterns" {
     for (subcases) |c| {
         var re = try regex.compile(ta, c.p);
         defer re.deinit();
-        const want = try re.findSubmatchIndex(ta, c.in);
+        const want = try testing.findSubmatchIndex(re, ta, c.in);
         defer if (want) |w| ta.free(w);
         const got = try re.findSubmatchIndexScratch(&scratch, c.in);
         if (want) |w| {
@@ -445,7 +379,7 @@ test "scratch reuse carries no stale state across patterns" {
             try std.testing.expect(got == null);
         }
         // findIndexScratch must agree with the allocating findIndex.
-        const want_idx = try re.findIndex(ta, c.in);
+        const want_idx = try testing.findIndex(re, ta, c.in);
         const got_idx = try re.findIndexScratch(&scratch, c.in);
         try std.testing.expectEqual(want_idx, got_idx);
     }
@@ -457,9 +391,9 @@ test "first-byte acceleration preserves semantics" {
         var re = try regex.compile(ta, "(?i)performance");
         defer re.deinit();
         try std.testing.expectEqual(@as(usize, 2), re.first_bytes.len);
-        try std.testing.expect(try re.match(ta, "mid-sentence PERFormance test"));
-        try std.testing.expect(!try re.match(ta, "no hit in here at all"));
-        const m = (try re.findIndex(ta, "___pErFoRmAnCe")).?;
+        try std.testing.expect(try testing.match(re, ta, "mid-sentence PERFormance test"));
+        try std.testing.expect(!try testing.match(re, ta, "no hit in here at all"));
+        const m = (try testing.findIndex(re, ta, "___pErFoRmAnCe")).?;
         try std.testing.expectEqual(@as(usize, 3), m.start);
     }
     // Zero-width assertion before the first rune: the skip must recompute the
@@ -468,8 +402,8 @@ test "first-byte acceleration preserves semantics" {
         var re = try regex.compile(ta, "\\bfoo");
         defer re.deinit();
         try std.testing.expect(re.first_bytes.len > 0);
-        try std.testing.expect(!try re.match(ta, "xxfoo")); // no boundary at 'f'
-        try std.testing.expect(try re.match(ta, "xx foo"));
+        try std.testing.expect(!try testing.match(re, ta, "xxfoo")); // no boundary at 'f'
+        try std.testing.expect(try testing.match(re, ta, "xx foo"));
     }
     // A fold cycle that leaves ASCII must disable the acceleration entirely,
     // not silently miss the exotic fold: (?i)k also matches U+212A KELVIN SIGN.
@@ -477,7 +411,7 @@ test "first-byte acceleration preserves semantics" {
         var re = try regex.compile(ta, "(?i)kilo");
         defer re.deinit();
         try std.testing.expectEqual(@as(usize, 0), re.first_bytes.len);
-        try std.testing.expect(try re.match(ta, "\u{212A}ilo"));
+        try std.testing.expect(try testing.match(re, ta, "\u{212A}ilo"));
     }
 }
 
@@ -486,91 +420,12 @@ test "one-pass literal-prefix skip" {
     defer re.deinit();
     try std.testing.expect(re.onepass != null);
     try std.testing.expectEqualStrings("foobar", re.literalPrefix().prefix);
-    const subs = (try re.findSubmatch(ta, "foobar123")).?;
+    const subs = (try testing.findSubmatch(re, ta, "foobar123")).?;
     defer ta.free(subs);
     try std.testing.expectEqualStrings("123", subs[1].?);
-    try std.testing.expect(!try re.match(ta, "fooba_123"));
-    try std.testing.expect(!try re.match(ta, "xfoobar12"));
-    try std.testing.expect(!try re.match(ta, "foobar"));
-}
-
-test "deprecated aliases keep compiling and behave like the canonical names" {
-    var re = try regex.compile(ta, "(\\d)(\\d*)");
-    defer re.deinit();
-    // matchString → match.
-    try std.testing.expect(try re.matchString(ta, "a1"));
-    try std.testing.expect(!try re.matchString(ta, "ab"));
-    // replaceAllString → replaceAll (Go: ReplaceAllString("a1b22", "<$2$1>")).
-    const a = try re.replaceAllString(ta, "a1b22", "<$2$1>");
-    defer ta.free(a);
-    try std.testing.expectEqualStrings("a<1>b<22>", a);
-    // replaceAllLiteralString → replaceAllLiteral.
-    const b = try re.replaceAllLiteralString(ta, "a1b22", "$1");
-    defer ta.free(b);
-    try std.testing.expectEqualStrings("a$1b$1", b);
-    // replaceAllStringFunc → replaceAllFunc.
-    const Ctx = struct {};
-    const c = try re.replaceAllStringFunc(ta, "a1b22", Ctx{}, struct {
-        fn f(_: Ctx, m: []const u8) []const u8 {
-            return if (m.len > 1) "[BIG]" else "[d]";
-        }
-    }.f);
-    defer ta.free(c);
-    try std.testing.expectEqualStrings("a[d]b[BIG]", c);
-}
-
-test "replaceAllFunc appends allocated replacement text" {
-    // Go: MustCompile(`(\w)(\w+)`).ReplaceAllFunc("hello big world", ToUpper)
-    // == "HELLO BIG WORLD".
-    var re = try regex.compile(ta, "(\\w)(\\w+)");
-    defer re.deinit();
-    const Upper = struct {
-        fn f(_: void, al: std.mem.Allocator, out: *std.ArrayList(u8), m: []const u8) regex.ExecError!void {
-            // Temporary allocation of its own, freed before returning.
-            const tmp = try std.ascii.allocUpperString(al, m);
-            defer al.free(tmp);
-            try out.appendSlice(al, tmp);
-        }
-    };
-    const up = try re.replaceAllFunc(ta, "hello big world", {}, Upper.f);
-    defer ta.free(up);
-    try std.testing.expectEqualStrings("HELLO BIG WORLD", up);
-
-    // Empty matches, Go: MustCompile("a*").ReplaceAllFunc("baaab", "<"+m+">")
-    // == "<>b<aaa>b<>".
-    var star = try regex.compile(ta, "a*");
-    defer star.deinit();
-    const Wrap = struct {
-        fn f(_: void, al: std.mem.Allocator, out: *std.ArrayList(u8), m: []const u8) regex.ExecError!void {
-            try out.print(al, "<{s}>", .{m});
-        }
-    };
-    const wrapped = try star.replaceAllFunc(ta, "baaab", {}, Wrap.f);
-    defer ta.free(wrapped);
-    try std.testing.expectEqualStrings("<>b<aaa>b<>", wrapped);
-
-    // A callback error propagates and the partial output is freed.
-    const Fail = struct {
-        fn f(_: void, al: std.mem.Allocator, out: *std.ArrayList(u8), m: []const u8) regex.ExecError!void {
-            if (std.mem.eql(u8, m, "big")) return error.OutOfMemory;
-            try out.appendSlice(al, m);
-        }
-    };
-    try std.testing.expectError(error.OutOfMemory, re.replaceAllFunc(ta, "hello big world", {}, Fail.f));
-}
-
-test "expand composes with the matches iterator" {
-    // Go: for each FindAllStringSubmatchIndex("a@b c@d") m:
-    // dst = ExpandString(dst, "[$2.$1]", src, m)  ->  "[b.a][d.c]".
-    var re = try regex.compile(ta, "(\\w+)@(\\w+)");
-    defer re.deinit();
-    const input = "a@b c@d";
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(ta);
-    var it = try re.matches(ta, input, -1);
-    defer it.deinit();
-    while (try it.next()) |m| try re.expand(ta, &buf, "[$2.$1]", input, m);
-    try std.testing.expectEqualStrings("[b.a][d.c]", buf.items);
+    try std.testing.expect(!try testing.match(re, ta, "fooba_123"));
+    try std.testing.expect(!try testing.match(re, ta, "xfoobar12"));
+    try std.testing.expect(!try testing.match(re, ta, "foobar"));
 }
 
 /// Renders a `findAllSubmatch` result the way the Go reference program
@@ -592,55 +447,18 @@ fn renderAllSubmatch(all: ?[][]?[]const u8) ![]u8 {
     return out.toOwnedSlice(ta);
 }
 
-test "findAllSubmatch matches Go's FindAllSubmatch" {
-    // Expectations recorded from Go 1.27.1 regexp.FindAllSubmatch.
-    const cases = [_]struct { p: []const u8, in: []const u8, n: i64, want: []const u8 }{
-        .{ .p = "(a)|(b)", .in = "abab", .n = -1, .want = "[\"a\" \"a\" nil ][\"b\" nil \"b\" ][\"a\" \"a\" nil ][\"b\" nil \"b\" ]" },
-        .{ .p = "(a)|(b)", .in = "abab", .n = 2, .want = "[\"a\" \"a\" nil ][\"b\" nil \"b\" ]" },
-        .{ .p = "(a)|(b)", .in = "abab", .n = 0, .want = "nil" },
-        .{ .p = "a*", .in = "baaab", .n = -1, .want = "[\"\" ][\"aaa\" ][\"\" ]" },
-        .{ .p = "(a*)(x)?", .in = "baaab", .n = -1, .want = "[\"\" \"\" nil ][\"aaa\" \"aaa\" nil ][\"\" \"\" nil ]" },
-        .{ .p = "(a*)", .in = "", .n = -1, .want = "[\"\" \"\" ]" },
-        .{ .p = "(a*)", .in = "", .n = 1, .want = "[\"\" \"\" ]" },
-        .{ .p = "x(y)?", .in = "zzz", .n = -1, .want = "nil" },
-        .{ .p = "(\\w+)=(\\d*)", .in = "k=1, j=, l=22", .n = -1, .want = "[\"k=1\" \"k\" \"1\" ][\"j=\" \"j\" \"\" ][\"l=22\" \"l\" \"22\" ]" },
-    };
-    for (cases) |c| {
-        var re = try regex.compile(ta, c.p);
-        defer re.deinit();
-        const all = try re.findAllSubmatch(ta, c.in, c.n);
-        defer if (all) |x| regex.Regexp.freeAllSubmatch(ta, x);
-        const got = try renderAllSubmatch(all);
-        defer ta.free(got);
-        try std.testing.expectEqualStrings(c.want, got);
-        // Texts are sub-slices of the input, not copies.
-        if (all) |x| for (x) |m| for (m) |g| if (g) |text| {
-            try std.testing.expect(@intFromPtr(text.ptr) >= @intFromPtr(c.in.ptr));
-            try std.testing.expect(@intFromPtr(text.ptr) + text.len <= @intFromPtr(c.in.ptr) + c.in.len);
-        };
-    }
-}
-
-test "mustCompilePOSIX and package-level match" {
+test "mustCompilePOSIX" {
     // Go: MustCompilePOSIX("a|ab").FindString("xab") == "ab";
     // FindAllString("abab a", -1) == [ab ab a].
     var re = regex.mustCompilePOSIX(ta, "a|ab");
     defer re.deinit();
-    try std.testing.expectEqualStrings("ab", (try re.find(ta, "xab")).?);
-    const all = (try re.findAll(ta, "abab a", -1)).?;
+    try std.testing.expectEqualStrings("ab", (try testing.find(re, ta, "xab")).?);
+    const all = (try testing.findAll(re, ta, "abab a", -1)).?;
     defer ta.free(all);
     try std.testing.expectEqual(@as(usize, 3), all.len);
     try std.testing.expectEqualStrings("ab", all[0]);
     try std.testing.expectEqualStrings("ab", all[1]);
     try std.testing.expectEqualStrings("a", all[2]);
-
-    // Go: regexp.MatchString(p, s).
-    try std.testing.expect(try regex.match(ta, "a.c", "xabcx"));
-    try std.testing.expect(try regex.match(ta, "^$", ""));
-    try std.testing.expect(!try regex.match(ta, "^$", "x"));
-    try std.testing.expect(try regex.match(ta, "(?i)K", "\u{212A}"));
-    // Go: MatchString("a(", "x") fails with "missing closing )".
-    try std.testing.expectError(error.MissingParen, regex.match(ta, "a(", "x"));
 }
 
 test "literalPrefix has a nameable type" {
@@ -666,15 +484,15 @@ test "literal fast paths agree with engine results without allocations" {
     for (cases) |c| {
         var re = try regex.compile(ta, c.pattern);
         defer re.deinit();
-        const expected = try re.findSubmatchIndex(ta, c.input);
+        const expected = try testing.findSubmatchIndex(re, ta, c.input);
         defer if (expected) |m| ta.free(m);
-        const actual = try re.findIndex(ta, c.input);
+        const actual = try testing.findIndex(re, ta, c.input);
         try std.testing.expectEqual(expected != null, actual != null);
         if (actual) |m| {
             try std.testing.expectEqual(@as(usize, @intCast(expected.?[0])), m.start);
             try std.testing.expectEqual(@as(usize, @intCast(expected.?[1])), m.end);
         }
-        try std.testing.expectEqual(expected != null, try re.match(ta, c.input));
+        try std.testing.expectEqual(expected != null, try testing.match(re, ta, c.input));
         var scratch = regex.Scratch.init(ta);
         defer scratch.deinit();
         try std.testing.expectEqual(actual, try re.findIndexScratch(&scratch, c.input));
@@ -683,12 +501,11 @@ test "literal fast paths agree with engine results without allocations" {
     var re = try regex.compile(ta, "needle");
     defer re.deinit();
     var failing = std.testing.FailingAllocator.init(ta, .{ .fail_index = 0 });
-    try std.testing.expect(try re.match(failing.allocator(), "find needle"));
-    try std.testing.expectEqual(regex.Match{ .start = 5, .end = 11 }, (try re.findIndex(failing.allocator(), "find needle")).?);
+    try std.testing.expect(try testing.match(re, failing.allocator(), "find needle"));
+    try std.testing.expectEqual(regex.Match{ .start = 5, .end = 11 }, (try testing.findIndex(re, failing.allocator(), "find needle")).?);
 }
 
-fn scratchScans(allocator: std.mem.Allocator, re: *const regex.Regexp, scratch: *regex.Scratch) !usize {
-    _ = allocator;
+fn scratchScans(re: *const regex.Regexp, scratch: *regex.Scratch) !usize {
     var total: usize = 0;
     for ([_][]const u8{ "ab ac ab", "xx", "abab ac" }) |input| {
         var it = try re.matchesScratch(scratch, input, -1);
@@ -698,33 +515,17 @@ fn scratchScans(allocator: std.mem.Allocator, re: *const regex.Regexp, scratch: 
     return total;
 }
 
-test "matchesScratch agrees with matches and allocates nothing once warm" {
+test "matchesScratch allocates nothing once warm" {
     var re = try regex.compile(ta, "a(b|c)");
     defer re.deinit();
-    const inputs = [_][]const u8{ "ab ac ab", "", "zzz", "acab" };
-    var scratch = regex.Scratch.init(ta);
-    defer scratch.deinit();
-    for (inputs) |input| {
-        var a = try re.matches(ta, input, -1);
-        defer a.deinit();
-        var b = try re.matchesScratch(&scratch, input, -1);
-        defer b.deinit();
-        while (true) {
-            const x = try a.next();
-            const y = try b.next();
-            try std.testing.expectEqual(x == null, y == null);
-            if (x == null) break;
-            try std.testing.expectEqualSlices(i64, x.?, y.?);
-        }
-    }
     // Warm the scratch, then every further scan must succeed with an
     // allocator that fails on first use.
     var warm = regex.Scratch.init(ta);
     defer warm.deinit();
-    _ = try scratchScans(ta, &re, &warm);
+    _ = try scratchScans(&re, &warm);
     var failing = std.testing.FailingAllocator.init(ta, .{ .fail_index = 0 });
     warm.allocator = failing.allocator();
-    const n = try scratchScans(failing.allocator(), &re, &warm);
+    const n = try scratchScans(&re, &warm);
     warm.allocator = ta;
     try std.testing.expectEqual(@as(usize, 12), n);
 }

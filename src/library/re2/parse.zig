@@ -1,3 +1,6 @@
+// Changed for cel.zig, see CHANGES.md: a limit on the class ranges, the folding
+// of a class walks the fold table, the build without the Unicode tables, and
+// the search for `:]` is linear in the pattern.
 //! The regular-expression parser: turns a pattern string into an AST,
 //! faithfully porting Go's `regexp/syntax.parse`.
 //!
@@ -21,6 +24,7 @@
 const std = @import("std");
 const ast = @import("ast.zig");
 const unicode = @import("unicode.zig");
+const small_engine = @import("../regex_engine.zig");
 
 const Regexp = ast.Regexp;
 const Op = ast.Op;
@@ -34,6 +38,17 @@ const max_size: i64 = (128 << 20) / inst_size; // Go's maxSize: program-size bud
 const inst_size = 5 * 8; // Go's instSize
 const max_runes: usize = (128 << 20) / rune_size; // Go's maxRunes: 128 MB budget of runes
 const rune_size = 4; // Go's runeSize: bytes per rune
+
+/// Ranges that the classes of one pattern may append, the ranges of case folds
+/// included. It bounds the memory and the time of a parse.
+pub const max_class_ranges = 200_000;
+
+/// Where the parser appends the ranges of its classes.
+const Ranges = struct {
+    al: std.mem.Allocator,
+    /// Ranges that the pattern may still append.
+    left: usize = max_class_ranges,
+};
 
 const RuneRest = struct { r: u21, rest: []const u8 };
 
@@ -66,7 +81,13 @@ pub fn parse(arena: std.mem.Allocator, pattern: []const u8, flags: Flags) ParseE
 /// "" where Go reports an empty one, for a trailing backslash). It is left
 /// unchanged on success and on `error.OutOfMemory`.
 pub fn parseDiagnostic(arena: std.mem.Allocator, pattern: []const u8, flags: Flags, err_expr: ?*[]const u8) ParseError!*Regexp {
-    var p = Parser{ .al = arena, .flags = flags, .whole = pattern };
+    var p = Parser{
+        .al = arena,
+        .ranges = .{ .al = arena },
+        .flags = flags,
+        .whole = pattern,
+        .last_posix_end = std.mem.lastIndexOf(u8, pattern, ":]") orelse 0,
+    };
     return parseInto(&p, pattern) catch |err| {
         if (err_expr) |out| switch (err) {
             error.OutOfMemory => {},
@@ -235,6 +256,9 @@ const SizeFrame = struct { re: *Regexp, i: usize, acc: i64 };
 
 const Parser = struct {
     al: std.mem.Allocator,
+    ranges: Ranges,
+    /// Where the last `:]` of the pattern starts, or 0.
+    last_posix_end: usize = 0,
     flags: Flags,
     stack: std.ArrayList(*Regexp) = .empty,
     free: ?*Node = null,
@@ -502,6 +526,7 @@ const Parser = struct {
     }
 
     fn literal(p: *Parser, r: u21) !void {
+        if (p.flags & ast.FoldCase != 0 and lacksFolds(r, r)) return error.InvalidCharRange;
         const re = try p.newRegexp(.literal);
         re.flags = p.flags;
         var rr = r;
@@ -987,9 +1012,9 @@ const Parser = struct {
             .char_class => {
                 var list = try p.runeList(dst);
                 if (src.op == .literal) {
-                    try appendLiteral(p.al, &list, src.runes[0], src.flags);
+                    try appendLiteral(&p.ranges, &list, src.runes[0], src.flags);
                 } else {
-                    try appendClass(p.al, &list, src.runes);
+                    try appendClass(&p.ranges, &list, src.runes);
                 }
                 setRunes(dst, list);
             },
@@ -1000,8 +1025,8 @@ const Parser = struct {
                 var list = try p.runeList(dst);
                 list.clearRetainingCapacity();
                 dst.op = .char_class;
-                try appendLiteral(p.al, &list, r0, dst.flags);
-                try appendLiteral(p.al, &list, src.runes[0], src.flags);
+                try appendLiteral(&p.ranges, &list, r0, dst.flags);
+                try appendLiteral(&p.ranges, &list, src.runes[0], src.flags);
                 setRunes(dst, list);
             },
             else => unreachable,
@@ -1350,9 +1375,9 @@ const Parser = struct {
                 if (hi < lo) return p.fail(error.InvalidCharRange, rng[0 .. rng.len - t.len]);
             }
             if (p.flags & ast.FoldCase == 0) {
-                try appendRange(p.al, &class, lo, hi);
+                try appendRange(&p.ranges, &class, lo, hi);
             } else {
-                try appendFoldedRange(p.al, &class, lo, hi);
+                try appendFoldedRange(&p.ranges, &class, lo, hi);
             }
         }
         t = t[1..]; // chop ]
@@ -1366,6 +1391,9 @@ const Parser = struct {
 
     fn parseNamedClass(p: *Parser, s: []const u8, class: *std.ArrayList(u21)) !?[]const u8 {
         if (s.len < 2 or s[0] != '[' or s[1] != ':') return null;
+        // Without this test, each `[:` of a pattern with no `:]` after it
+        // would scan to the end.
+        if (p.whole.len - s.len + 2 > p.last_posix_end) return null;
         const idx = std.mem.indexOf(u8, s[2..], ":]") orelse return null;
         const i = idx + 2;
         const name = s[0 .. i + 2];
@@ -1384,6 +1412,8 @@ const Parser = struct {
 
     fn parseUnicodeClass(p: *Parser, s: []const u8, class: *std.ArrayList(u21)) !?[]const u8 {
         if (p.flags & ast.UnicodeGroups == 0 or s.len < 2 or s[0] != '\\' or (s[1] != 'p' and s[1] != 'P')) return null;
+
+        if (!unicode.enabled) return p.fail(error.InvalidCharRange, s[0..2]);
 
         var sign: i32 = if (s[1] == 'P') -1 else 1;
         var t = s[2..];
@@ -1414,9 +1444,9 @@ const Parser = struct {
 
         if (p.flags & ast.FoldCase == 0 or tr.fold == null) {
             if (sign > 0) {
-                try appendTable(p.al, class, tr.ranges);
+                try appendTable(&p.ranges, class, tr.ranges);
             } else {
-                try appendNegatedTable(p.al, class, tr.ranges);
+                try appendNegatedTable(&p.ranges, class, tr.ranges);
             }
         } else {
             // Merge and clean tab and fold in a temporary buffer. This is
@@ -1424,13 +1454,13 @@ const Parser = struct {
             // case (Go's parseUnicodeClass).
             var tmp: std.ArrayList(u21) = .empty;
             defer tmp.deinit(p.al);
-            try appendTable(p.al, &tmp, tr.ranges);
-            try appendTable(p.al, &tmp, tr.fold.?);
+            try appendTable(&p.ranges, &tmp, tr.ranges);
+            try appendTable(&p.ranges, &tmp, tr.fold.?);
             cleanClass(&tmp);
             if (sign > 0) {
-                try appendClass(p.al, class, tmp.items);
+                try appendClass(&p.ranges, class, tmp.items);
             } else {
-                try appendNegatedClass(p.al, class, tmp.items);
+                try appendNegatedClass(&p.ranges, class, tmp.items);
             }
         }
         return t;
@@ -1439,19 +1469,19 @@ const Parser = struct {
     fn appendGroup(p: *Parser, class: *std.ArrayList(u21), g: CharGroup) !void {
         if (p.flags & ast.FoldCase == 0) {
             if (g.sign < 0) {
-                try appendNegatedClass(p.al, class, g.class);
+                try appendNegatedClass(&p.ranges, class, g.class);
             } else {
-                try appendClass(p.al, class, g.class);
+                try appendClass(&p.ranges, class, g.class);
             }
         } else {
             var tmp: std.ArrayList(u21) = .empty;
             defer tmp.deinit(p.al);
-            try appendFoldedClass(p.al, &tmp, g.class);
+            try appendFoldedClass(&p.ranges, &tmp, g.class);
             cleanClass(&tmp);
             if (g.sign < 0) {
-                try appendNegatedClass(p.al, class, tmp.items);
+                try appendNegatedClass(&p.ranges, class, tmp.items);
             } else {
-                try appendClass(p.al, class, tmp.items);
+                try appendClass(&p.ranges, class, tmp.items);
             }
         }
     }
@@ -1459,7 +1489,9 @@ const Parser = struct {
 
 // --- character-class range helpers ---
 
-fn appendRange(al: std.mem.Allocator, list: *std.ArrayList(u21), lo: u21, hi: u21) !void {
+fn appendRange(ranges: *Ranges, list: *std.ArrayList(u21), lo: u21, hi: u21) !void {
+    if (ranges.left == 0) return error.TooLarge;
+    ranges.left -= 1;
     const n = list.items.len;
     var i: usize = 2;
     while (i <= 4) : (i += 2) {
@@ -1473,92 +1505,79 @@ fn appendRange(al: std.mem.Allocator, list: *std.ArrayList(u21), lo: u21, hi: u2
             }
         }
     }
-    try list.append(al, lo);
-    try list.append(al, hi);
+    try list.append(ranges.al, lo);
+    try list.append(ranges.al, hi);
 }
 
-fn appendFoldedRange(al: std.mem.Allocator, list: *std.ArrayList(u21), lo0: u21, hi0: u21) !void {
-    const minF = unicode.min_fold;
-    const maxF = unicode.max_fold;
-    if (lo0 <= minF and hi0 >= maxF) {
-        try appendRange(al, list, lo0, hi0);
-        return;
-    }
-    if (hi0 < minF or lo0 > maxF) {
-        try appendRange(al, list, lo0, hi0);
-        return;
-    }
-    var lo = lo0;
-    var hi = hi0;
-    if (lo < minF) {
-        try appendRange(al, list, lo, minF - 1);
-        lo = minF;
-    }
-    if (hi > maxF) {
-        try appendRange(al, list, maxF + 1, hi);
-        hi = maxF;
-    }
-    var c: u32 = lo;
-    while (c <= hi) : (c += 1) {
-        const cc: u21 = @intCast(c);
-        try appendRange(al, list, cc, cc);
-        var f = unicode.simpleFold(cc);
-        while (f != cc) : (f = unicode.simpleFold(f)) {
-            try appendRange(al, list, f, f);
-        }
+/// Without the Unicode tables, whether `lo..hi` holds a character whose case
+/// folds the parser then does not know.
+fn lacksFolds(lo: u21, hi: u21) bool {
+    return !unicode.enabled and small_engine.reachesUnknownFold(lo, hi);
+}
+
+/// Appends `lo..hi` and every character that folds to one of its characters.
+fn appendFoldedRange(ranges: *Ranges, list: *std.ArrayList(u21), lo: u21, hi: u21) !void {
+    if (lacksFolds(lo, hi)) return error.InvalidCharRange;
+    try appendRange(ranges, list, lo, hi);
+    // A range that holds every fold pair holds every fold.
+    if (lo <= unicode.min_fold and hi >= unicode.max_fold) return;
+    for (unicode.fold_pairs[unicode.foldIndex(lo)..]) |pair| {
+        if (pair.from > hi) break;
+        var f = pair.to;
+        while (f != pair.from) : (f = unicode.simpleFold(f)) try appendRange(ranges, list, f, f);
     }
 }
 
-fn appendClass(al: std.mem.Allocator, list: *std.ArrayList(u21), x: []const u21) !void {
+fn appendClass(ranges: *Ranges, list: *std.ArrayList(u21), x: []const u21) !void {
     var i: usize = 0;
-    while (i < x.len) : (i += 2) try appendRange(al, list, x[i], x[i + 1]);
+    while (i < x.len) : (i += 2) try appendRange(ranges, list, x[i], x[i + 1]);
 }
 
-fn appendFoldedClass(al: std.mem.Allocator, list: *std.ArrayList(u21), x: []const u21) !void {
+fn appendFoldedClass(ranges: *Ranges, list: *std.ArrayList(u21), x: []const u21) !void {
     var i: usize = 0;
-    while (i < x.len) : (i += 2) try appendFoldedRange(al, list, x[i], x[i + 1]);
+    while (i < x.len) : (i += 2) try appendFoldedRange(ranges, list, x[i], x[i + 1]);
 }
 
-fn appendNegatedClass(al: std.mem.Allocator, list: *std.ArrayList(u21), x: []const u21) !void {
+fn appendNegatedClass(ranges: *Ranges, list: *std.ArrayList(u21), x: []const u21) !void {
     var next_lo: i64 = 0;
     var i: usize = 0;
     while (i < x.len) : (i += 2) {
         const lo = x[i];
         const hi = x[i + 1];
         if (next_lo <= @as(i64, lo) - 1) {
-            try appendRange(al, list, @intCast(next_lo), lo - 1);
+            try appendRange(ranges, list, @intCast(next_lo), lo - 1);
         }
         next_lo = @as(i64, hi) + 1;
     }
-    if (next_lo <= max_rune) try appendRange(al, list, @intCast(next_lo), max_rune);
+    if (next_lo <= max_rune) try appendRange(ranges, list, @intCast(next_lo), max_rune);
 }
 
-fn appendTable(al: std.mem.Allocator, list: *std.ArrayList(u21), ranges: []const unicode.URange) !void {
-    for (ranges) |xr| {
+fn appendTable(ranges: *Ranges, list: *std.ArrayList(u21), table: []const unicode.URange) !void {
+    for (table) |xr| {
         if (xr.stride == 1) {
-            try appendRange(al, list, xr.lo, xr.hi);
+            try appendRange(ranges, list, xr.lo, xr.hi);
         } else {
             var c: u32 = xr.lo;
-            while (c <= xr.hi) : (c += xr.stride) try appendRange(al, list, @intCast(c), @intCast(c));
+            while (c <= xr.hi) : (c += xr.stride) try appendRange(ranges, list, @intCast(c), @intCast(c));
         }
     }
 }
 
-fn appendNegatedTable(al: std.mem.Allocator, list: *std.ArrayList(u21), ranges: []const unicode.URange) !void {
+fn appendNegatedTable(ranges: *Ranges, list: *std.ArrayList(u21), table: []const unicode.URange) !void {
     var next_lo: i64 = 0;
-    for (ranges) |xr| {
+    for (table) |xr| {
         if (xr.stride == 1) {
-            if (next_lo <= @as(i64, xr.lo) - 1) try appendRange(al, list, @intCast(next_lo), xr.lo - 1);
+            if (next_lo <= @as(i64, xr.lo) - 1) try appendRange(ranges, list, @intCast(next_lo), xr.lo - 1);
             next_lo = @as(i64, xr.hi) + 1;
         } else {
             var c: u32 = xr.lo;
             while (c <= xr.hi) : (c += xr.stride) {
-                if (next_lo <= @as(i64, c) - 1) try appendRange(al, list, @intCast(next_lo), @intCast(c - 1));
+                if (next_lo <= @as(i64, c) - 1) try appendRange(ranges, list, @intCast(next_lo), @intCast(c - 1));
                 next_lo = @as(i64, c) + 1;
             }
         }
     }
-    if (next_lo <= max_rune) try appendRange(al, list, @intCast(next_lo), max_rune);
+    if (next_lo <= max_rune) try appendRange(ranges, list, @intCast(next_lo), max_rune);
 }
 
 /// Sort range pairs (lo ascending, hi descending to break ties), then merge
@@ -1644,9 +1663,9 @@ fn matchRuneNode(re: *const Regexp, r: u21) bool {
     }
 }
 
-fn appendLiteral(al: std.mem.Allocator, list: *std.ArrayList(u21), x: u21, flags: Flags) !void {
-    if (flags & ast.FoldCase != 0) return appendFoldedRange(al, list, x, x);
-    return appendRange(al, list, x, x);
+fn appendLiteral(ranges: *Ranges, list: *std.ArrayList(u21), x: u21, flags: Flags) !void {
+    if (flags & ast.FoldCase != 0) return appendFoldedRange(ranges, list, x, x);
+    return appendRange(ranges, list, x, x);
 }
 
 /// Replace the class with its negation. Mirrors Go's `negateClass`.
@@ -1812,7 +1831,7 @@ test "negateClass edges at 0 and max_rune" {
 }
 
 test "parseInt basics" {
-    var p = Parser{ .al = std.testing.allocator, .flags = 0 };
+    var p = Parser{ .al = std.testing.allocator, .ranges = .{ .al = std.testing.allocator }, .flags = 0 };
     const a = p.parseInt("123}");
     try std.testing.expect(a.ok and a.n == 123);
     const b = p.parseInt("01");

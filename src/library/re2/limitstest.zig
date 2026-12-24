@@ -1,3 +1,5 @@
+// Changed for cel.zig, see CHANGES.md: an accepted case above the limit on
+// instructions is now `TooLarge`.
 //! Parser resource limits: Go's checkLimits (rune budget, program-size
 //! estimate with its numRegexp / repeats gates, tree height) and the
 //! factor recursion. Every expectation was recorded from Go 1.27.1
@@ -132,8 +134,8 @@ test "limits: size budget boundary via one repeat" {
     // ('(?:'+'a*'*150+'){1000}')*10 → Go TooLarge (port used to accept).
     const p3a_unit = [_]Part{ .{ .s = "(?:" }, .{ .s = "a*", .n = 150 }, .{ .s = "){1000}" } };
     try expectErr(&times(10, &p3a_unit), .perl, error.TooLarge);
-    // '(?:'+'a*'*150+'){1000}' → Go OK ni=300002.
-    try expectOk(&p3a_unit, .perl, 300002);
+    // '(?:'+'a*'*150+'){1000}' → Go OK ni=300002, above the limit here.
+    try expectErr(&p3a_unit, .perl, error.TooLarge);
     // '(?:'+'a'*4000+'){1000}' → Go TooLarge, without building the program.
     try expectErr(&.{ .{ .s = "(?:" }, .{ .s = "a", .n = 4000 }, .{ .s = "){1000}" } }, .perl, error.TooLarge);
     // '(?:'+'a'*4000+'){1000})' → Go TooLarge (not UnexpectedParen): the

@@ -1,3 +1,5 @@
+// Changed for cel.zig, see CHANGES.md: `size` counts the instructions of a
+// pattern before its repeats are written out.
 //! The compiler: turns a simplified AST into a `Prog` of NFA instructions,
 //! faithfully porting Go's `regexp/syntax.Compile` (compile.go).
 //!
@@ -275,6 +277,65 @@ fn asciiBitmap(runes: []const u21, flags: ast.Flags) u128 {
         bits |= run << @intCast(lo);
     }
     return bits;
+}
+
+/// The instructions of a parsed pattern, and whether it can match the empty
+/// text.
+pub const Size = struct { insts: u64, nullable: bool };
+
+/// Counts the instructions that `compile` writes for `re` after `simplify`,
+/// without writing out a repeat. Where `simplify` merges two operators, the
+/// count is above the real one.
+pub fn size(re: *const Regexp) Size {
+    switch (re.op) {
+        .no_match => return .{ .insts = 0, .nullable = false },
+        .empty_match, .begin_line, .end_line, .begin_text, .end_text, .word_boundary, .no_word_boundary => return .{ .insts = 1, .nullable = true },
+        .literal => return .{ .insts = @max(re.runes.len, 1), .nullable = re.runes.len == 0 },
+        .char_class, .any_char, .any_char_not_nl => return .{ .insts = 1, .nullable = false },
+        .capture => {
+            const sub = size(re.sub[0]);
+            return .{ .insts = sub.insts +| 2, .nullable = sub.nullable };
+        },
+        .star => {
+            const sub = size(re.sub[0]);
+            // A star over a nullable is a plus inside a quest.
+            return .{ .insts = sub.insts +| @as(u64, if (sub.nullable) 2 else 1), .nullable = true };
+        },
+        .plus, .quest => {
+            const sub = size(re.sub[0]);
+            return .{ .insts = sub.insts +| 1, .nullable = sub.nullable or re.op == .quest };
+        },
+        .concat => {
+            if (re.sub.len == 0) return .{ .insts = 1, .nullable = true };
+            var total: Size = .{ .insts = 0, .nullable = true };
+            for (re.sub) |child| {
+                const sub = size(child);
+                total = .{ .insts = total.insts +| sub.insts, .nullable = total.nullable and sub.nullable };
+            }
+            return total;
+        },
+        .alternate => {
+            var total: Size = .{ .insts = re.sub.len -| 1, .nullable = false };
+            for (re.sub) |child| {
+                const sub = size(child);
+                total = .{ .insts = total.insts +| sub.insts, .nullable = total.nullable or sub.nullable };
+            }
+            return total;
+        },
+        .repeat => {
+            const min: u64 = @intCast(re.min);
+            if (re.max == 0) return .{ .insts = 1, .nullable = true };
+            const sub = size(re.sub[0]);
+            const insts = if (re.max < 0)
+                // `x{0,}` is a star and `x{n,}` ends in a plus.
+                if (min == 0) sub.insts +| @as(u64, if (sub.nullable) 2 else 1) else min *| sub.insts +| 1
+            else
+                min *| sub.insts +| (@as(u64, @intCast(re.max)) - min) *| (sub.insts +| 1);
+            return .{ .insts = insts, .nullable = min == 0 or sub.nullable };
+        },
+        // Pseudo-operators stay on the stack of the parser.
+        else => unreachable,
+    }
 }
 
 /// Compile a simplified AST into a program. The returned `Prog.insts` is

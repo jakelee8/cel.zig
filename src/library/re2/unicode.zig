@@ -1,3 +1,4 @@
+// Changed for cel.zig, see CHANGES.md: the tables can be left out.
 //! Unicode helpers mirroring the subset of Go's `unicode` package that the
 //! regexp engine relies on: case folding (`SimpleFold`), the ASCII word-char
 //! test used by `\b`/`\B`, and `\p{...}` class lookup.
@@ -12,32 +13,48 @@ const std = @import("std");
 const fold = @import("fold_table.zig");
 const utbl = @import("unicode_tables.zig");
 
+/// Whether the program holds the Unicode tables. Without them the case folds
+/// are those of the ASCII letters and there is no `\p` class.
+pub const enabled = @import("../../options.zig").options.regex_unicode;
+
 pub const max_rune: u21 = 0x10FFFF;
-pub const min_fold = fold.min_fold;
-pub const max_fold = fold.max_fold;
+
+/// The case folds, by `from`.
+pub const fold_pairs: []const fold.FoldPair = if (enabled) &fold.fold_pairs else &ascii_pairs;
+
+/// The folds of the ASCII letters and of the characters that fold to them.
+const ascii_pairs = blk: {
+    @setEvalBranchQuota(100_000);
+    var pairs: []const fold.FoldPair = &.{};
+    for (fold.fold_pairs) |pair| {
+        if (pair.from < 0x80 or pair.from == 0x17f or pair.from == 0x212a) pairs = pairs ++ [1]fold.FoldPair{pair};
+    }
+    break :blk pairs[0..pairs.len].*;
+};
+
+pub const min_fold = fold_pairs[0].from;
+pub const max_fold = fold_pairs[fold_pairs.len - 1].from;
 
 pub const URange = utbl.URange;
+
+/// The index of the first fold pair whose `from` is not below `r`.
+pub fn foldIndex(r: u21) usize {
+    var lo: usize = 0;
+    var hi: usize = fold_pairs.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (fold_pairs[mid].from < r) lo = mid + 1 else hi = mid;
+    }
+    return lo;
+}
 
 /// SimpleFold iterates over the Unicode code points equivalent under simple
 /// case folding, returning the next code point in `r`'s fold orbit (cycling
 /// back to the smallest). Exactly replicates Go's `unicode.SimpleFold`.
 pub fn simpleFold(r: u21) u21 {
-    // Binary search the generated (from -> to) table.
-    var lo: usize = 0;
-    var hi: usize = fold.fold_pairs.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const from = fold.fold_pairs[mid].from;
-        if (from < r) {
-            lo = mid + 1;
-        } else if (from > r) {
-            hi = mid;
-        } else {
-            return fold.fold_pairs[mid].to;
-        }
-    }
+    const i = foldIndex(r);
     // Not in the table: r is its own fold orbit.
-    return r;
+    return if (i < fold_pairs.len and fold_pairs[i].from == r) fold_pairs[i].to else r;
 }
 
 /// minFoldRune returns the minimum rune that is fold-equivalent to r.
@@ -99,6 +116,7 @@ pub const TableResult = struct {
 /// categories, scripts (both matched on their canonical name) and finally
 /// `unicode.CategoryAliases` such as `Letter` or `Uppercase_Letter`.
 pub fn unicodeTable(allocator: std.mem.Allocator, name: []const u8) !?TableResult {
+    if (!enabled) return null;
     const canon = try canonicalName(allocator, name);
     defer allocator.free(canon);
 

@@ -1,19 +1,20 @@
-//! The public API, mirroring Go's `regexp` package: `compile`, the
-//! `find`/`match`/`replace`/`split` families, submatch extraction, and
-//! `$`-template expansion.
+// Changed for cel.zig, see CHANGES.md: every search takes a `Scratch`, and a
+// pattern above the limit on instructions is `TooLarge`.
+//! The public API, mirroring Go's `regexp` package: `compile`, the find and
+//! match families and submatch extraction.
 //!
 //! Memory model: a compiled `Regexp` owns a heap-allocated arena that holds
-//! its program, capture names and literal prefix; `deinit` frees it. Execution
-//! and result-producing methods each take an `allocator` used for transient VM
-//! scratch and (where noted) the returned slice, which the caller owns.
+//! its program, capture names and literal prefix; `deinit` frees it. Every
+//! search takes a `Scratch`, whose allocator holds the engine storage and
+//! carries the limits of an evaluation.
 //!
 //! Ownership and thread-safety rules (see also `docs/usage.md`):
 //! - A `Regexp` is a value that owns its arena through a pointer. Never copy
 //!   it and `deinit` both copies (a double free); pass `*const Regexp` around
 //!   instead. Exactly one `deinit` per `compile`.
 //! - Every search method takes `*const Regexp` and may run concurrently on
-//!   one shared `Regexp`, as long as each call has its own allocator or
-//!   `Scratch`. `setLongest` mutates the `Regexp`: call it before sharing,
+//!   one shared `Regexp`, as long as each call has its own `Scratch`.
+//!   `setLongest` mutates the `Regexp`: call it before sharing,
 //!   never while another thread is matching.
 //! - A `Scratch` serves one thread at a time; on that thread searches,
 //!   including nested `matchesScratch` loops, may share it (see `Scratch`).
@@ -28,14 +29,15 @@ const exec = @import("exec.zig");
 const search = @import("search.zig");
 const unicode = @import("unicode.zig");
 const onepass = @import("onepass.zig");
+const max_instructions = @import("../regex_engine.zig").max_instructions;
 
 pub const ParseError = parse.ParseError;
-pub const ExecError = std.mem.Allocator.Error;
+pub const ExecError = exec.Error;
 
 /// A matched byte range `input[start..end]`.
 pub const Match = struct { start: usize, end: usize };
 
-/// Reusable match storage for the allocation-free `*Scratch` API
+/// Reusable match storage of the `*Scratch` API
 /// (`matchScratch` / `findIndexScratch` / `findSubmatchIndexScratch` /
 /// `matchesScratch`). Allocate once, reuse across many matches, even on
 /// different compiled `Regexp`s. See `exec.Scratch`.
@@ -74,7 +76,7 @@ var deinitialized_regexp: Regexp = undefined;
 ///
 /// Thread safety: every search method takes `*const Regexp` and may run
 /// concurrently with other searches on the same `Regexp`, given a separate
-/// allocator or `Scratch` per call. `setLongest` is the only mutator; do not
+/// `Scratch` per call. `setLongest` is the only mutator; do not
 /// call it while any other thread may be matching.
 ///
 /// All fields are internal: they are public only so tests and the
@@ -146,13 +148,13 @@ pub const Regexp = struct {
     /// byte offset `pos`, writing its submatch offsets into `caps` (whose
     /// length, 0 up to `padLen`, bounds how many are recorded; -1 when
     /// unset). Returns whether there was a match; `caps` is meaningful only
-    /// then. Engine storage comes from `storage`.
+    /// then. Engine storage comes from `scratch`.
     ///
     /// Like Go it first rejects inputs shorter than any match. Then, a
     /// port-specific shortcut: a plain literal regexp (see `literal`) needs
     /// no engine when at most the whole-match slots are wanted — the match
     /// is the literal's next occurrence.
-    fn findAt(re: *const Regexp, storage: Storage, input: []const u8, pos: usize, caps: []i64) ExecError!bool {
+    fn findAt(re: *const Regexp, scratch: *Scratch, input: []const u8, pos: usize, caps: []i64) ExecError!bool {
         if (input.len < re.min_input_len) return false;
         if (caps.len <= 2 and re.literal and re.engine.mode == .auto) {
             const a = &re.engine.accel;
@@ -163,37 +165,7 @@ pub const Regexp = struct {
             }
             return true;
         }
-        switch (storage) {
-            .scratch => |scratch| return exec.executeReuse(scratch, &re.engine, .{ .s = input }, pos, caps),
-            .temporary => |allocator| {
-                // A search over a short input needs little engine storage
-                // (a bitstate bitmap, a few jobs or threads): serve it from
-                // the stack and touch `allocator` only when that runs out.
-                var stack_buf: [temp_scratch_stack_bytes]u8 align(@alignOf(usize)) = undefined;
-                var stack_first = std.heap.BufferFirstAllocator.init(&stack_buf, allocator);
-                var scratch = Scratch.init(stack_first.allocator());
-                defer scratch.deinit();
-                return exec.executeReuse(&scratch, &re.engine, .{ .s = input }, pos, caps);
-            },
-        }
-    }
-
-    /// Stack bytes a single allocating search offers its temporary
-    /// `Scratch` before falling back to the caller's allocator.
-    const temp_scratch_stack_bytes = 2048;
-
-    /// Where `findAt` gets engine storage: a caller's `Scratch` (the
-    /// `*Scratch` API and the find-all loops), or a temporary one from an
-    /// allocator (the allocating API), set up only if an engine runs.
-    const Storage = union(enum) {
-        scratch: *Scratch,
-        temporary: std.mem.Allocator,
-    };
-
-    fn findIndexIn(re: *const Regexp, storage: Storage, input: []const u8) ExecError!?Match {
-        var caps: [2]i64 = .{ -1, -1 };
-        if (!try re.findAt(storage, input, 0, &caps)) return null;
-        return Match{ .start = @intCast(caps[0]), .end = @intCast(caps[1]) };
+        return exec.executeReuse(scratch, &re.engine, .{ .s = input }, pos, caps);
     }
 
     // --- introspection ---
@@ -237,93 +209,42 @@ pub const Regexp = struct {
 
     // --- boolean match ---
 
-    /// Reports whether `input` contains any match.
-    pub fn match(re: *const Regexp, allocator: std.mem.Allocator, input: []const u8) ExecError!bool {
-        return re.findAt(.{ .temporary = allocator }, input, 0, &.{});
-    }
-
-    /// Deprecated: use `match`. (Go's `MatchString`; Go distinguishes
-    /// `[]byte` and `string`, here both are `[]const u8`.)
-    pub fn matchString(re: *const Regexp, allocator: std.mem.Allocator, s: []const u8) ExecError!bool {
-        return re.match(allocator, s);
-    }
-
-    /// Like `match`, but reuses a caller-owned `Scratch` instead of allocating
-    /// per call. Allocate one `Scratch` (`Scratch.init(gpa)` / `deinit`) and
-    /// reuse it across many matches on the same compiled `Regexp`; after it has
-    /// warmed up, each call does zero heap allocation. Single-threaded: do not
-    /// share one `Scratch` between concurrent matches.
+    /// Reports whether `input` contains any match. Allocate one `Scratch`
+    /// (`Scratch.init(gpa)` / `deinit`) and reuse it across many matches on
+    /// the same compiled `Regexp`; after it has warmed up, each call does zero
+    /// heap allocation. Single-threaded: do not share one `Scratch` between
+    /// concurrent matches.
     pub fn matchScratch(re: *const Regexp, scratch: *Scratch, input: []const u8) ExecError!bool {
-        return re.findAt(.{ .scratch = scratch }, input, 0, &.{});
+        return re.findAt(scratch, input, 0, &.{});
     }
 
-    /// Like `findIndex`, but reuses a caller-owned `Scratch` instead of
-    /// allocating per call. See `matchScratch` for the reuse contract.
+    /// Leftmost match location, or null.
     pub fn findIndexScratch(re: *const Regexp, scratch: *Scratch, input: []const u8) ExecError!?Match {
-        return re.findIndexIn(.{ .scratch = scratch }, input);
+        var caps: [2]i64 = .{ -1, -1 };
+        if (!try re.findAt(scratch, input, 0, &caps)) return null;
+        return Match{ .start = @intCast(caps[0]), .end = @intCast(caps[1]) };
     }
 
-    /// Like `findSubmatchIndex`, but reuses a caller-owned `Scratch`. The
+    /// Submatch byte offsets [start0,end0,start1,end1,...] (length
+    /// `2*(numSubexp+1)`; -1 for groups that did not participate). The
     /// returned slice is owned by `scratch` and valid until the next
     /// `findSubmatchIndexScratch` on it (or its `deinit`) — copy it if you
     /// need to keep it longer. Other `*Scratch` calls and `matchesScratch`
     /// iterators do not touch it. Do NOT free it. Null if there is no match.
     pub fn findSubmatchIndexScratch(re: *const Regexp, scratch: *Scratch, input: []const u8) ExecError!?[]i64 {
         const caps = try scratch.resultBuf(re.padLen());
-        if (!try re.findAt(.{ .scratch = scratch }, input, 0, caps)) return null;
+        if (!try re.findAt(scratch, input, 0, caps)) return null;
         return caps;
-    }
-
-    // --- find leftmost ---
-
-    /// Leftmost match location, or null.
-    pub fn findIndex(re: *const Regexp, allocator: std.mem.Allocator, input: []const u8) ExecError!?Match {
-        return re.findIndexIn(.{ .temporary = allocator }, input);
-    }
-
-    /// Text of the leftmost match (a sub-slice of `input`), or null.
-    pub fn find(re: *const Regexp, allocator: std.mem.Allocator, input: []const u8) ExecError!?[]const u8 {
-        const m = (try re.findIndex(allocator, input)) orelse return null;
-        return input[m.start..m.end];
-    }
-
-    // --- find with submatches ---
-
-    /// Submatch byte offsets [start0,end0,start1,end1,...] (length
-    /// `2*(numSubexp+1)`; -1 for groups that did not participate). Caller owns
-    /// the returned slice. Null if there is no match.
-    pub fn findSubmatchIndex(re: *const Regexp, allocator: std.mem.Allocator, input: []const u8) ExecError!?[]i64 {
-        if (input.len < re.min_input_len) return null; // skip the allocation
-        const caps = try allocator.alloc(i64, re.padLen());
-        errdefer allocator.free(caps);
-        const matched = try re.findAt(.{ .temporary = allocator }, input, 0, caps);
-        if (!matched) {
-            allocator.free(caps);
-            return null;
-        }
-        return caps;
-    }
-
-    /// Submatch texts (sub-slices of `input`; null for non-participating
-    /// groups). Caller owns the outer slice. Null if there is no match.
-    pub fn findSubmatch(re: *const Regexp, allocator: std.mem.Allocator, input: []const u8) ExecError!?[]?[]const u8 {
-        const caps = (try re.findSubmatchIndex(allocator, input)) orelse return null;
-        defer allocator.free(caps);
-        const out = try allocator.alloc(?[]const u8, caps.len / 2);
-        submatchTexts(input, caps, out);
-        return out;
     }
 
     // --- find all ---
 
-    /// Iterator over successive non-overlapping matches, the engine behind
-    /// `findAll*` and `split`. Mirrors Go 1.27's `Regexp.matches` (which backs
-    /// Go's `All*` iterators and `FindAll*`), including the empty-match rule:
-    /// an empty match abutting the previous match is skipped. The engine
-    /// scratch is allocated once and reused for every match, so a long scan
-    /// allocates nothing per match. Build one with `Regexp.matches` (owns its
-    /// buffers) or `Regexp.matchesScratch` (borrows them from a `Scratch`);
-    /// either way, call `deinit` exactly once.
+    /// Iterator over successive non-overlapping matches. Mirrors Go 1.27's
+    /// `Regexp.matches` (which backs Go's `All*` iterators and `FindAll*`),
+    /// including the empty-match rule: an empty match abutting the previous
+    /// match is skipped. The engine storage of the `Scratch` is reused for
+    /// every match, so a long scan allocates nothing per match. Build one with
+    /// `Regexp.matchesScratch`, and call `deinit` exactly once.
     ///
     /// Do not copy a `Matches` and keep using both copies: they share the
     /// offsets buffer, and either copy's `deinit` releases it. All fields
@@ -331,35 +252,25 @@ pub const Regexp = struct {
     pub const Matches = struct {
         re: *const Regexp,
         input: []const u8,
-        /// Engine storage owned by the iterator (`matches`); unused when
-        /// `borrowed` is set (`matchesScratch`).
-        own: Scratch,
-        borrowed: ?*Scratch = null,
-        /// The offsets the iterator yields. Owned by the iterator for
-        /// `matches`; for `matchesScratch` it is the `borrowed` scratch's
-        /// iterator buffer number `buf_slot`, checked out for this
-        /// iterator alone (see `Scratch.acquireIterBuf`).
+        scratch: *Scratch,
+        /// The offsets the iterator yields: the `scratch`'s iterator buffer
+        /// number `buf_slot`, checked out for this iterator alone (see
+        /// `Scratch.acquireIterBuf`).
         caps: []i64,
-        /// The checked-out buffer of a `matchesScratch` iterator; null once
-        /// it has gone back to the pool (exhaustion or `deinit`).
+        /// The checked-out buffer; null once it has gone back to the pool
+        /// (exhaustion or `deinit`).
         buf_slot: ?u32 = null,
         pos: usize = 0,
         prev_match_end: i64 = -1,
         remaining: i64, // matches still to yield; < 0 means unlimited
         done: bool = false,
 
-        /// Frees what the iterator owns, or hands a `matchesScratch`
-        /// iterator's offsets buffer back to its `Scratch` for reuse. The
+        /// Hands the offsets buffer back to the `Scratch` for reuse. The
         /// iterator, and every slice it yielded, is unusable afterwards; a
         /// further `next` or `deinit` trips an assertion in safe builds.
         pub fn deinit(it: *Matches) void {
             std.debug.assert(!it.isDeinitialized()); // used after deinit
-            if (it.borrowed != null) {
-                it.releaseBorrowed();
-            } else {
-                it.own.allocator.free(it.caps);
-                it.own.deinit();
-            }
+            it.release();
             it.* = undefined;
             it.re = &deinitialized_regexp;
         }
@@ -369,17 +280,13 @@ pub const Regexp = struct {
             return it.re == &deinitialized_regexp;
         }
 
-        fn scratch(it: *Matches) *Scratch {
-            return it.borrowed orelse &it.own;
-        }
-
-        /// Hand a `matchesScratch` iterator's buffer back to its scratch,
-        /// once. Runs when the iterator is exhausted, so a loop that runs to
-        /// completion needs no `deinit` to keep the pool from growing (the
-        /// contract `matchesScratch` documented before 0.8.0).
-        fn releaseBorrowed(it: *Matches) void {
+        /// Hand the buffer back to the scratch, once. Runs when the iterator
+        /// is exhausted, so a loop that runs to completion needs no `deinit`
+        /// to keep the pool from growing (the contract `matchesScratch`
+        /// documented before 0.8.0).
+        fn release(it: *Matches) void {
             if (it.buf_slot) |slot| {
-                it.borrowed.?.releaseIterBuf(slot);
+                it.scratch.releaseIterBuf(slot);
                 it.buf_slot = null;
                 it.caps = &.{};
             }
@@ -388,7 +295,7 @@ pub const Regexp = struct {
         /// The next match's submatch byte offsets, or null when exhausted.
         /// The slice is owned by the iterator and valid only until the next
         /// call to `next` (which overwrites it, or, on returning null,
-        /// gives a `matchesScratch` buffer back to its scratch); copy it to
+        /// gives the buffer back to its scratch); copy it to
         /// keep it. Other searches in between, including another iterator
         /// or `findSubmatchIndexScratch` on the same `Scratch`, leave it
         /// intact.
@@ -396,7 +303,7 @@ pub const Regexp = struct {
             std.debug.assert(!it.isDeinitialized()); // used after deinit
             const in = exec.Input{ .s = it.input };
             while (!it.done and it.pos <= it.input.len) {
-                const matched = try it.re.findAt(.{ .scratch = it.scratch() }, it.input, it.pos, it.caps);
+                const matched = try it.re.findAt(it.scratch, it.input, it.pos, it.caps);
                 if (!matched) break;
                 var accept = true;
                 if (it.caps[1] == @as(i64, @intCast(it.pos))) {
@@ -417,34 +324,15 @@ pub const Regexp = struct {
                 }
             }
             it.done = true;
-            if (it.borrowed != null) it.releaseBorrowed();
+            it.release();
             return null;
         }
     };
 
     /// Iterate over at most `n` (n < 0: all) successive matches of `input`,
     /// each reported as submatch offsets of length `2*(numSubexp+1)` (-1 for
-    /// groups that did not participate). Free the iterator with `deinit`.
-    pub fn matches(re: *const Regexp, allocator: std.mem.Allocator, input: []const u8, n: i64) ExecError!Matches {
-        return re.matchesN(allocator, input, n, re.padLen());
-    }
-
-    /// `matches` recording only the first `ncap` capture slots (2 when only
-    /// the whole-match location is needed, like Go's `all` / `allIndex`).
-    fn matchesN(re: *const Regexp, allocator: std.mem.Allocator, input: []const u8, n: i64, ncap: usize) ExecError!Matches {
-        const caps = try allocator.alloc(i64, ncap);
-        return .{
-            .re = re,
-            .input = input,
-            .own = Scratch.init(allocator),
-            .caps = caps,
-            .remaining = n,
-            .done = n == 0,
-        };
-    }
-
-    /// Like `matches`, but borrows all storage from a caller-owned
-    /// `Scratch`: the engine buffers, and an offsets buffer the scratch
+    /// groups that did not participate). It borrows all storage from a
+    /// caller-owned `Scratch`: the engine buffers, and an offsets buffer the scratch
     /// checks out for this iterator alone and takes back on `deinit`. A
     /// warmed-up loop of scans therefore allocates nothing, nested loops
     /// included. Always `deinit` the iterator, before `scratch` itself.
@@ -457,442 +345,21 @@ pub const Regexp = struct {
         return re.matchesScratchN(scratch, input, n, re.padLen());
     }
 
-    /// `matchesScratch` recording only the first `ncap` capture slots.
-    fn matchesScratchN(re: *const Regexp, scratch: *Scratch, input: []const u8, n: i64, ncap: usize) ExecError!Matches {
+    /// `matchesScratch` recording only the first `ncap` capture slots (2 when
+    /// only the whole-match location is needed).
+    pub fn matchesScratchN(re: *const Regexp, scratch: *Scratch, input: []const u8, n: i64, ncap: usize) ExecError!Matches {
         const b = try scratch.acquireIterBuf(ncap);
         return .{
             .re = re,
             .input = input,
-            .own = undefined,
-            .borrowed = scratch,
+            .scratch = scratch,
             .caps = b.buf,
             .buf_slot = b.slot,
             .remaining = n,
             .done = n == 0,
         };
     }
-
-    /// Locations of all successive matches (n < 0: all). Caller owns the slice.
-    /// Null if there are no matches.
-    pub fn findAllIndex(re: *const Regexp, allocator: std.mem.Allocator, input: []const u8, n: i64) ExecError!?[]Match {
-        var it = try re.matchesN(allocator, input, n, 2);
-        defer it.deinit();
-        var out: std.ArrayList(Match) = .empty;
-        errdefer out.deinit(allocator);
-        while (try it.next()) |m| {
-            try out.append(allocator, .{ .start = @intCast(m[0]), .end = @intCast(m[1]) });
-        }
-        if (out.items.len == 0) {
-            out.deinit(allocator);
-            return null;
-        }
-        return try out.toOwnedSlice(allocator);
-    }
-
-    /// Texts of all successive matches (sub-slices of `input`). Caller owns the
-    /// outer slice. Null if there are no matches.
-    pub fn findAll(re: *const Regexp, allocator: std.mem.Allocator, input: []const u8, n: i64) ExecError!?[][]const u8 {
-        var it = try re.matchesN(allocator, input, n, 2);
-        defer it.deinit();
-        var out: std.ArrayList([]const u8) = .empty;
-        errdefer out.deinit(allocator);
-        while (try it.next()) |m| {
-            try out.append(allocator, input[@intCast(m[0])..@intCast(m[1])]);
-        }
-        if (out.items.len == 0) {
-            out.deinit(allocator);
-            return null;
-        }
-        return try out.toOwnedSlice(allocator);
-    }
-
-    /// Submatch offsets of all successive matches. Each inner slice has length
-    /// `2*(numSubexp+1)`. Caller owns every inner slice and the outer slice;
-    /// free with `freeAllSubmatchIndex`. Null if there are no matches.
-    pub fn findAllSubmatchIndex(re: *const Regexp, allocator: std.mem.Allocator, input: []const u8, n: i64) ExecError!?[][]i64 {
-        var it = try re.matches(allocator, input, n);
-        defer it.deinit();
-        var out: std.ArrayList([]i64) = .empty;
-        errdefer {
-            for (out.items) |c| allocator.free(c);
-            out.deinit(allocator);
-        }
-        while (try it.next()) |m| {
-            const copy = try allocator.dupe(i64, m);
-            errdefer allocator.free(copy);
-            try out.append(allocator, copy);
-        }
-        if (out.items.len == 0) {
-            out.deinit(allocator);
-            return null;
-        }
-        return try out.toOwnedSlice(allocator);
-    }
-
-    /// Frees the result of `findAllSubmatchIndex`.
-    pub fn freeAllSubmatchIndex(allocator: std.mem.Allocator, x: [][]i64) void {
-        for (x) |c| allocator.free(c);
-        allocator.free(x);
-    }
-
-    /// Submatch texts of all successive matches (Go's `FindAllSubmatch`):
-    /// one inner slice of length `numSubexp+1` per match, whose elements are
-    /// sub-slices of `input` (null for groups that did not participate).
-    /// Caller owns every inner slice and the outer slice; free with
-    /// `freeAllSubmatch`. Null if there are no matches.
-    pub fn findAllSubmatch(re: *const Regexp, allocator: std.mem.Allocator, input: []const u8, n: i64) ExecError!?[][]?[]const u8 {
-        var it = try re.matches(allocator, input, n);
-        defer it.deinit();
-        var out: std.ArrayList([]?[]const u8) = .empty;
-        errdefer {
-            for (out.items) |c| allocator.free(c);
-            out.deinit(allocator);
-        }
-        while (try it.next()) |m| {
-            const texts = try allocator.alloc(?[]const u8, m.len / 2);
-            errdefer allocator.free(texts);
-            submatchTexts(input, m, texts);
-            try out.append(allocator, texts);
-        }
-        if (out.items.len == 0) {
-            out.deinit(allocator);
-            return null;
-        }
-        return try out.toOwnedSlice(allocator);
-    }
-
-    /// Frees the result of `findAllSubmatch`; the texts themselves point
-    /// into the input and are not freed.
-    pub fn freeAllSubmatch(allocator: std.mem.Allocator, x: [][]?[]const u8) void {
-        for (x) |c| allocator.free(c);
-        allocator.free(x);
-    }
-
-    // --- replace ---
-
-    /// Replace every match with `repl`, expanding `$1` / `${name}` references
-    /// (see `expand`). Caller owns the result. Go's `ReplaceAll` /
-    /// `ReplaceAllString`.
-    pub fn replaceAll(re: *const Regexp, allocator: std.mem.Allocator, src: []const u8, repl: []const u8) ExecError![]u8 {
-        const ncap: usize = if (std.mem.indexOfScalar(u8, repl, '$') != null) re.padLen() else 2;
-        const Ctx = struct { re: *const Regexp, repl: []const u8 };
-        return re.replaceAllCore(allocator, src, ncap, Ctx{ .re = re, .repl = repl }, struct {
-            fn f(ctx: Ctx, al: std.mem.Allocator, buf: *std.ArrayList(u8), m: []const i64, source: []const u8) ExecError!void {
-                try ctx.re.expandInto(al, buf, ctx.repl, source, m);
-            }
-        }.f);
-    }
-
-    /// Deprecated: use `replaceAll`.
-    pub fn replaceAllString(re: *const Regexp, allocator: std.mem.Allocator, src: []const u8, repl: []const u8) ExecError![]u8 {
-        return re.replaceAll(allocator, src, repl);
-    }
-
-    /// Deprecated: use `replaceAllLiteral`.
-    pub fn replaceAllLiteralString(re: *const Regexp, allocator: std.mem.Allocator, src: []const u8, repl: []const u8) ExecError![]u8 {
-        return re.replaceAllLiteral(allocator, src, repl);
-    }
-
-    /// Replace every match with `repl` literally (no `$` expansion). Caller
-    /// owns the result. Go's `ReplaceAllLiteral` / `ReplaceAllLiteralString`.
-    pub fn replaceAllLiteral(re: *const Regexp, allocator: std.mem.Allocator, src: []const u8, repl: []const u8) ExecError![]u8 {
-        const Ctx = struct { repl: []const u8 };
-        return re.replaceAllCore(allocator, src, 2, Ctx{ .repl = repl }, struct {
-            fn f(ctx: Ctx, al: std.mem.Allocator, buf: *std.ArrayList(u8), m: []const i64, source: []const u8) ExecError!void {
-                _ = m;
-                _ = source;
-                try buf.appendSlice(al, ctx.repl);
-            }
-        }.f);
-    }
-
-    /// Replace every match with the text `func` appends to `out` (Go's
-    /// `ReplaceAllFunc` / `ReplaceAllStringFunc`). `func` receives `ctx`,
-    /// `allocator`, the output buffer and the matched text (a sub-slice of
-    /// `src`); it appends the replacement with `out.appendSlice(allocator,
-    /// ...)` / `out.print(allocator, ...)` and may use `allocator` for
-    /// temporary memory of its own, freeing it before it returns. An error
-    /// from `func` aborts the replacement: the partial output is freed and
-    /// the error returned. Caller owns the result.
-    pub fn replaceAllFunc(
-        re: *const Regexp,
-        allocator: std.mem.Allocator,
-        src: []const u8,
-        ctx: anytype,
-        comptime func: fn (@TypeOf(ctx), std.mem.Allocator, *std.ArrayList(u8), []const u8) ExecError!void,
-    ) ExecError![]u8 {
-        const Ctx = struct { inner: @TypeOf(ctx) };
-        return re.replaceAllCore(allocator, src, 2, Ctx{ .inner = ctx }, struct {
-            fn f(c: Ctx, al: std.mem.Allocator, buf: *std.ArrayList(u8), m: []const i64, source: []const u8) ExecError!void {
-                try func(c.inner, al, buf, source[@intCast(m[0])..@intCast(m[1])]);
-            }
-        }.f);
-    }
-
-    /// Deprecated: use `replaceAllFunc`, whose callback appends the
-    /// replacement and may allocate and fail.
-    ///
-    /// Replace every match with the slice `func` returns for the matched
-    /// text.
-    ///
-    /// Lifetime rule: the returned slice is copied into the output as soon
-    /// as `func` returns, so it only has to stay valid until then. But
-    /// `func` cannot fail, gets no allocator, and the library never frees
-    /// what it returns: return a literal, a sub-slice of the match, or
-    /// memory `ctx` owns and frees. Text built per match (upper-casing,
-    /// say) needs `replaceAllFunc`.
-    pub fn replaceAllStringFunc(
-        re: *const Regexp,
-        allocator: std.mem.Allocator,
-        src: []const u8,
-        ctx: anytype,
-        comptime func: fn (@TypeOf(ctx), []const u8) []const u8,
-    ) ExecError![]u8 {
-        return re.replaceAllFunc(allocator, src, ctx, struct {
-            fn f(c: @TypeOf(ctx), al: std.mem.Allocator, out: *std.ArrayList(u8), matched: []const u8) ExecError!void {
-                try out.appendSlice(al, func(c, matched));
-            }
-        }.f);
-    }
-
-    fn replaceAllCore(
-        re: *const Regexp,
-        allocator: std.mem.Allocator,
-        src: []const u8,
-        ncap: usize,
-        ctx: anytype,
-        comptime replFn: fn (@TypeOf(ctx), std.mem.Allocator, *std.ArrayList(u8), []const i64, []const u8) ExecError!void,
-    ) ExecError![]u8 {
-        var last_match_end: usize = 0;
-        var search_pos: usize = 0;
-        var buf: std.ArrayList(u8) = .empty;
-        errdefer buf.deinit(allocator);
-        const end_pos = src.len;
-        const caps = try allocator.alloc(i64, ncap);
-        defer allocator.free(caps);
-        // One scratch for the whole loop: like Go's pooled machine, no
-        // per-match engine allocation.
-        var scratch = Scratch.init(allocator);
-        defer scratch.deinit();
-        const in = exec.Input{ .s = src };
-
-        while (search_pos <= end_pos) {
-            const matched = try re.findAt(.{ .scratch = &scratch }, src, search_pos, caps);
-            if (!matched) break;
-            const a0: usize = @intCast(caps[0]);
-            const a1: usize = @intCast(caps[1]);
-
-            try buf.appendSlice(allocator, src[last_match_end..a0]);
-            // Skip the replacement for an empty match right after another match.
-            if (a1 > last_match_end or a0 == 0) {
-                try replFn(ctx, allocator, &buf, caps, src);
-            }
-            last_match_end = a1;
-
-            const w = in.step(search_pos).w;
-            if (search_pos + w > a1) {
-                search_pos += w;
-            } else if (search_pos + 1 > a1) {
-                search_pos += 1;
-            } else {
-                search_pos = a1;
-            }
-        }
-        try buf.appendSlice(allocator, src[last_match_end..]);
-        return try buf.toOwnedSlice(allocator);
-    }
-
-    /// Append `template` to `buf`, expanding `$name` / `${name}` / `$1`
-    /// references using `match` (submatch offsets into `src`). Mirrors Go's
-    /// `expand`.
-    pub fn expand(re: *const Regexp, allocator: std.mem.Allocator, buf: *std.ArrayList(u8), template: []const u8, src: []const u8, m: []const i64) ExecError!void {
-        return re.expandInto(allocator, buf, template, src, m);
-    }
-
-    fn expandInto(re: *const Regexp, allocator: std.mem.Allocator, dst: *std.ArrayList(u8), template0: []const u8, src: []const u8, m: []const i64) ExecError!void {
-        var template = template0;
-        while (template.len > 0) {
-            const dollar = std.mem.indexOfScalar(u8, template, '$') orelse break;
-            try dst.appendSlice(allocator, template[0..dollar]);
-            template = template[dollar + 1 ..];
-            if (template.len > 0 and template[0] == '$') {
-                try dst.append(allocator, '$');
-                template = template[1..];
-                continue;
-            }
-            const ext = extract(template);
-            if (!ext.ok) {
-                // Malformed: emit a literal '$'.
-                try dst.append(allocator, '$');
-                continue;
-            }
-            template = ext.rest;
-            if (ext.num >= 0) {
-                const num: usize = @intCast(ext.num);
-                if (2 * num + 1 < m.len and m[2 * num] >= 0) {
-                    try dst.appendSlice(allocator, src[@intCast(m[2 * num])..@intCast(m[2 * num + 1])]);
-                }
-            } else {
-                for (re.subexp_names, 0..) |namei, i| {
-                    if (std.mem.eql(u8, ext.name, namei) and 2 * i + 1 < m.len and m[2 * i] >= 0) {
-                        try dst.appendSlice(allocator, src[@intCast(m[2 * i])..@intCast(m[2 * i + 1])]);
-                        break;
-                    }
-                }
-            }
-        }
-        try dst.appendSlice(allocator, template);
-    }
-
-    // --- split ---
-
-    /// Iterator over the pieces of an input between successive matches, the
-    /// engine behind `split`. Mirrors Go 1.28's `splitSeq` (which backs Go's
-    /// `SplitSeq` and `Split`). It searches only as far as the pieces asked
-    /// for. Build one with `Regexp.splitIterator` (owns its buffers) or
-    /// `Regexp.splitIteratorScratch` (borrows them from a `Scratch`); either
-    /// way, call `deinit` exactly once.
-    ///
-    /// Do not copy a `SplitIterator` and keep using both copies (see
-    /// `Matches`). All fields are internal.
-    pub const SplitIterator = struct {
-        matches: Matches,
-        /// Pieces still to yield; < 0 means unlimited. The last one is the
-        /// unsplit remainder, so no match is searched for it.
-        remaining: i64,
-        beg: usize = 0,
-        end: usize = 0,
-        done: bool,
-
-        /// Frees what the iterator owns, or hands its buffer back to the
-        /// `Scratch` it borrows from. Pieces already yielded stay valid:
-        /// they are sub-slices of the input.
-        pub fn deinit(it: *SplitIterator) void {
-            it.matches.deinit();
-        }
-
-        /// The next piece, a sub-slice of the input, or null when exhausted.
-        pub fn next(it: *SplitIterator) ExecError!?[]const u8 {
-            std.debug.assert(!it.matches.isDeinitialized()); // used after deinit
-            if (it.done) return null;
-            const src = it.matches.input;
-            // A non-empty regexp splits "" into one empty piece.
-            if (src.len == 0 and it.matches.re.expr.len > 0) {
-                it.finish();
-                return src;
-            }
-            while (it.remaining != 1) {
-                const m = (try it.matches.next()) orelse break;
-                const piece = src[it.beg..@intCast(m[0])];
-                it.end = @intCast(m[0]);
-                it.beg = @intCast(m[1]);
-                // An empty match at the start is not a split point.
-                if (m[1] == 0) continue;
-                if (it.remaining > 0) it.remaining -= 1;
-                return piece;
-            }
-            it.finish();
-            // The trailing piece, unless the last match is an empty one at
-            // the end of the input.
-            return if (it.end != src.len) src[it.beg..] else null;
-        }
-
-        /// No more searches: give a borrowed buffer back, like an exhausted
-        /// `Matches` does.
-        fn finish(it: *SplitIterator) void {
-            it.done = true;
-            it.matches.done = true;
-            if (it.matches.borrowed != null) it.matches.releaseBorrowed();
-        }
-    };
-
-    /// Iterate over the pieces of `src` between matches (Go 1.28's
-    /// `SplitSeq`, plus `split`'s limit). n < 0: all pieces; n == 0: none;
-    /// n > 0: at most n pieces, the last being the unsplit remainder. Free
-    /// the iterator with `deinit`.
-    pub fn splitIterator(re: *const Regexp, allocator: std.mem.Allocator, src: []const u8, n: i64) ExecError!SplitIterator {
-        return .{ .matches = try re.matchesN(allocator, src, n, 2), .remaining = n, .done = n == 0 };
-    }
-
-    /// Like `splitIterator`, but borrows all storage from a caller-owned
-    /// `Scratch`, under the rules of `matchesScratch`: a warmed-up loop
-    /// allocates nothing, iterators may nest, and every iterator must be
-    /// `deinit`ed before `scratch` itself.
-    pub fn splitIteratorScratch(re: *const Regexp, scratch: *Scratch, src: []const u8, n: i64) ExecError!SplitIterator {
-        return .{ .matches = try re.matchesScratchN(scratch, src, n, 2), .remaining = n, .done = n == 0 };
-    }
-
-    /// Split `src` around matches (Go's `Split`). n < 0: all pieces; n == 0:
-    /// none (null); n > 0: at most n pieces. Caller owns the outer slice; the
-    /// pieces are sub-slices of `src`. `splitIterator` is the lazy form.
-    pub fn split(re: *const Regexp, allocator: std.mem.Allocator, src: []const u8, n: i64) ExecError!?[][]const u8 {
-        if (n == 0) return null; // Go returns nil
-        var it = try re.splitIterator(allocator, src, n);
-        defer it.deinit();
-        var out: std.ArrayList([]const u8) = .empty;
-        errdefer out.deinit(allocator);
-        while (try it.next()) |piece| try out.append(allocator, piece);
-        return try out.toOwnedSlice(allocator);
-    }
 };
-
-/// Submatch offsets to texts: `out[k]` is `input[m[2k]..m[2k+1]]`, or null
-/// for a group that did not participate.
-fn submatchTexts(input: []const u8, m: []const i64, out: []?[]const u8) void {
-    for (out, 0..) |*o, k| {
-        o.* = if (m[2 * k] < 0 or m[2 * k + 1] < 0) null else input[@intCast(m[2 * k])..@intCast(m[2 * k + 1])];
-    }
-}
-
-const Extracted = struct { name: []const u8, num: i64, rest: []const u8, ok: bool };
-
-/// Parse a leading `name` or `{name}` from a `$`-template. Mirrors Go's
-/// `extract`.
-fn extract(str0: []const u8) Extracted {
-    var none = Extracted{ .name = "", .num = -1, .rest = "", .ok = false };
-    var str = str0;
-    if (str.len == 0) return none;
-    var brace = false;
-    if (str[0] == '{') {
-        brace = true;
-        str = str[1..];
-    }
-    var i: usize = 0;
-    while (i < str.len) {
-        const n = std.unicode.utf8ByteSequenceLength(str[i]) catch break;
-        if (i + n > str.len) break;
-        const r = std.unicode.utf8Decode(str[i .. i + n]) catch break;
-        if (!isLetterDigitUnderscore(r)) break;
-        i += n;
-    }
-    if (i == 0) return none; // empty name is not okay
-    const name = str[0..i];
-    if (brace) {
-        if (i >= str.len or str[i] != '}') return none; // missing closing brace
-        i += 1;
-    }
-    // Parse as a number if it is all digits with no leading zero.
-    var num: i64 = 0;
-    var isnum = true;
-    for (name) |c| {
-        if (c < '0' or c > '9' or num >= 100_000_000) {
-            isnum = false;
-            break;
-        }
-        num = num * 10 + @as(i64, c - '0');
-    }
-    if (name.len > 1 and name[0] == '0') isnum = false;
-    none.name = name;
-    none.num = if (isnum) num else -1;
-    none.rest = str[i..];
-    none.ok = true;
-    return none;
-}
-
-fn isLetterDigitUnderscore(r: u21) bool {
-    // Matches Go's extract: unicode.IsLetter(r) || unicode.IsDigit(r) || '_'.
-    return r == '_' or unicode.isLetterOrDigit(r);
-}
 
 // --- compilation ---
 
@@ -938,6 +405,10 @@ fn build(gpa: std.mem.Allocator, expr: []const u8, mode: ast.Flags, longest: boo
     const names = try al.alloc([]const u8, @intCast(max_cap + 1));
     for (names) |*nm| nm.* = "";
     re_ast.capNamesInto(names);
+
+    // Before `simplify` writes out the repeats. The program also holds a
+    // `fail` and the final `match`.
+    if (compile_.size(re_ast).insts > max_instructions - 2) return error.TooLarge;
 
     const simplified = try simplify.simplify(al, re_ast);
     const p = try al.create(prog.Prog);
@@ -1265,16 +736,6 @@ const GoQuote = struct {
     }
 };
 
-/// Go's package-level `regexp.MatchString` / `Match`: compile `pattern`,
-/// report whether `input` contains a match, and free the compiled regexp.
-/// `gpa` backs both the compilation and the search. To match one pattern
-/// repeatedly, `compile` it once instead.
-pub fn match(gpa: std.mem.Allocator, pattern: []const u8, input: []const u8) ParseError!bool {
-    var re = try compile(gpa, pattern);
-    defer re.deinit();
-    return re.match(gpa, input);
-}
-
 /// Compiles `expr` like `mustCompile` (func "Compile") or
 /// `mustCompilePOSIX`, expecting failure, and compares the panic message
 /// it would raise with `want`.
@@ -1371,9 +832,6 @@ test "Matches.deinit poisons the iterator against reuse" {
     try std.testing.expect(!it.isDeinitialized());
     it.deinit();
     try std.testing.expect(it.isDeinitialized());
-    var own = try re.matches(std.testing.allocator, "aa", -1);
-    own.deinit();
-    try std.testing.expect(own.isDeinitialized());
 }
 
 fn minInputLen(re: *const ast.Regexp) usize {

@@ -1,3 +1,6 @@
+// Changed for cel.zig, see CHANGES.md: the searches charge the meter of the
+// allocator of their `Scratch`, and the iterator buffers of the allocating API
+// are gone with it.
 //! The execution engines, faithfully porting Go's `regexp/exec.go`: the
 //! input decoding, the Pike VM (an NFA simulation with submatch tracking), the
 //! one-pass runner, and the dispatch in `executeReuse`. The bitstate
@@ -20,6 +23,7 @@ const unicode = @import("unicode.zig");
 const onepass = @import("onepass.zig");
 const search = @import("search.zig");
 const backtrack_ = @import("backtrack.zig");
+const limits = @import("../../eval/limits.zig");
 
 const Prog = prog.Prog;
 const Inst = prog.Inst;
@@ -28,6 +32,21 @@ const OnePassProg = onepass.OnePassProg;
 const Job = backtrack_.Job;
 
 pub const end_of_text: i32 = -1;
+
+/// Why a search can stop without an answer: it could not allocate, or it
+/// reached a limit of the meter.
+pub const Error = std.mem.Allocator.Error || limits.Error;
+
+/// Charges one step of a search: one instruction of one thread at one
+/// position.
+pub inline fn chargeStep(meter: ?*limits.Meter) limits.Error!void {
+    if (meter) |m| try m.spend(limits.step);
+}
+
+/// Charges `bytes` of capture slots or visit marks that a search writes.
+pub inline fn chargeBytes(meter: ?*limits.Meter, bytes: usize) limits.Error!void {
+    if (meter) |m| try m.spend(bytes);
+}
 
 /// Scan acceleration for the Pike VM and the bitstate engine, computed at
 /// compile time (see `regexp.compileInternal`). The one-pass engine never
@@ -224,6 +243,8 @@ const AddFrame = struct {
 /// by two matches concurrently. See `regexp.matchScratch`.
 pub const Scratch = struct {
     allocator: std.mem.Allocator,
+    /// The meter behind `allocator`, which the searches charge.
+    meter: ?*limits.Meter,
 
     // --- Pike VM ---
     s0: []u32 = &.{},
@@ -260,7 +281,7 @@ pub const Scratch = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator) Scratch {
-        return .{ .allocator = allocator };
+        return .{ .allocator = allocator, .meter = limits.Meter.of(allocator) };
     }
 
     pub fn deinit(self: *Scratch) void {
@@ -494,7 +515,7 @@ const Machine = struct {
     /// leaves `arg` on the stack; a capture leaves a frame that restores the
     /// slot (and the caller's leftover thread, which the recursive version
     /// keeps across the body) once the body is done.
-    fn add(m: *Machine, q: *Queue, pc_in: u32, pos: usize, cap: []i64, cond: *const LazyFlag, t_in: ?*Thread) !?*Thread {
+    fn add(m: *Machine, q: *Queue, pc_in: u32, pos: usize, cap: []i64, cond: *const LazyFlag, t_in: ?*Thread) Error!?*Thread {
         // Every frame is pushed while visiting an instruction that was just
         // inserted into `q`, so the depth never exceeds the program length.
         const stack = m.scratch.add_stack;
@@ -511,6 +532,7 @@ const Machine = struct {
                 q.sparse[pc] = @intCast(j);
                 q.dense[j] = .{ .pc = pc, .t = null };
                 q.n += 1;
+                try chargeStep(m.scratch.meter);
 
                 const i = &m.p.insts[pc];
                 switch (i.op) {
@@ -545,6 +567,7 @@ const Machine = struct {
                             th = try m.alloc(pc);
                         }
                         if (cap.len > 0 and th.cap.ptr != cap.ptr) {
+                            try chargeBytes(m.scratch.meter, @sizeOf(i64) * cap.len);
                             copyCaps(th.cap, cap);
                         }
                         q.dense[j].t = th;
@@ -579,12 +602,14 @@ const Machine = struct {
                 m.free(t);
                 continue;
             }
+            try chargeStep(m.scratch.meter);
             const i = &m.p.insts[t.pc];
             var add_it = false;
             switch (i.op) {
                 .match => {
                     if (t.cap.len > 0 and (!longest or !m.matched or m.matchcap[1] < @as(i64, @intCast(pos)))) {
                         t.cap[1] = @intCast(pos);
+                        try chargeBytes(m.scratch.meter, @sizeOf(i64) * t.cap.len);
                         copyCaps(m.matchcap, t.cap);
                     }
                     if (!longest) {
@@ -618,6 +643,7 @@ const Machine = struct {
     fn run(m: *Machine, input: Input, pos: usize) !bool {
         if (m.cond == prog.impossible) return false;
         m.matched = false;
+        try chargeBytes(m.scratch.meter, @sizeOf(i64) * m.matchcap.len);
         for (m.matchcap) |*x| x.* = -1;
 
         var runq = &m.q0;
@@ -682,8 +708,9 @@ const Machine = struct {
 /// The one-pass engine: a single deterministic pass following per-instruction
 /// `Next` dispatch tables. Used only for qualifying anchored regexps. Mirrors
 /// Go's `doOnePass`.
-fn doOnePass(op: *const OnePassProg, cond: EmptyOp, input: Input, pos: usize, caps: []i64) bool {
+fn doOnePass(meter: ?*limits.Meter, op: *const OnePassProg, cond: EmptyOp, input: Input, pos: usize, caps: []i64) limits.Error!bool {
     if (cond == prog.impossible) return false;
+    try chargeBytes(meter, @sizeOf(i64) * caps.len);
     for (caps) |*x| x.* = -1;
 
     var c = Cursor.at(input, pos);
@@ -702,6 +729,7 @@ fn doOnePass(op: *const OnePassProg, cond: EmptyOp, input: Input, pos: usize, ca
     }
 
     loop: while (true) {
+        try chargeStep(meter);
         const inst = &op.insts[pc];
         pc = inst.out;
         switch (inst.op) {
@@ -752,10 +780,10 @@ fn doOnePass(op: *const OnePassProg, cond: EmptyOp, input: Input, pos: usize, ca
 /// Borrows all engine storage from `scratch`, so a steady-state loop over one
 /// compiled program allocates nothing. The one-pass path never allocates and
 /// ignores the scratch.
-pub fn executeReuse(scratch: *Scratch, e: *const Engine, input: Input, pos: usize, caps: []i64) !bool {
+pub fn executeReuse(scratch: *Scratch, e: *const Engine, input: Input, pos: usize, caps: []i64) Error!bool {
     const ninst = e.prog.insts.len;
     switch (e.mode) {
-        .auto => if (e.onepass) |op| return doOnePass(op, e.cond, input, pos, caps),
+        .auto => if (e.onepass) |op| return doOnePass(scratch.meter, op, e.cond, input, pos, caps),
         .no_onepass => {},
         .pike => return pike(scratch, e, input, pos, caps),
         .bitstate => if (ninst * (input.s.len + 1) <= max_forced_bitstate_bits) {
@@ -768,9 +796,10 @@ pub fn executeReuse(scratch: *Scratch, e: *const Engine, input: Input, pos: usiz
     return pike(scratch, e, input, pos, caps);
 }
 
-fn pike(scratch: *Scratch, e: *const Engine, input: Input, pos: usize, caps: []i64) !bool {
+fn pike(scratch: *Scratch, e: *const Engine, input: Input, pos: usize, caps: []i64) Error!bool {
     var m = try Machine.init(scratch, e, caps.len);
     if (!try m.run(input, pos)) return false;
+    try chargeBytes(scratch.meter, @sizeOf(i64) * caps.len);
     copyCaps(caps, m.matchcap);
     return true;
 }

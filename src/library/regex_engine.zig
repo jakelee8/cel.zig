@@ -28,9 +28,9 @@ pub const Error = std.mem.Allocator.Error || error{
 const max_group_depth = 250;
 /// Largest count of one `{n,m}` repeat, as in RE2.
 const max_repeat = 1000;
-/// Largest program. It bounds the memory of a search and what nested counted
-/// repeats expand to.
-const max_instructions = 10_000;
+/// Largest program, also of the `cel.re2` engine. It bounds the memory of a
+/// search and what nested counted repeats expand to.
+pub const max_instructions = 10_000;
 
 /// An inclusive range of code points.
 const Range = struct { lo: u21, hi: u21 };
@@ -170,9 +170,11 @@ const foldable = [_]Range{
     .{ .lo = 0x1f300, .hi = 0x1faff }, // Emoji
 };
 
-fn reachesUnknownFold(range: Range) bool {
+/// Whether `lo..hi` holds a character with a case fold that flag `i` does not
+/// handle without the Unicode tables.
+pub fn reachesUnknownFold(lo: u21, hi: u21) bool {
     for (foldable) |safe| {
-        if (range.lo >= safe.lo and range.hi <= safe.hi) return false;
+        if (lo >= safe.lo and hi <= safe.hi) return false;
     }
     return true;
 }
@@ -458,7 +460,7 @@ const Parser = struct {
     fn literal(self: *Parser, rune: u21) Error!*const Node {
         if (self.flags.fold) {
             const range = Range{ .lo = rune, .hi = rune };
-            if (reachesUnknownFold(range)) return error.InvalidPattern;
+            if (reachesUnknownFold(rune, rune)) return error.InvalidPattern;
             if (rune == 0x17f or rune == 0x212a or (rune < 0x80 and std.ascii.isAlphabetic(@intCast(rune)))) {
                 var set: std.ArrayList(Range) = .empty;
                 try set.append(self.arena, range);
@@ -492,7 +494,7 @@ const Parser = struct {
                 if (hi < lo) return error.InvalidPattern;
             }
             const range = Range{ .lo = lo, .hi = hi };
-            if (self.flags.fold and reachesUnknownFold(range)) return error.InvalidPattern;
+            if (self.flags.fold and reachesUnknownFold(lo, hi)) return error.InvalidPattern;
             try set.append(self.arena, range);
         }
         return self.classNode(&set, negated);

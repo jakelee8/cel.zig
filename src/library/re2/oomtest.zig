@@ -1,8 +1,11 @@
+// Changed for cel.zig, see CHANGES.md: searches go through `testing.zig`, and
+// the calls of the allocating API are gone.
 //! Allocation-failure tests: every public API that allocates must, at every
 //! possible failing allocation, return `error.OutOfMemory` and leak nothing.
 //! Run: zig test src/oomtest.zig
 const std = @import("std");
 const regex = @import("regexp.zig");
+const testing = @import("testing.zig");
 
 const ta = std.testing.allocator;
 
@@ -67,48 +70,23 @@ test "OOM: compileDiagnostic" {
     try checkAllocationFailures(compileDiagnosticFails, .{ "(?i)\\p{Lu}(x", error.MissingParen, "(?i)\\p{Lu}(x" });
 }
 
-fn upper(_: void, al: std.mem.Allocator, out: *std.ArrayList(u8), m: []const u8) regex.ExecError!void {
-    const tmp = try std.ascii.allocUpperString(al, m);
-    defer al.free(tmp);
-    try out.appendSlice(al, tmp);
-}
-
-/// Every allocating result method of `Regexp`, plus the package-level
-/// helpers, on one input.
+/// Every search method of `Regexp` and `quoteMeta`, on one input.
 fn allApis(allocator: std.mem.Allocator, re: *const regex.Regexp, input: []const u8) !void {
-    _ = try re.match(allocator, input);
-    _ = try re.find(allocator, input);
-    _ = try re.findIndex(allocator, input);
+    _ = try testing.match(re, allocator, input);
+    _ = try testing.find(re, allocator, input);
+    _ = try testing.findIndex(re, allocator, input);
 
-    const sub_idx = try re.findSubmatchIndex(allocator, input);
+    const sub_idx = try testing.findSubmatchIndex(re, allocator, input);
     defer if (sub_idx) |x| allocator.free(x);
-    const subs = try re.findSubmatch(allocator, input);
+    const subs = try testing.findSubmatch(re, allocator, input);
     defer if (subs) |x| allocator.free(x);
 
-    const all = try re.findAll(allocator, input, -1);
+    const all = try testing.findAll(re, allocator, input, -1);
     defer if (all) |x| allocator.free(x);
-    const all_idx = try re.findAllIndex(allocator, input, -1);
+    const all_idx = try testing.findAllIndex(re, allocator, input, -1);
     defer if (all_idx) |x| allocator.free(x);
-    const all_sub_idx = try re.findAllSubmatchIndex(allocator, input, -1);
-    defer if (all_sub_idx) |x| regex.Regexp.freeAllSubmatchIndex(allocator, x);
-    const all_sub = try re.findAllSubmatch(allocator, input, -1);
-    defer if (all_sub) |x| regex.Regexp.freeAllSubmatch(allocator, x);
-
-    const repl = try re.replaceAll(allocator, input, "${word}:$2/$$");
-    defer allocator.free(repl);
-    const literal = try re.replaceAllLiteral(allocator, input, "$1");
-    defer allocator.free(literal);
-    const func = try re.replaceAllFunc(allocator, input, {}, upper);
-    defer allocator.free(func);
-
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(allocator);
-    var it = try re.matches(allocator, input, -1);
-    defer it.deinit();
-    while (try it.next()) |m| try re.expand(allocator, &buf, "<$1|${word}>", input, m);
-
-    const pieces = try re.split(allocator, input, -1);
-    defer if (pieces) |x| allocator.free(x);
+    const all_sub_idx = try testing.findAllSubmatchIndex(re, allocator, input, -1);
+    defer if (all_sub_idx) |x| testing.freeAllSubmatchIndex(allocator, x);
 
     var scratch = regex.Scratch.init(allocator);
     defer scratch.deinit();
@@ -118,13 +96,9 @@ fn allApis(allocator: std.mem.Allocator, re: *const regex.Regexp, input: []const
     var sit = try re.matchesScratch(&scratch, input, -1);
     defer sit.deinit();
     while (try sit.next()) |_| {}
-    var pit = try re.splitIteratorScratch(&scratch, input, 2);
-    defer pit.deinit();
-    while (try pit.next()) |_| {}
 
     const quoted = try regex.quoteMeta(allocator, "a+b[0]");
     defer allocator.free(quoted);
-    _ = try regex.match(allocator, re.string(), input);
 }
 
 test "OOM: every result API, on every engine" {
@@ -172,11 +146,11 @@ test "OOM: nested matchesScratch iterators on one scratch" {
 }
 
 fn pikeApis(allocator: std.mem.Allocator, re: *const regex.Regexp, input: []const u8) !void {
-    const one = try re.findSubmatchIndex(allocator, input);
+    const one = try testing.findSubmatchIndex(re, allocator, input);
     defer if (one) |m| allocator.free(m);
     try std.testing.expect(one != null);
-    const all = try re.findAllSubmatchIndex(allocator, input, -1);
-    defer if (all) |m| regex.Regexp.freeAllSubmatchIndex(allocator, m);
+    const all = try testing.findAllSubmatchIndex(re, allocator, input, -1);
+    defer if (all) |m| testing.freeAllSubmatchIndex(allocator, m);
     try std.testing.expect(all != null);
 }
 

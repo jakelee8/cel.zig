@@ -60,12 +60,25 @@ pub const PreparedContext = struct {
     destroy: *const fn (std.mem.Allocator, *anyopaque) void,
 };
 
+/// Which dynamic functions a lookup takes first. It goes through the whole
+/// chain of environments once for each rank, so a function of one rank is in
+/// front of every function of a later rank, in every order of declaration.
+pub const Rank = enum {
+    /// A function of the host or of a library.
+    ordinary,
+    /// A library that replaces a function of the standard library.
+    engine,
+    /// A function of the standard library that a library can replace.
+    default,
+};
+
 pub const DynamicFunction = struct {
     name: []const u8,
     receiver_style: bool,
     match: DynamicMatcher,
     implementation: FunctionImpl,
     precompile: ?Precompile = null,
+    rank: Rank = .ordinary,
 };
 
 pub const ResolutionRef = struct {
@@ -464,6 +477,20 @@ pub const Env = struct {
         implementation: FunctionImpl,
         precompile: ?Precompile,
     ) !u32 {
+        return self.addFallbackFunction(name, receiver_style, matcher, implementation, precompile, .ordinary);
+    }
+
+    /// A dynamic function that a call reaches only when no function of an
+    /// earlier rank fits, in this environment and its parents.
+    pub fn addFallbackFunction(
+        self: *Env,
+        name: []const u8,
+        receiver_style: bool,
+        matcher: DynamicMatcher,
+        implementation: FunctionImpl,
+        precompile: ?Precompile,
+        rank: Rank,
+    ) !u32 {
         const owned_name = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(owned_name);
 
@@ -474,6 +501,7 @@ pub const Env = struct {
             .match = matcher,
             .implementation = implementation,
             .precompile = precompile,
+            .rank = rank,
         });
         return idx;
     }
@@ -549,18 +577,23 @@ pub const Env = struct {
         receiver_style: bool,
         params: []const types.TypeRef,
     ) ?DynamicResolution {
-        return self.findDynamicFunctionIn(self, 0, name, receiver_style, params);
+        for (std.enums.values(Rank)) |rank| {
+            if (self.findDynamicFunctionIn(self, 0, rank, name, receiver_style, params)) |resolved| return resolved;
+        }
+        return null;
     }
 
     fn findDynamicFunctionIn(
         self: *const Env,
         query_env: *const Env,
         depth: u32,
+        rank: Rank,
         name: []const u8,
         receiver_style: bool,
         params: []const types.TypeRef,
     ) ?DynamicResolution {
         for (self.dynamic_functions.items, 0..) |fn_decl, i| {
+            if (fn_decl.rank != rank) continue;
             if (fn_decl.receiver_style != receiver_style) continue;
             if (!std.mem.eql(u8, fn_decl.name, name)) continue;
             const result = fn_decl.match(query_env, params) orelse continue;
@@ -573,7 +606,7 @@ pub const Env = struct {
             };
         }
         const parent = self.parent orelse return null;
-        return parent.findDynamicFunctionIn(query_env, depth + 1, name, receiver_style, params);
+        return parent.findDynamicFunctionIn(query_env, depth + 1, rank, name, receiver_style, params);
     }
 
     pub fn findOverloadScoped(
@@ -618,22 +651,26 @@ pub const Env = struct {
         defer candidate_storage.deinit(allocator);
         var small_buffer: [256]u8 = undefined;
 
-        if (!absolute and self.container != null and self.container.?.len != 0) {
-            var prefix_len = self.container.?.len;
-            while (true) {
-                const candidate = try buildScopedName(
-                    allocator,
-                    &candidate_storage,
-                    small_buffer[0..],
-                    self.container.?[0..prefix_len],
-                    name,
-                );
-                if (self.findDynamicFunction(candidate, receiver_style, params)) |resolved| return resolved;
+        // All prefixes of one rank come before the next rank.
+        for (std.enums.values(Rank)) |rank| {
+            if (!absolute and self.container != null and self.container.?.len != 0) {
+                var prefix_len = self.container.?.len;
+                while (true) {
+                    const candidate = try buildScopedName(
+                        allocator,
+                        &candidate_storage,
+                        small_buffer[0..],
+                        self.container.?[0..prefix_len],
+                        name,
+                    );
+                    if (self.findDynamicFunctionIn(self, 0, rank, candidate, receiver_style, params)) |resolved| return resolved;
 
-                prefix_len = std.mem.lastIndexOfScalar(u8, self.container.?[0..prefix_len], '.') orelse break;
+                    prefix_len = std.mem.lastIndexOfScalar(u8, self.container.?[0..prefix_len], '.') orelse break;
+                }
             }
+            if (self.findDynamicFunctionIn(self, 0, rank, name, receiver_style, params)) |resolved| return resolved;
         }
-        return self.findDynamicFunction(name, receiver_style, params);
+        return null;
     }
 
     pub fn addMessage(self: *Env, name: []const u8) !types.TypeRef {

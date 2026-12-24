@@ -17,6 +17,8 @@ pub const util = @import("util.zig");
 // Top-level convenience aliases
 // ---------------------------------------------------------------------------
 
+/// What the root file of a program can set, as `pub const cel_options`.
+pub const Options = @import("options.zig").Options;
 pub const Env = env.Env;
 pub const EnvOption = env.EnvOption;
 pub const Library = env.Library;
@@ -44,6 +46,8 @@ pub const protos = library.stdlib_ext.proto_library;
 pub const lists = library.list_ext.list_library;
 pub const sets = library.set_ext.set_library;
 pub const regex = library.cel_regex.regex_library;
+/// The engine with RE2 syntax for `matches`. `regex` includes it.
+pub const re2 = library.cel_regex.re2_library;
 pub const json = library.json_ext.json_library;
 pub const maps = library.maps_ext.maps_library;
 pub const format = library.format_ext.format_library;

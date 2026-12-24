@@ -1,3 +1,5 @@
+// Changed for cel.zig, see CHANGES.md: the search charges the meter of its
+// `Scratch`.
 //! The bitstate backtracker, porting Go's `regexp/backtrack.go`.
 //!
 //! For small programs and inputs, a backtracking search with a (pc, pos)
@@ -24,6 +26,7 @@ pub const Job = struct { pc: u32, arg: bool, pos: i64 };
 
 const BitState = struct {
     allocator: std.mem.Allocator,
+    meter: @FieldType(Scratch, "meter"),
     p: *const Prog,
     input: Input,
     longest: bool,
@@ -48,7 +51,7 @@ const BitState = struct {
         }
     }
 
-    fn tryBacktrack(b: *BitState, start_pc: u32, start_pos: i64) !bool {
+    fn tryBacktrack(b: *BitState, start_pc: u32, start_pos: i64) exec.Error!bool {
         const longest = b.longest;
         try b.push(start_pc, start_pos, false);
         while (b.jobs.items.len > 0) {
@@ -60,6 +63,7 @@ const BitState = struct {
             process: while (true) {
                 if (need_check and !b.shouldVisit(pc, pos)) break :process;
                 need_check = true;
+                try exec.chargeStep(b.meter);
                 const inst = &b.p.insts[pc];
                 switch (inst.op) {
                     .fail => unreachable,
@@ -141,6 +145,7 @@ const BitState = struct {
                         if (b.cap.len > 1) b.cap[1] = pos;
                         const old = b.matchcap[1];
                         if (old == -1 or (longest and pos > 0 and pos > old)) {
+                            try exec.chargeBytes(b.meter, @sizeOf(i64) * b.cap.len);
                             @memcpy(b.matchcap, b.cap);
                         }
                         if (!longest) return true;
@@ -156,7 +161,7 @@ const BitState = struct {
 
 /// Run the backtracker over `input` from `pos`, writing submatches to `caps`.
 /// Mirrors Go's `(*Regexp).backtrack`.
-pub fn backtrack(scratch: *Scratch, e: *const Engine, input: Input, pos: usize, caps: []i64) !bool {
+pub fn backtrack(scratch: *Scratch, e: *const Engine, input: Input, pos: usize, caps: []i64) exec.Error!bool {
     const p = e.prog;
     const cond = e.cond;
     const accel = &e.accel;
@@ -172,6 +177,8 @@ pub fn backtrack(scratch: *Scratch, e: *const Engine, input: Input, pos: usize, 
     const bufs = try scratch.bitBufs(caps.len, visited_size);
     const work = bufs.work;
     const visited = bufs.visited;
+    // Every search clears them, also one that ends after a few steps.
+    try exec.chargeBytes(scratch.meter, @sizeOf(i64) * (work.len + caps.len) + @sizeOf(u32) * visited.len);
     @memset(work, -1);
     @memset(caps, -1);
     @memset(visited, 0);
@@ -179,6 +186,7 @@ pub fn backtrack(scratch: *Scratch, e: *const Engine, input: Input, pos: usize, 
     scratch.jobs.clearRetainingCapacity();
     var b = BitState{
         .allocator = scratch.allocator,
+        .meter = scratch.meter,
         .p = p,
         .input = input,
         .longest = e.longest,

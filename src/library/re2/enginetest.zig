@@ -1,8 +1,11 @@
+// Changed for cel.zig, see CHANGES.md: searches go through `testing.zig`, and
+// the deep programs fit the limit on instructions.
 //! Engine regression tests. Expected results were recorded from Go 1.27.1's
 //! regexp.
 
 const std = @import("std");
 const regex = @import("regexp.zig");
+const testing = @import("testing.zig");
 
 const ta = std.testing.allocator;
 
@@ -13,7 +16,7 @@ fn repeated(a: std.mem.Allocator, unit: []const u8, n: usize) ![]u8 {
 }
 
 fn expectSubmatch(a: std.mem.Allocator, re: *const regex.Regexp, input: []const u8, want: ?[]const i64) !void {
-    const got = try re.findSubmatchIndex(a, input);
+    const got = try testing.findSubmatchIndex(re, a, input);
     defer if (got) |g| a.free(g);
     if (want) |w| {
         try std.testing.expect(got != null);
@@ -25,19 +28,15 @@ fn expectSubmatch(a: std.mem.Allocator, re: *const regex.Regexp, input: []const 
 
 // --- The Pike VM's epsilon closure must not recurse natively ---
 //
-// Each program is far past the size that overflowed an 8 MB native stack
-// with the recursive `add` (about 21k `a??`, 10k `()`, 20k alternatives in a
-// Debug build). Go answers all of them. Inputs longer than the bitstate
-// limit are irrelevant here: programs over 500 instructions always run on
-// the Pike VM. The deep tests allocate from an arena because a 100k-thread
-// run through the checking test allocator alone takes seconds in Debug.
+// Programs near the limit on instructions, whose epsilon closure is as long as
+// they are. Programs over 500 instructions always run on the Pike VM.
 
 test "deep program: long run of lazy optionals" {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var re = try regex.compile(a, try repeated(a, "a??", 150_000));
-    try std.testing.expect(re.prog.insts.len > 300_000);
+    var re = try regex.compile(a, try repeated(a, "a??", 4_999));
+    try std.testing.expectEqual(@as(usize, 10_000), re.prog.insts.len);
     try expectSubmatch(a, &re, "xyzxyzxyz", &.{ 0, 0 });
     try expectSubmatch(a, &re, "aax", &.{ 0, 0 });
 }
@@ -46,10 +45,10 @@ test "deep program: long run of empty captures" {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const n = 60_000;
-    var re = try regex.compile(a, try repeated(a, "()", n));
-    try std.testing.expect(try re.match(a, "xyzxyzxyz"));
-    const got = (try re.findSubmatchIndex(a, "xyzxyzxyz")).?;
+    const n = 3_332;
+    const re = try regex.compile(a, try repeated(a, "()", n));
+    try std.testing.expect(try testing.match(re, a, "xyzxyzxyz"));
+    const got = (try testing.findSubmatchIndex(re, a, "xyzxyzxyz")).?;
     try std.testing.expectEqual(@as(usize, 2 * (n + 1)), got.len);
     for (got) |x| try std.testing.expectEqual(@as(i64, 0), x);
 }
@@ -59,15 +58,15 @@ test "deep program: wide alternation of distinct runes" {
     defer arena.deinit();
     const a = arena.allocator();
     var buf: std.ArrayList(u8) = .empty;
-    const n = 60_000;
+    const n = 2_000;
     for (0..n) |k| {
         if (k > 0) try buf.append(a, '|');
         try buf.print(a, "\\x{{{X}}}z", .{0x10000 + k});
     }
     var re = try regex.compile(a, buf.items);
-    try std.testing.expect(!try re.match(a, "xyzxyzxyz"));
-    // The last alternative, U+1EA5F, preceded by two ASCII bytes.
-    try expectSubmatch(a, &re, "ab\u{1EA5F}z", &.{ 2, 7 });
+    try std.testing.expect(!try testing.match(re, a, "xyzxyzxyz"));
+    // The last alternative, U+107CF, preceded by two ASCII bytes.
+    try expectSubmatch(a, &re, "ab\u{107CF}z", &.{ 2, 7 });
 }
 
 // --- Runes UTF-8 cannot encode in a literal prefix ---
@@ -125,9 +124,9 @@ test "matching with an unencodable rune in the literal prefix" {
         var re = try regex.compile(ta, c.p);
         defer re.deinit();
         try expectSubmatch(ta, &re, c.in, c.want);
-        try std.testing.expectEqual(c.want != null, try re.match(ta, c.in));
+        try std.testing.expectEqual(c.want != null, try testing.match(re, ta, c.in));
         try std.testing.expectEqual(c.want != null, try re.matchScratch(&scratch, c.in));
-        const fi = try re.findIndex(ta, c.in);
+        const fi = try testing.findIndex(re, ta, c.in);
         try std.testing.expectEqual(c.want != null, fi != null);
         if (fi) |m| {
             try std.testing.expectEqual(c.want.?[0], @as(i64, @intCast(m.start)));
@@ -177,18 +176,18 @@ const cross_inputs = [_][]const u8{
 const Outcome = struct { m: bool, s: ?[]i64, all: ?[][]i64 };
 
 fn outcome(re: *const regex.Regexp, in: []const u8) !Outcome {
-    const s = try re.findSubmatchIndex(ta, in);
+    const s = try testing.findSubmatchIndex(re, ta, in);
     errdefer if (s) |x| ta.free(x);
     return .{
-        .m = try re.match(ta, in),
+        .m = try testing.match(re, ta, in),
         .s = s,
-        .all = try re.findAllSubmatchIndex(ta, in, -1),
+        .all = try testing.findAllSubmatchIndex(re, ta, in, -1),
     };
 }
 
 fn freeOutcome(o: Outcome) void {
     if (o.s) |s| ta.free(s);
-    if (o.all) |a| regex.Regexp.freeAllSubmatchIndex(ta, a);
+    if (o.all) |a| testing.freeAllSubmatchIndex(ta, a);
 }
 
 fn expectSameOutcome(want: Outcome, got: Outcome) !void {
@@ -239,11 +238,13 @@ test "anchored Pike VM starts threads only at the beginning" {
     var re = try regex.compile(ta, "\\A(a|ab)(c|bcd)?");
     defer re.deinit();
     re.engine.mode = .pike;
-    const all = (try re.findAllSubmatchIndex(ta, "abcdabcd", -1)).?;
-    defer regex.Regexp.freeAllSubmatchIndex(ta, all);
+    const all = (try testing.findAllSubmatchIndex(re, ta, "abcdabcd", -1)).?;
+    defer testing.freeAllSubmatchIndex(ta, all);
     try std.testing.expectEqual(@as(usize, 1), all.len);
     try std.testing.expectEqualSlices(i64, &.{ 0, 4, 0, 1, 1, 4 }, all[0]);
-    var it = try re.matches(ta, "xab", -1);
+    var scratch = regex.Scratch.init(ta);
+    defer scratch.deinit();
+    var it = try re.matchesScratch(&scratch, "xab", -1);
     defer it.deinit();
     try std.testing.expect(try it.next() == null);
 }
