@@ -197,6 +197,43 @@ test "validators of the parent run first, and a warning keeps the program" {
     program.deinit();
 }
 
+/// Reports the first string of the expression, with a message that it does not
+/// own.
+fn quotes(allocator: std.mem.Allocator, program: *const cel.Program, result: *cel.ValidationResult) anyerror!void {
+    const root = program.ast.node(program.ast.root.?);
+    try result.issues.append(allocator, .{ .message = program.ast.strings.get(root.data.literal_string), .offset = 0, .severity = .err });
+}
+
+test "an issue keeps its message when the program is rejected" {
+    var environment = try cel.Env.init(gpa, &.{cel.validators(&.{quotes})});
+    defer environment.deinit();
+    var outcome = try cel.compileWithIssues(gpa, &environment, "'not allowed'");
+    defer outcome.deinit();
+    try std.testing.expectEqualStrings("not allowed", outcome.issues.issues.items[0].message);
+    var result = cel.compileWithDiagnostic(gpa, &environment, "'not allowed'");
+    defer result.deinit();
+    try std.testing.expectEqualStrings("not allowed", result.err.message);
+}
+
+fn hostTime(allocator: std.mem.Allocator, args: []const cel.Value) cel.env.EvalError!cel.Value {
+    return args[0].clone(allocator);
+}
+
+test "the time literal validator judges only the standard functions" {
+    for ([_]cel.EnvOption{ cel.abbreviation("acme.timestamp"), cel.container("acme") }) |option| {
+        var environment = try cel.Env.init(gpa, &.{ option, cel.validators(&.{validate.timeLiteralValidator}) });
+        defer environment.deinit();
+        const string_type = environment.types.builtins.string_type;
+        _ = try environment.addFunction("acme.timestamp", false, &.{string_type}, string_type, hostTime);
+        var program = try cel.compile(gpa, &environment, "timestamp('x')");
+        program.deinit();
+        try expectCompileError(error.ValidationFailed, &environment, ".timestamp('x')");
+    }
+    var environment = try cel.Env.init(gpa, &.{cel.validators(&.{validate.timeLiteralValidator})});
+    defer environment.deinit();
+    try expectCompileError(error.ValidationFailed, &environment, "duration('long')");
+}
+
 test "a validator's OutOfMemory passes on" {
     var environment = try cel.Env.init(gpa, &.{cel.validators(&.{exhausts})});
     defer environment.deinit();
@@ -308,6 +345,10 @@ test "each parse limit at its bound and one beyond" {
     const two_additions = 2 * cel.parse.parser.stackWeight(.arithmetic);
     try expectLimit(.{ .stack_bytes = two_additions }, null, "1 + 1 + 1");
     try expectLimit(.{ .stack_bytes = two_additions - 1 }, error.ExpressionNestingExceeded, "1 + 1 + 1");
+    // No limit: a weight above u32 saturates.
+    const endless = try repeated("1 + ", "1", "", 500_000);
+    defer gpa.free(endless);
+    try expectLimit(.{ .stack_bytes = std.math.maxInt(u32) }, null, endless);
 
     // The defaults, and limits above them.
     const parens = try repeated("(", "1", ")", 250);

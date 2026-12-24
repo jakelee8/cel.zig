@@ -5,6 +5,7 @@ const cel_time = @import("../library/cel_time.zig");
 const value_mod = @import("../env/value.zig");
 const optimize = @import("../compiler/optimize.zig");
 const program_mod = @import("../compiler/program.zig");
+const stdlib = @import("../library/stdlib.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
 
@@ -374,7 +375,9 @@ pub fn timeLiteralValidator(
     if (program.ast.root) |root| try walkTimeLiterals(allocator, program, result, root);
 }
 
-/// Walks the tree, which leaves out an argument that a macro dropped.
+/// Walks the tree, which leaves out an argument that a macro dropped. A call is
+/// judged by the function that it resolved to: under its name there can be one
+/// of the host, through a container or an abbreviation.
 fn walkTimeLiterals(
     allocator: std.mem.Allocator,
     program: *const Program,
@@ -385,21 +388,18 @@ fn walkTimeLiterals(
     while (children.next()) |child| try walkTimeLiterals(allocator, program, result, child);
 
     const node = program.ast.node(index);
-    const call = switch (node.data) {
-        .call => |call| call,
-        else => return,
-    };
-    if (call.name.segments.len != 1 or call.args.len < 1) return;
-    const name = program.ast.strings.get(program.ast.name_segments.items[call.name.segments.start]);
-    const literal = switch (program.ast.node(program.ast.expr_ranges.items[call.args.start]).data) {
+    const resolution = program.call_resolution.items[@backingInt(index)];
+    if (node.data != .call or node.data.call.args.len < 1 or resolution != .dynamic) return;
+    const literal = switch (program.ast.node(program.ast.expr_ranges.items[node.data.call.args.start]).data) {
         .literal_string => |id| program.ast.strings.get(id),
         else => return,
     };
-    if (std.mem.eql(u8, name, "duration")) {
+    const implementation = program.env.dynamicFunctionAt(resolution.dynamic.ref).implementation;
+    if (implementation == &stdlib.evalDuration) {
         _ = cel_time.parseDuration(literal) catch {
             try report(allocator, result, node.where.start, "invalid duration literal: \"{s}\"", .{literal});
         };
-    } else if (std.mem.eql(u8, name, "timestamp")) {
+    } else if (implementation == &stdlib.evalTimestamp) {
         _ = cel_time.parseTimestamp(literal) catch {
             try report(allocator, result, node.where.start, "invalid timestamp literal: \"{s}\"", .{literal});
         };

@@ -104,9 +104,9 @@ pub const StackKind = enum {
 };
 
 /// The largest stack weight of an expression. The weight is the Debug stack,
-/// in bytes, that checking, optimizing, evaluating, estimating, unparsing and
-/// freeing recurse through, so this leaves a quarter of the 8 MiB default
-/// stack of a main thread.
+/// in bytes, that checking, optimizing, evaluating, estimating, validating,
+/// unparsing, freeing and the copy of a macro's argument recurse through, so
+/// this leaves a quarter of the 8 MiB default stack of a main thread.
 pub const max_stack_weight: u32 = 6 * 1024 * 1024;
 
 /// The Debug stack, in bytes, that one node of `kind` adds to the recursion
@@ -203,7 +203,7 @@ const Parser = struct {
     /// Adds a node, or rejects an expression too tall for the stack of the
     /// functions that recurse over it.
     fn addNode(self: *Parser, node: ast.Node) Error!ast.Index {
-        const weight = stackWeight(self.stackKind(node.data)) + self.childWeight(node.data);
+        const weight = stackWeight(self.stackKind(node.data)) +| self.childWeight(node.data);
         if (weight > self.options.limits.stack_bytes) return Error.ExpressionNestingExceeded;
         if (self.ast.nodes.items.len >= self.options.limits.nodes) return Error.ExpressionTooLarge;
         try self.weights.append(weight);

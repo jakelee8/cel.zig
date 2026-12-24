@@ -383,7 +383,7 @@ fn evalDyn(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Eval
     return args[0].clone(allocator);
 }
 
-fn evalDuration(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+pub fn evalDuration(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1) return value.RuntimeError.TypeMismatch;
     return switch (args[0]) {
         .duration => args[0].clone(allocator),
@@ -392,7 +392,7 @@ fn evalDuration(allocator: std.mem.Allocator, args: []const value.Value) cel_env
     };
 }
 
-fn evalTimestamp(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+pub fn evalTimestamp(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1) return value.RuntimeError.TypeMismatch;
     return switch (args[0]) {
         .timestamp => args[0].clone(allocator),

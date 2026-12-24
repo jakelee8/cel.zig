@@ -102,6 +102,13 @@ fn validated(analysis_allocator: std.mem.Allocator, environment: *env.Env, tree:
     var issues: validate.ValidationResult = .{ .issues = .empty, .allocator = analysis_allocator };
     errdefer issues.deinit();
     try validate.runEnvValidators(analysis_allocator, environment, &program, &issues);
+    // The issues outlive a program that is rejected, so no message may point
+    // into it.
+    for (issues.issues.items) |*issue| {
+        if (issue.owned) continue;
+        issue.message = try analysis_allocator.dupe(u8, issue.message);
+        issue.owned = true;
+    }
     if (!issues.hasErrors()) return .{ .program = program, .issues = issues };
     program.deinit();
     return .{ .program = null, .issues = issues };
