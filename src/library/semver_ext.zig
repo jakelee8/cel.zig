@@ -31,7 +31,7 @@ const Identifier = union(enum) {
     }
 };
 
-/// A version, parsed once. Its build metadata decides nothing and is not kept.
+/// A version, parsed once. Its build metadata decides nothing.
 const SemverValue = struct {
     /// The text, which the identifiers of `pre` point into.
     source: []u8,
@@ -39,6 +39,9 @@ const SemverValue = struct {
     minor: u64,
     patch: u64,
     pre: []Identifier,
+    /// The bytes at the end of `source` that follow the three numbers: the
+    /// prerelease and the build metadata, each with its `-` or `+`.
+    suffix_len: usize,
 
     fn deinit(self: SemverValue, allocator: std.mem.Allocator) void {
         allocator.free(self.pre);
@@ -78,6 +81,14 @@ fn installSemverLibrary(environment: *cel_env.Env) !void {
     _ = try environment.addFunction("isGreaterThan", true, &.{ semver_ty, semver_ty }, t.bool_type, evalSemverGreaterThan);
     _ = try environment.addFunction("isLessThan", true, &.{ semver_ty, semver_ty }, t.bool_type, evalSemverLessThan);
     _ = try environment.addFunction("compareTo", true, &.{ semver_ty, semver_ty }, t.int_type, evalSemverCompareTo);
+    _ = try environment.addFunction("string", false, &.{semver_ty}, t.string_type, evalStringSemver);
+}
+
+/// The version as `String` of blang/semver writes it.
+fn evalStringSemver(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+    const semver = try extractSemver(args);
+    const suffix = semver.source[semver.source.len - semver.suffix_len ..];
+    return .{ .string = try std.fmt.allocPrint(allocator, "{d}.{d}.{d}{s}", .{ semver.major, semver.minor, semver.patch, suffix }) };
 }
 
 fn evalSemver(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -190,6 +201,7 @@ fn parseSemver(allocator: std.mem.Allocator, text: []const u8, normalize: bool) 
     if (count != 3) return value.RuntimeError.TypeMismatch;
 
     var patch = parts[2];
+    const suffix_len = patch.len - (std.mem.indexOfAny(u8, patch, "-+") orelse patch.len);
     if (std.mem.indexOfScalar(u8, patch, '+')) |plus| {
         var build = std.mem.splitScalar(u8, patch[plus + 1 ..], '.');
         while (build.next()) |identifier| {
@@ -222,7 +234,7 @@ fn parseSemver(allocator: std.mem.Allocator, text: []const u8, normalize: bool) 
             } else .{ .number = try parseComponent(identifier) };
         }
     }
-    return .{ .source = source, .major = major, .minor = minor, .patch = patch_number, .pre = pre };
+    return .{ .source = source, .major = major, .minor = minor, .patch = patch_number, .pre = pre, .suffix_len = suffix_len };
 }
 
 fn isIdentifier(text: []const u8) bool {
@@ -290,6 +302,17 @@ test "semver library supports validation and comparison" {
         "isSemver('v1.0', true)",
         "semver('v01.01', true) == semver('1.1.0')",
         "semver('1.2.3').compareTo(semver('2.0.0')) == -1",
+    });
+}
+
+test "string of a version writes it as cel-go does" {
+    try expectAllTrue(semver_library, &.{
+        "string(semver('1.2.3')) == '1.2.3'",
+        "string(semver('1.2.3-beta.1+build.007')) == '1.2.3-beta.1+build.007'",
+        "string(semver('1.2.3+b')) == '1.2.3+b'",
+        "string(semver('v01.02', true)) == '1.2.0'",
+        "string(semver('v00.001.00-alpha.1+007', true)) == '0.1.0-alpha.1+007'",
+        "string(semver('1.2.00-1', true)) == '1.2.0-1'",
     });
 }
 

@@ -4277,6 +4277,7 @@ const library_calls = [_][]const u8{
     "[semver('1.2.3-a+b'), semver('v1.2', true), isSemver('1.2.3'), isSemver('v1', true), semver('1.2.3').major()]",
     "[semver('1.2.3').minor(), semver('1.2.3').patch(), semver('1.2.3').isGreaterThan(semver('1.0.0'))]",
     "[semver('1.2.3').isLessThan(semver('1.0.0')), semver('1.2.3').compareTo(semver('1.0.0'))]",
+    "string(semver('1.2.3-a+b'))",
     // urls
     "[url('https://h:1/a b?k=%61&j&k=c'), isURL('/a'), url('https://h/a').getScheme(), url('https://h:1/a').getHost()]",
     "[url('https://[::1]/a').getHostname(), url('https://h:1').getPort(), url('https://h/a b').getEscapedPath()]",
