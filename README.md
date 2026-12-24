@@ -33,7 +33,7 @@ Beyond the CEL standard library:
 
 | Library | Functions |
 |---------|-----------|
-| **strings** | charAt, indexOf, lastIndexOf, lowerAscii, upperAscii, replace, split, substring, trim, join, reverse, format, `strings.quote` |
+| **strings** | charAt, indexOf, lastIndexOf, lowerAscii, upperAscii, replace, split, substring, trim, join, reverse, format ([text](#strings-and-numbers-as-text)), `strings.quote` |
 | **math** | abs, ceil, floor, round, sign, sqrt, trunc, greatest, least, isNaN, isInf, isFinite, bitAnd/Or/Xor/Not, bitShiftLeft/Right |
 | **lists** | sort, sortBy, flatten, slice, distinct, reverse, range, zip, first, last, sum, min, max, indexOf, lastIndexOf, isSorted, hasAll, hasAny, hasExactly, hasOnly, `lists.setAtIndex`, `lists.insertAtIndex`, `lists.removeAtIndex`. `cel.listsWith(.{ .max_range = n })` is this library with a cap for `lists.range` |
 | **sets** | contains, equivalent, intersects |
@@ -43,9 +43,9 @@ Beyond the CEL standard library:
 | **maps** | merge |
 | **format** | the named formats of Kubernetes, such as `format.dns1123Label`, `format.uri` and `format.uuid`, `format.named` and validate |
 | **hash** | fnv64a, md5, sha256 |
-| **network** | ip, cidr, isIP, isCIDR, `ip.isCanonical`, string, family, isUnspecified, isLoopback, isGlobalUnicast, isLinkLocalMulticast, isLinkLocalUnicast, containsIP, containsCIDR, masked, isMask, prefixLength. A CIDR keeps its address as written, which `ip()`, `string()` and `==` read |
-| **semver** | semver, isSemver, major, minor, patch, compareTo, isGreaterThan, isLessThan |
-| **url** | url, isURL, getScheme, getHost, getHostname, getPort, getEscapedPath, getQuery |
+| **network** | [ip](#addresses), cidr, isIP, isCIDR, `ip.isCanonical`, string, family, isUnspecified, isLoopback, isGlobalUnicast, isLinkLocalMulticast, isLinkLocalUnicast, containsIP, containsCIDR, masked, isMask, prefixLength. A CIDR keeps its address as written, which `ip()`, `string()` and `==` read |
+| **semver** | [semver](#semantic-versions), isSemver, major, minor, patch, compareTo, isGreaterThan, isLessThan |
+| **url** | [url](#urls), isURL, getScheme, getHost, getHostname, getPort, getEscapedPath, getQuery |
 | **jsonpatch** | `jsonpatch.escapeKey`, which escapes a key for a JSON Pointer. It builds and applies no patch |
 | **encoders** (standard) | base64.encode, base64.decode, base64.encodeUrl, base64.decodeUrl |
 | **protos** | `proto.hasExt` and `proto.getExt` for proto2 extensions |
@@ -454,7 +454,9 @@ Out of memory, budget, deadline and cancel errors are returned even where `||`, 
 
 Every registered function, of a host too, gets an allocator that charges the limits and is valid only during the call. A function that keeps an allocator in state of its own must use one that it was given at setup. Work that grows faster than the size of the arguments is charged with `cel.eval.limits.charge(allocator, steps)`, on the allocator that the function got: an allocator that wraps it hides the meter.
 
-A deadline can be passed by one linear function over its arguments. With only a deadline, memory is bounded by time alone: pass a limited allocator for a hard cap. Two things are not charged by their size: a host value whose `clone` copies only a handle, and a value that a `before_eval` hook returns. A host value that `evaluateTracked` keeps counts as its handle.
+A deadline can be passed by one linear function over its arguments. With only a deadline, memory is bounded by time alone: pass a limited allocator for a hard cap.
+
+A comparison of two host values, and a value that `evaluateTracked` keeps, are charged by the `size` of the `HostValueVTable`: the bytes that a value holds and that `eql` can read. The host types of cel.zig give it. A host type without it is charged as its handle, and so is a value that a `before_eval` hook returns.
 
 A `wasm32-freestanding` build has no clock and no deadline. The budget, the cost and the cancel flag work there.
 
@@ -470,7 +472,7 @@ A `wasm32-freestanding` build has no clock and no deadline. The budget, the cost
 | Nesting of a value that an evaluation reads | 256 lists, maps, messages and optionals | `Overflow` |
 | The `json` functions | 250 levels | an error, and none from `json.parse` |
 | Protobuf decoding | 100 levels | error |
-| Precision in `format` | 1000 | error |
+| Precision in `format` | 100 | error |
 | Regular expression, small engine | groups nest to 250, a repeat count to 1000, 10,000 instructions | `TypeMismatch` |
 | Regular expression, `cel.re2` | a syntax tree 250 high, repeat counts whose product is 1000, 10,000 instructions, 200,000 class ranges | `TypeMismatch` |
 
@@ -541,7 +543,7 @@ pub const cel_options: cel.Options = .{ .regex_unicode = false };
 
 ### Addresses
 
-`ip` and `cidr` reject IPv4-mapped addresses, in each spelling.
+`ip`, `cidr` and the functions that take their text read an address as cel-go does, by the rules of Go's `netip`, and `string` writes it in the form of `netip`. They reject zones, and IPv4-mapped addresses in each spelling.
 
 ### `lists.range`
 
@@ -551,7 +553,7 @@ pub const cel_options: cel.Options = .{ .regex_unicode = false };
 
 `cel.json` has two writers. `json.marshal` writes each number as a number and takes string keys only, and rejects NaN and the infinities. `json.encode` writes what cel-go writes: an integer beyond 2^53-1, NaN and an infinity are strings, int, uint and bool map keys are written as text, `<`, `>` and `&` are escaped, and durations and timestamps have 0, 3, 6 or 9 digits of a second. A message has its field names, where cel-go writes the names of the protobuf JSON mapping.
 
-`json.parse` and `json.parseStrict` take a string or bytes and return an optional, which holds nothing for text that is no JSON. A number is an `int` when it is written as one and fits, else a `double`, where `json.unmarshal` also gives a `uint`. `parseStrict` rejects repeated keys and unpaired surrogates, which `parse` reads as the last value and as U+FFFD.
+`json.parse` and `json.parseStrict` take a string or bytes and return an optional, which holds nothing for text that is no JSON. A number is an `int` when it is written as one and fits, else a `double`, where `json.unmarshal` also gives a `uint`. `parseStrict` rejects repeated keys, unpaired surrogates and invalid UTF-8, which `parse` reads as the last value and as U+FFFD. Bytes that are no UTF-8 give an empty optional from both.
 
 A second argument names the type to convert to, and the result is then `optional(T)`:
 
@@ -560,7 +562,27 @@ json.parse('"18446744073709551615"', uint)
 json.parse(payload, type(timestamp(0)))
 ```
 
-The types are `bool`, `int`, `uint`, `double`, `string`, `bytes`, `null_type`, `list`, `map`, timestamp and duration, by the rules of cel-go. A value that does not convert gives an empty optional. A message, an enum, a wrapper, `optional_type` or a host type is an error: a function has no access to the fields of a message.
+The types are `bool`, `int`, `uint`, `double`, `string`, `bytes`, `null_type`, `list`, `map`, timestamp and duration, by the rules of cel-go. A value that does not convert gives an empty optional, also a string with text after the number, such as `"1}"`, which cel-go reads as 1. A message, an enum, a wrapper, `optional_type` or a host type is an error: a function has no access to the fields of a message.
+
+## Strings and numbers as text
+
+The strings functions and the conversions follow cel-go. `string` of a double writes it as `%g` of Go, with an exponent below 1e-4 and from 1e6 on, and as `NaN`, `+Inf` or `-Inf`, so `double()` reads it back. `format` writes its own text, `Infinity` for one.
+
+The strings of an activation are not checked for UTF-8. `strings.quote`, the replacement of `regex.replace` and `json.parse` write U+FFFD for a byte that is no UTF-8, as cel-go does. Of the other functions, `size`, `charAt`, `indexOf`, `lastIndexOf` and `substring` reject such a string, and `lowerAscii`, `upperAscii` and `reverse` keep its bytes, where cel-go reads each as U+FFFD.
+
+## Time zones
+
+A timestamp accessor takes `UTC`, an offset such as `-05:30` or `1:00`, or the name of an IANA time zone, which is read from `/usr/share/zoneinfo` or `/var/db/timezone/zoneinfo` on each call. A zone is read as Go reads it: its transitions, and after the last one the rule of its footer. `Local`, which cel-go reads as the zone of the host, is an error.
+
+## URLs
+
+`url` and `isURL` read a text as Kubernetes does, with `url.ParseRequestURI` of Go: an absolute URL or a path that starts with `/`. `format.uri` accepts the same texts. A `#` starts no fragment, and the scheme is given in lower case.
+
+Two results differ from Go. `getEscapedPath` keeps each `%XX` of the text, so that `%2F` does not become a separator, where Go spells the whole path again when it holds a byte that a path cannot hold. `getQuery` keeps an invalid escape as text, where Go drops the pair. It drops a pair with `;`, as Go does, and has no limit on the number of pairs.
+
+## Semantic versions
+
+`semver` and `isSemver` read a version as cel-go does, with and without normalization. Each number of a version, and of its prerelease, fits 64 unsigned bits. `major`, `minor` and `patch` are an error above the range of an `int`.
 
 ## Protobuf
 
@@ -570,6 +592,10 @@ Descriptor-driven protobuf support:
 - Well-known types: `Any`, `Struct`, `Value`, `ListValue`, `Timestamp`, `Duration`
 - Wrapper types: `BoolValue`, `Int32Value`, `Int64Value`, `UInt32Value`, `UInt64Value`, `FloatValue`, `DoubleValue`, `StringValue`, `BytesValue`
 - Proto2 extensions via `proto.hasExt` and `proto.getExt`
+
+A message on the wire, from an `Any`, is read as protobuf reads it. The last value of a scalar field wins, a message field that occurs again is merged, and a map entry replaces the one of its key. A field with another wire type than its declaration is an unknown field. Repeated numbers are read packed or not. An enum keeps 32 bits, and a string must be UTF-8. An `Any` of a type that the `Env` does not have stays as its `type_url` and `value`, and one of a known type whose payload does not decode is an error. The seconds and nanos of a `Timestamp` or `Duration` must be in their range, as protobuf requires, where cel-go carries the nanos over.
+
+A declared message has no `oneof`, so two members of one can both be present.
 
 ## Benchmarks
 
