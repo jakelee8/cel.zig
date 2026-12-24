@@ -1210,7 +1210,9 @@ test "parse rejects chains that are too tall for the stack" {
         var tree = try parse(std.testing.allocator, tallest);
         tree.deinit();
 
-        const source = try repeated("", chain[0], chain[1], fitting + 1);
+        // A fixed length, so that a weight that is too low fails: each link
+        // weighs more than a thousandth of the limit.
+        const source = try repeated("", chain[0], chain[1], 1_000);
         defer std.testing.allocator.free(source);
         try std.testing.expectError(Error.ExpressionNestingExceeded, parse(std.testing.allocator, source));
     }

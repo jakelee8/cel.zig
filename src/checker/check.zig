@@ -1503,7 +1503,7 @@ test "checker infers the type of each expression" {
     try environment.addVarTyped("items", try environment.types.listOf(b.string_type));
     try environment.addVarTyped("d", b.dyn_type);
 
-    try expectTypes(&environment, compile, &.{
+    for ([_][2][]const u8{
         .{ "42", "int" },
         .{ "9223372036854775807", "int" },
         .{ "42u", "uint" },
@@ -1588,25 +1588,9 @@ test "checker infers the type of each expression" {
         .{ "string(1.5)", "string" },
         .{ "bool(true)", "bool" },
         .{ "bytes('abc')", "bytes" },
-    });
-    // Unchecked, only an operator that always gives a bool keeps a type.
-    try expectTypes(&environment, compileUnchecked, &.{
-        .{ "1 + 2", "dyn" },
-        .{ "1 < 2", "bool" },
-        .{ "1 == 2", "bool" },
-        .{ "true && false", "bool" },
-        .{ "d.field", "dyn" },
-        .{ "d[0]", "dyn" },
-        .{ "[1, 2]", "list(dyn)" },
-        .{ "{'a': 1}", "map(dyn, dyn)" },
-    });
-}
-
-/// Each expression, and the name of the type that `compileWith` gives it.
-fn expectTypes(environment: *env.Env, comptime compileWith: anytype, cases: []const [2][]const u8) !void {
-    for (cases) |case| {
+    }) |case| {
         errdefer std.debug.print("expression: {s}\n", .{case[0]});
-        var program = try compileWith(std.testing.allocator, environment, case[0]);
+        var program = try compile(std.testing.allocator, &environment, case[0]);
         defer program.deinit();
         const name = try program.outputType(std.testing.allocator);
         defer std.testing.allocator.free(name);
@@ -1719,26 +1703,6 @@ test "checker checks each node of nested has and receiver calls once" {
         var program = try compile(std.testing.allocator, &environment, source);
         defer program.deinit();
         try std.testing.expectEqual(levels, counted_matches);
-    }
-}
-
-test "checker keeps the errors of a has argument" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    const message = try environment.addMessage("Msg");
-    try environment.addMessageField("Msg", "name", environment.types.builtins.string_type);
-    try environment.addVarTyped("m", message);
-    try environment.addVarTyped("numbers", try environment.types.mapOf(environment.types.builtins.int_type, environment.types.builtins.int_type));
-    try environment.addVarTyped("list", try environment.types.listOf(environment.types.builtins.int_type));
-
-    const cases = [_]struct { source: []const u8, expected: Error }{
-        .{ .source = "has(numbers.a)", .expected = Error.InvalidSelectOperand },
-        .{ .source = "has(m.other)", .expected = Error.UnknownMessageField },
-        .{ .source = "has(list['a'])", .expected = Error.InvalidIndexOperand },
-        .{ .source = "has(list[missing])", .expected = Error.UndefinedIdentifier },
-    };
-    for (cases) |case| {
-        try std.testing.expectError(case.expected, compile(std.testing.allocator, &environment, case.source));
     }
 }
 

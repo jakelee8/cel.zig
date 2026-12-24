@@ -84,10 +84,6 @@ const CountingAllocator = struct {
         };
     }
 
-    fn reset(self: *CountingAllocator) void {
-        self.stats = .{};
-    }
-
     fn recordAlloc(self: *CountingAllocator, len: usize) void {
         self.stats.alloc_calls += 1;
         self.stats.bytes_allocated += len;
@@ -374,10 +370,6 @@ const cost_cases = [_]CostCase{
 };
 
 fn runCostCalibration(writer: anytype) !void {
-    return runCostCalibrationCases(writer, &cost_cases);
-}
-
-fn runCostCalibrationCases(writer: anytype, cases: []const CostCase) !void {
     writer.writeAll("\n=== cost calibration ===\n") catch {};
     writer.writeAll("operation ns_per_eval static_min static_max ratio units\n") catch {};
 
@@ -409,7 +401,7 @@ fn runCostCalibrationCases(writer: anytype, cases: []const CostCase) !void {
     // First, measure baseline (literal) to compute ratios
     var baseline_ns: u64 = 1; // fallback
 
-    for (cases, 0..) |case, case_idx| {
+    for (cost_cases, 0..) |case, case_idx| {
         var program = try cel.compile(std.heap.page_allocator, if (case.re2) &re2_environment else &environment, case.source);
         defer program.deinit();
 
@@ -465,10 +457,7 @@ fn runCostCalibrationCases(writer: anytype, cases: []const CostCase) !void {
 // =========================================================================
 
 fn runEnvBenchmarks(writer: anytype) !void {
-    return runEnvBenchmarksIterations(writer, 1_000);
-}
-
-fn runEnvBenchmarksIterations(writer: anytype, iterations: usize) !void {
+    const iterations = 1_000;
     writer.writeAll("\n=== env benchmarks ===\n") catch {};
     writer.writeAll("operation ns allocs peak_bytes\n") catch {};
 
