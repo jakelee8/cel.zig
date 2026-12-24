@@ -2,6 +2,7 @@ const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
+const parseDecimal = @import("stdlib.zig").parseDecimal;
 
 pub const library = cel_env.Library{
     .name = "cel.lib.ext.network",
@@ -347,7 +348,9 @@ fn parseCIDR(text: []const u8) value.RuntimeError!CIDRValue {
     if (prefix_text.len == 0) return value.RuntimeError.TypeMismatch;
 
     const ip = try parseIP(ip_text);
-    const prefix = std.fmt.parseInt(u8, prefix_text, 10) catch return value.RuntimeError.TypeMismatch;
+    // As Go's `netip`: digits alone, with no leading zero.
+    if (prefix_text.len > 1 and prefix_text[0] == '0') return value.RuntimeError.TypeMismatch;
+    const prefix = parseDecimal(u8, prefix_text) catch return value.RuntimeError.TypeMismatch;
     const max_prefix: u8 = if (ip.family == .ipv4) 32 else 128;
     if (prefix > max_prefix) return value.RuntimeError.TypeMismatch;
     return .{

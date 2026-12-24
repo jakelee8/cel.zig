@@ -340,7 +340,17 @@ test "json.parse converts by the name of the type" {
         // Go reads a hexadecimal float with its exponent only.
         "json.parse('\"0x10\"', type(timestamp(0))) == optional.none()",
         "json.parse('\"0x10p0\"', type(timestamp(0))) == optional.of(timestamp(16))",
+        "json.parse('\"1__0\"', type(timestamp(0))) == optional.none()",
+        "json.parse('\"aR=\"', bytes) == optional.none()",
+        "uint('18') == 18u && int('+18') == 18 && double('0x1p4') == 16.0",
     });
+    for ([_][]const u8{
+        "int('1_0')",          "int('1__0')",          "uint('1_0')",             "uint('+1')",              "uint('-0')",
+        "double('0x10')",      "base64.decode('aR=')", "base64.decodeUrl('aR=')", "base64.decode('a\\na=')", "cidr('1.0.0.0/08')",
+        "cidr('1.0.0.0/1_6')", "cidr('1.0.0.0/+8')",
+    }) |source| {
+        try expectEvalError(error.TypeMismatch, &environment, source);
+    }
     // No function reaches the fields of a message, and only these names convert.
     for ([_][]const u8{
         "json.parse('1', type)",

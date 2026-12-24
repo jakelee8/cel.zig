@@ -2,6 +2,8 @@ const std = @import("std");
 const cel_time = @import("cel_time.zig");
 const cel_env = @import("../env/env.zig");
 const decodeBase64 = @import("stdlib.zig").decodeBase64;
+const parseDecimal = @import("stdlib.zig").parseDecimal;
+const parseGoFloat = @import("stdlib.zig").parseGoFloat;
 const limits = @import("../eval/limits.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
@@ -385,12 +387,10 @@ fn decimalInteger(text: []const u8) ?i128 {
 fn timestampOf(text: []const u8) ?cel_time.Timestamp {
     const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
     if (cel_time.parseTimestamp(trimmed)) |parsed| return parsed else |_| {}
-    if (std.fmt.parseInt(i64, trimmed, 10)) |seconds| {
+    if (parseDecimal(i64, trimmed)) |seconds| {
         return cel_time.Timestamp.fromComponents(seconds, 0) catch null;
     } else |_| {}
-    // Go reads a hexadecimal float with its exponent only.
-    if (std.mem.findAny(u8, trimmed, "xX") != null and std.mem.findAny(u8, trimmed, "pP") == null) return null;
-    const number = std.fmt.parseFloat(f64, trimmed) catch return null;
+    const number = parseGoFloat(trimmed) orelse return null;
     const limit: f64 = @floatFromInt(cel_time.timestamp_max_seconds);
     if (!(@abs(number) <= limit)) return null;
     const seconds: i64 = @intFromFloat(number);

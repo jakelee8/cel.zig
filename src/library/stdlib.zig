@@ -392,7 +392,7 @@ fn base64Decoder(comptime codecs: std.base64.Codecs) cel_env.FunctionImpl {
     }.decode;
 }
 
-/// The bytes of base64 text of `codecs`, whose padding may be left out. Null
+/// The bytes of base64 text of `codecs`, with all its padding or none. Null
 /// when the text is none. The caller frees them. As the decoders of Go, which
 /// cel-go uses, it skips line breaks and does not read the bits of the last
 /// character beyond the last byte.
@@ -418,7 +418,10 @@ pub fn decodeBase64(allocator: std.mem.Allocator, codecs: std.base64.Codecs, tex
             buffer[data - 1] = codecs.alphabet_chars[sextet & ~@as(usize, unread_bits)];
         }
     }
-    while (len % 4 != 0) : (len += 1) buffer[len] = '=';
+    // Text that has padding has all of it, else the decoder rejects its length.
+    if (data == len) {
+        while (len % 4 != 0) : (len += 1) buffer[len] = '=';
+    }
     const padded = buffer[0..len];
 
     const decoded_len = codecs.Decoder.calcSizeForSlice(padded) catch return null;
@@ -492,7 +495,7 @@ fn evalInt(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Eval
             }
             break :blk .{ .int = @as(i64, @intFromFloat(truncated)) };
         },
-        .string => .{ .int = std.fmt.parseInt(i64, args[0].string, 10) catch |err| switch (err) {
+        .string => .{ .int = parseDecimal(i64, args[0].string) catch |err| switch (err) {
             error.Overflow => return value.RuntimeError.Overflow,
             else => return value.RuntimeError.TypeMismatch,
         } },
@@ -515,12 +518,29 @@ fn evalUint(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Eva
             if (!std.math.isFinite(truncated) or truncated < 0 or truncated >= 0x1p64) return value.RuntimeError.Overflow;
             break :blk .{ .uint = @as(u64, @intFromFloat(truncated)) };
         },
-        .string => .{ .uint = std.fmt.parseInt(u64, args[0].string, 10) catch |err| switch (err) {
+        .string => .{ .uint = parseDecimal(u64, args[0].string) catch |err| switch (err) {
             error.Overflow => return value.RuntimeError.Overflow,
             else => return value.RuntimeError.TypeMismatch,
         } },
         else => value.RuntimeError.TypeMismatch,
     };
+}
+
+/// An integer as Go's `strconv` reads it in base 10: digits, and a sign for a
+/// signed type. `std.fmt.parseInt` also takes `_`, and a sign for `u64`.
+pub fn parseDecimal(comptime T: type, text: []const u8) std.fmt.ParseIntError!T {
+    if (std.mem.findScalar(u8, text, '_') != null) return error.InvalidCharacter;
+    if (@typeInfo(T).int.signedness == .unsigned and text.len != 0 and (text[0] == '+' or text[0] == '-')) {
+        return error.InvalidCharacter;
+    }
+    return std.fmt.parseInt(T, text, 10);
+}
+
+/// A double as Go's `strconv.ParseFloat` reads it, where a hexadecimal one has
+/// its exponent.
+pub fn parseGoFloat(text: []const u8) ?f64 {
+    if (std.mem.findAny(u8, text, "xX") != null and std.mem.findAny(u8, text, "pP") == null) return null;
+    return std.fmt.parseFloat(f64, text) catch null;
 }
 
 fn evalDouble(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -530,7 +550,7 @@ fn evalDouble(allocator: std.mem.Allocator, args: []const value.Value) cel_env.E
         .double => args[0],
         .int => .{ .double = @floatFromInt(args[0].int) },
         .uint => .{ .double = @floatFromInt(args[0].uint) },
-        .string => .{ .double = std.fmt.parseFloat(f64, args[0].string) catch return value.RuntimeError.TypeMismatch },
+        .string => .{ .double = parseGoFloat(args[0].string) orelse return value.RuntimeError.TypeMismatch },
         else => value.RuntimeError.TypeMismatch,
     };
 }

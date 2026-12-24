@@ -214,7 +214,7 @@ _ = try env.addFunctionSignature("cast", false, &.{
 
 A checked compile knows what a type name, a message name, the standard `type` function and a `type(T)` result denote. It does not know what a macro variable, a variable or constant of type `type`, the name of a strong enum, a field, a list element, a conditional or a `type` function of the host denotes: `T` is then `dyn`. `Program.resultDenotes()` gives what the whole expression denotes, as types of `env.types`.
 
-The optimizer and the residual writer leave an argument of a `type(T)` parameter as it is written, and still rewrite what is inside it. An unchecked compile finds such a function only for an argument of static type `type`, and binds nothing.
+The optimizer and the residual writer leave an argument of a `type(T)` parameter as it is written, with each type value inside its `type` calls, and still rewrite the rest. An unchecked compile finds such a function only for an argument of static type `type`, and binds nothing.
 
 ### Evaluation
 
