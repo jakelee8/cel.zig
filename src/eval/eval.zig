@@ -1846,53 +1846,27 @@ fn sharedQualifierCount(actual: []const partial.Qualifier, pattern: []const part
 
 fn fieldHasLogicalPresence(field: *const @import("../env/schema.zig").FieldDecl, candidate: value.Value) bool {
     return switch (field.encoding) {
-        .repeated => switch (candidate) {
-            .list => |items| items.items.len != 0,
-            else => true,
-        },
-        .map => switch (candidate) {
-            .map => |entries| entries.items.len != 0,
-            else => true,
-        },
+        .repeated, .map => !candidate.isProto3Default(),
         .singular => |raw| switch (raw) {
             .message => true,
-            .scalar => |scalar| if (field.presence == .explicit) true else !fieldScalarEqualsDefault(field, scalar, candidate),
+            .scalar => field.presence == .explicit or !fieldScalarEqualsDefault(field, candidate),
         },
     };
 }
 
-fn fieldScalarEqualsDefault(
-    field: *const @import("../env/schema.zig").FieldDecl,
-    scalar: @import("../env/schema.zig").ProtoScalarKind,
-    candidate: value.Value,
-) bool {
-    if (field.default_value) |default_value| {
-        return switch (default_value) {
-            .bool => |v| candidate == .bool and candidate.bool == v,
-            .int => |v| switch (candidate) {
-                .int => candidate.int == v,
-                .enum_value => |enum_value| enum_value.value == v,
-                else => false,
-            },
-            .uint => |v| candidate == .uint and candidate.uint == v,
-            .double => |v| candidate == .double and candidate.double == v,
-            .string => |text| candidate == .string and std.mem.eql(u8, candidate.string, text),
-            .bytes => |data| candidate == .bytes and std.mem.eql(u8, candidate.bytes, data),
-        };
-    }
-
-    return switch (scalar) {
-        .bool => candidate == .bool and !candidate.bool,
-        .int32, .int64, .sint32, .sint64, .sfixed32, .sfixed64 => candidate == .int and candidate.int == 0,
-        .enum_value => switch (candidate) {
-            .int => candidate.int == 0,
-            .enum_value => |enum_value| enum_value.value == 0,
+fn fieldScalarEqualsDefault(field: *const @import("../env/schema.zig").FieldDecl, candidate: value.Value) bool {
+    const default_value = field.default_value orelse return candidate.isProto3Default();
+    return switch (default_value) {
+        .bool => |v| candidate == .bool and candidate.bool == v,
+        .int => |v| switch (candidate) {
+            .int => candidate.int == v,
+            .enum_value => |enum_value| enum_value.value == v,
             else => false,
         },
-        .uint32, .uint64, .fixed32, .fixed64 => candidate == .uint and candidate.uint == 0,
-        .float, .double => candidate == .double and candidate.double == 0,
-        .string => candidate == .string and candidate.string.len == 0,
-        .bytes => candidate == .bytes and candidate.bytes.len == 0,
+        .uint => |v| candidate == .uint and candidate.uint == v,
+        .double => |v| candidate == .double and candidate.double == v,
+        .string => |text| candidate == .string and std.mem.eql(u8, candidate.string, text),
+        .bytes => |data| candidate == .bytes and std.mem.eql(u8, candidate.bytes, data),
     };
 }
 

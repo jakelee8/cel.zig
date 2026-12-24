@@ -245,7 +245,7 @@ fn buildPlainMessageLiteral(
     try out.message.fields.ensureTotalCapacity(allocator, inits.len);
     for (inits) |init| {
         if (findFieldIndex(out.message.fields.items, init.field.name) != null) return value.RuntimeError.DuplicateMessageField;
-        try appendField(allocator, &out.message, init.field.name, try init.value.clone(allocator));
+        try appendField(allocator, &out.message, init.field.name, isImplicit(init.field), try init.value.clone(allocator));
     }
     return out;
 }
@@ -380,9 +380,22 @@ fn rawAnyMessage(
     var out = try emptyMessageValue(allocator, "google.protobuf.Any");
     errdefer out.deinit(allocator);
 
-    if (type_url) |url| try appendField(allocator, &out.message, "type_url", try value.string(allocator, url));
-    if (payload) |bytes| try appendField(allocator, &out.message, "value", try value.bytesValue(allocator, bytes));
+    if (type_url) |url| try appendField(allocator, &out.message, "type_url", true, try value.string(allocator, url));
+    if (payload) |bytes| try appendField(allocator, &out.message, "value", true, try value.bytesValue(allocator, bytes));
     return out;
+}
+
+/// Whether the declaration gives the field no presence, which is what
+/// `value.MessageField.implicit` states. A list or a map has none and a message
+/// has one, whatever the declaration says. A field with a declared default
+/// counts as one with presence: equality sees only the value, and only the zero
+/// of its kind can stand for its absence.
+fn isImplicit(field: *const schema.FieldDecl) bool {
+    if (field.default_value != null) return false;
+    return switch (field.encoding) {
+        .repeated, .map => true,
+        .singular => |raw| raw == .scalar and field.presence == .implicit,
+    };
 }
 
 /// Appends a field and takes ownership of `field_value`, also when it fails.
@@ -390,13 +403,14 @@ fn appendField(
     allocator: std.mem.Allocator,
     msg: *value.DynamicMessage,
     name: []const u8,
+    implicit: bool,
     field_value: value.Value,
 ) std.mem.Allocator.Error!void {
     var owned = field_value;
     errdefer owned.deinit(allocator);
     const owned_name = try allocator.dupe(u8, name);
     errdefer allocator.free(owned_name);
-    try msg.fields.append(allocator, .{ .name = owned_name, .value = owned });
+    try msg.fields.append(allocator, .{ .name = owned_name, .value = owned, .implicit = implicit });
 }
 
 fn coerceRepeated(
@@ -848,14 +862,14 @@ fn decodePlainMessage(
                     if (findFieldIndex(out.message.fields.items, field.name)) |i| {
                         replaceValue(allocator, &out.message.fields.items[i].value, typed);
                     } else {
-                        try appendField(allocator, &out.message, field.name, typed);
+                        try appendField(allocator, &out.message, field.name, isImplicit(field), typed);
                     }
                 },
                 .message => |name| {
                     if (wire.value != .bytes) continue;
                     const at = findFieldIndex(out.message.fields.items, field.name) orelse blk: {
                         try pending.ensureUnusedCapacity(allocator, 1);
-                        try appendField(allocator, &out.message, field.name, .null);
+                        try appendField(allocator, &out.message, field.name, false, .null);
                         const at = out.message.fields.items.len - 1;
                         pending.appendAssumeCapacity(.{ .at = at, .message = name, .ty = field_ty });
                         break :blk at;
@@ -923,7 +937,7 @@ fn ensureAggregateField(
     empty: value.Value,
 ) std.mem.Allocator.Error!usize {
     if (findFieldIndex(out.fields.items, name)) |idx| return idx;
-    try appendField(allocator, out, name, empty);
+    try appendField(allocator, out, name, true, empty);
     return out.fields.items.len - 1;
 }
 
@@ -2006,6 +2020,99 @@ test "messages on the wire are read as protobuf reads them" {
         "dyn(google.protobuf.Any{type_url: 'type.googleapis.com/t.User', value: b'\\x21\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00'}) == t.User{}",
     });
     try @import("../util/eval_check.zig").expectAllFail(corpus, &go_protobuf.errors);
+}
+
+/// Declares t.M, with a field of each sort that equality tells apart.
+fn installEqualityTypes(environment: *env.Env) !void {
+    const t = environment.types.builtins;
+    const m = try environment.addMessage("t.M");
+    const wrapper = try environment.types.wrapperOf(t.int_type);
+    const add = env.Env.addProtobufField;
+    try add(environment, "t.M", "n", 1, t.int_type, .{ .singular = .{ .scalar = .int64 } });
+    // A member of a oneof has presence, as this field does.
+    try environment.addProtobufFieldWithPresence("t.M", "e", 2, t.int_type, .{ .singular = .{ .scalar = .int64 } }, .explicit);
+    try add(environment, "t.M", "xs", 3, try environment.types.listOf(t.int_type), .{ .repeated = .{ .element = .{ .scalar = .int64 } } });
+    try add(environment, "t.M", "m", 4, try environment.types.mapOf(t.string_type, t.int_type), .{ .map = .{ .key = .string, .value = .{ .scalar = .int64 } } });
+    try add(environment, "t.M", "inner", 5, m, .{ .singular = .{ .message = "t.M" } });
+    try add(environment, "t.M", "w", 6, wrapper, .{ .singular = .{ .message = "google.protobuf.Int64Value" } });
+    try add(environment, "t.M", "d", 7, t.double_type, .{ .singular = .{ .scalar = .double } });
+    try add(environment, "t.M", "s", 8, t.string_type, .{ .singular = .{ .scalar = .string } });
+    try add(environment, "t.M", "any", 9, t.dyn_type, .{ .singular = .{ .message = "google.protobuf.Any" } });
+    // A declared default, so the field is compared as it is held.
+    try environment.addProtobufFieldWithOptions("t.M", "z", 10, t.int_type, .{ .singular = .{ .scalar = .int64 } }, .implicit, .{ .int = 0 });
+    try environment.addVarTyped("m", t.dyn_type);
+    try environment.addLibrary(@import("set_ext.zig").set_library);
+}
+
+test "messages are equal by the fields that are present" {
+    const corpus: env.Library = .{ .name = "test.equality", .install = installEqualityTypes };
+    const packed_m = "google.protobuf.Any{type_url: 'type.googleapis.com/t.M', value: ";
+    try @import("../util/eval_check.zig").expectAllTrue(corpus, &.{
+        // A scalar, repeated, map and string field without presence.
+        "t.M{n: 0, xs: [], m: {}, s: '', d: 0.0} == t.M{}",
+        "t.M{} == t.M{n: 0, xs: [], m: {}, s: '', d: 0.0}",
+        "t.M{n: 1} != t.M{} && t.M{} != t.M{xs: [0]} && t.M{m: {'': 0}} != t.M{}",
+        // -0.0 is not the default, as in protobuf.
+        "t.M{d: -0.0} != t.M{} && has(t.M{d: -0.0}.d)",
+        // Fields with presence: a oneof member, a message and a wrapper.
+        "t.M{e: 0} != t.M{} && t.M{} != t.M{e: 0} && t.M{e: 0} == t.M{e: 0}",
+        "t.M{inner: t.M{}} != t.M{} && t.M{w: 0} != t.M{} && t.M{w: null} == t.M{}",
+        "t.M{z: 0} != t.M{}",
+        // A clone keeps what the declaration says of a field.
+        "cel.bind(x, t.M{n: 0}, x == t.M{}) && [t.M{n: 0}][0] == t.M{}",
+        // Nested, as an element and as a value.
+        "t.M{inner: t.M{n: 0, xs: []}} == t.M{inner: t.M{}}",
+        "[t.M{n: 0}] == [t.M{}] && {'k': t.M{n: 0}} == {'k': t.M{}}",
+        "t.M{n: 0} in [t.M{}] && t.M{} in [t.M{s: ''}]",
+        "sets.equivalent([t.M{}], [t.M{n: 0}]) && sets.contains([t.M{xs: []}], [t.M{}])",
+        // Reading a field that is left out gives its default.
+        "t.M{n: 0}.n == 0 && !has(t.M{n: 0}.n) && t.M{xs: []}.xs == [] && t.M{m: {}}.m == {}",
+        // In an Any, from a literal and from the wire, where the last value wins.
+        "t.M{any: t.M{n: 0}} == t.M{any: t.M{}}",
+        "dyn(" ++ packed_m ++ "b'\\x08\\x00'}) == t.M{}",
+        "dyn(" ++ packed_m ++ "b'\\x08\\x05\\x08\\x00'}) == t.M{}",
+        "dyn(" ++ packed_m ++ "b'\\x10\\x00'}) == t.M{e: 0}",
+    });
+}
+
+test "a message that a host builds is compared by the fields that it holds" {
+    const gpa = std.testing.allocator;
+    var environment = try env.Env.initDefault(gpa);
+    defer environment.deinit();
+    try installEqualityTypes(&environment);
+    var activation = @import("../eval/activation.zig").Activation.init(gpa);
+    defer activation.deinit();
+    var held = [_]value.MessageField{
+        .{ .name = @constCast("n"), .value = .{ .int = 0 } },
+        .{ .name = @constCast("xs"), .value = .{ .list = .empty } },
+    };
+    try activation.put("m", .{ .message = .{ .name = @constCast("t.M"), .fields = .fromOwnedSlice(&held) } });
+    for ([_][]const u8{
+        "m == t.M{n: 0, xs: []}",
+        "t.M{n: 0, xs: []} == m",
+        "!(m != t.M{n: 0, xs: []})",
+        "!(t.M{n: 0, xs: []} != m)",
+        "m in [t.M{n: 0, xs: []}]",
+        "t.M{n: 0, xs: []} in [m]",
+        // Its fields have no mark, so their absence differs from them.
+        "m != t.M{} && t.M{} != m",
+    }) |source| {
+        errdefer std.debug.print("expression: {s}\n", .{source});
+        var program = try @import("../compiler/compile.zig").compile(gpa, &environment, source);
+        defer program.deinit();
+        const result = try program.evaluate(gpa, &activation, .{});
+        try std.testing.expect(result.bool);
+    }
+    // A message of an evaluation keeps the marks as the value of a variable.
+    var made = try @import("../compiler/compile.zig").compile(gpa, &environment, "t.M{n: 0}");
+    defer made.deinit();
+    var message = try made.evaluate(gpa, &activation, .{});
+    defer message.deinit(gpa);
+    try activation.put("m", message);
+    var program = try @import("../compiler/compile.zig").compile(gpa, &environment, "m == t.M{} && t.M{} == m && m.n == 0");
+    defer program.deinit();
+    const result = try program.evaluate(gpa, &activation, .{});
+    try std.testing.expect(result.bool);
 }
 
 const go_protobuf = @import("go_protobuf.zig");

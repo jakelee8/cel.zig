@@ -557,7 +557,8 @@ test "a field of cel.message can be a list or a map" {
     defer activation.deinit();
     var program = try compile(std.testing.allocator, &environment,
         \\t.M{xs: [1], m: {'a': 2u}, ms: [t.M{}]}.ms == [t.M{xs: [], m: {}}] &&
-        \\t.M{xs: [1]}.xs == [1] && t.M{m: {'a': 2u}}.m['a'] == 2u && !has(t.M{xs: []}.xs)
+        \\t.M{xs: [1]}.xs == [1] && t.M{m: {'a': 2u}}.m['a'] == 2u && !has(t.M{xs: []}.xs) &&
+        \\t.M{xs: [], m: {}} == t.M{}
     );
     defer program.deinit();
     const result = try program.evaluate(std.testing.allocator, &activation, .{});

@@ -23,10 +23,21 @@ pub const MapEntry = struct {
 pub const MessageField = struct {
     name: []u8,
     value: Value,
+    /// Whether the declaration gives the field no presence, as for a proto3
+    /// number, a list and a map. Equality then takes the default value of the
+    /// field for its absence. A field that a host builds without it is equal
+    /// to one that holds the same value only.
+    implicit: bool = false,
+
+    /// Whether a message without this field equals one with it.
+    fn standsForAbsent(self: MessageField) bool {
+        return self.implicit and self.value.isProto3Default();
+    }
 };
 
 pub const DynamicMessage = struct {
     name: []u8,
+    /// Each name once.
     fields: std.ArrayListUnmanaged(MessageField) = .empty,
 };
 
@@ -110,6 +121,24 @@ pub const Value = union(enum) {
     /// Extract bytes value, or null if not bytes.
     pub fn toBytes(self: Value) ?[]const u8 {
         return if (self == .bytes) self.bytes else null;
+    }
+
+    /// Whether the value is what proto3 gives a field of its kind that is not
+    /// set. A message has no such value.
+    pub fn isProto3Default(self: Value) bool {
+        return switch (self) {
+            .bool => |v| !v,
+            .int => |v| v == 0,
+            .uint => |v| v == 0,
+            // -0.0 is not the default 0.0, as in protobuf.
+            .double => |v| @as(u64, @bitCast(v)) == 0,
+            .string => |text| text.len == 0,
+            .bytes => |data| data.len == 0,
+            .enum_value => |enum_value| enum_value.value == 0,
+            .list => |items| items.items.len == 0,
+            .map => |entries| entries.items.len == 0,
+            else => false,
+        };
     }
 
     /// Returns true if this value is null.
@@ -262,6 +291,7 @@ pub const Value = union(enum) {
                     out.fields.appendAssumeCapacity(.{
                         .name = name,
                         .value = try field.value.cloneBody(bounded, allocator, inside),
+                        .implicit = field.implicit,
                     });
                 }
                 break :blk .{ .message = out };
@@ -341,22 +371,36 @@ pub const Value = union(enum) {
                 }
                 break :blk true;
             },
-            .message => |msg| blk: {
-                if (!try bytesEql(meter, msg.name, b.message.name)) break :blk false;
-                if (msg.fields.items.len != b.message.fields.items.len) break :blk false;
-                for (msg.fields.items) |left_field| {
-                    var found = false;
-                    for (b.message.fields.items) |right_field| {
-                        if (!try bytesEql(meter, left_field.name, right_field.name)) continue;
-                        if (!try left_field.value.equalMetered(meter, right_field.value)) break :blk false;
-                        found = true;
-                        break;
-                    }
-                    if (!found) break :blk false;
-                }
-                break :blk true;
-            },
+            .message => |msg| try messageEql(meter, msg, b.message),
         };
+    }
+
+    /// A field that one message holds and the other does not makes no
+    /// difference when it has no presence and holds its default.
+    fn messageEql(meter: ?*limits.Meter, a: DynamicMessage, b: DynamicMessage) limits.Error!bool {
+        if (!try bytesEql(meter, a.name, b.name)) return false;
+        var shared: usize = 0;
+        for (a.fields.items) |field| {
+            if (try fieldNamed(meter, b.fields.items, field.name)) |other| {
+                if (!try field.value.equalMetered(meter, other.value)) return false;
+                shared += 1;
+            } else if (!field.standsForAbsent()) return false;
+        }
+        // Each name occurs once, so then `b` holds no field of its own.
+        if (shared == b.fields.items.len) return true;
+        for (b.fields.items) |field| {
+            if (try fieldNamed(meter, a.fields.items, field.name) == null and !field.standsForAbsent()) return false;
+        }
+        return true;
+    }
+
+    /// The field `name`, charged for each field that it looks at.
+    fn fieldNamed(meter: ?*limits.Meter, fields: []const MessageField, name: []const u8) limits.Error!?*const MessageField {
+        for (fields) |*field| {
+            if (meter) |m| try m.spend(limits.step);
+            if (try bytesEql(meter, field.name, name)) return field;
+        }
+        return null;
     }
 
     fn bytesEql(meter: ?*limits.Meter, a: []const u8, b: []const u8) limits.Error!bool {
