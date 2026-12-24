@@ -29,8 +29,8 @@ pub fn buildMessageLiteral(
 ) env.EvalError!value.Value {
     return switch (desc.kind) {
         .plain => buildPlainMessageLiteral(allocator, desc, inits),
-        .timestamp => buildTimestampLiteral(inits),
-        .duration => buildDurationLiteral(inits),
+        .timestamp => timestampValue(try secondsNanos(inits)),
+        .duration => durationValue(try secondsNanos(inits)),
         .list_value => buildListValueLiteral(allocator, inits),
         .struct_value => buildStructLiteral(allocator, inits),
         .value => buildValueLiteral(allocator, inits),
@@ -133,8 +133,8 @@ fn decodeMessageAt(
     const desc = found.decl;
     return switch (desc.kind) {
         .plain => decodePlainMessage(allocator, environment, found, data, depth),
-        .timestamp => decodeTimestamp(data),
-        .duration => decodeDuration(data),
+        .timestamp => timestampValue(try decodeSecondsNanos(data)),
+        .duration => durationValue(try decodeSecondsNanos(data)),
         .list_value => decodeListValue(allocator, environment, data, depth),
         .struct_value => decodeStruct(allocator, environment, data, depth),
         .value => decodeValueMessage(allocator, environment, data, depth),
@@ -180,14 +180,16 @@ fn secondsNanos(inits: []const MessageFieldInit) env.EvalError!SecondsNanos {
     return out;
 }
 
-fn buildTimestampLiteral(inits: []const MessageFieldInit) env.EvalError!value.Value {
-    const fields = try secondsNanos(inits);
+/// The Timestamp of a literal or of the wire: `nanos` outside its range is an
+/// error.
+fn timestampValue(fields: SecondsNanos) value.RuntimeError!value.Value {
     if (fields.nanos < 0 or fields.nanos >= cel_time.nanos_per_second) return value.RuntimeError.Overflow;
     return .{ .timestamp = cel_time.Timestamp.fromComponents(fields.seconds, fields.nanos) catch return value.RuntimeError.Overflow };
 }
 
-fn buildDurationLiteral(inits: []const MessageFieldInit) env.EvalError!value.Value {
-    const fields = try secondsNanos(inits);
+/// The Duration of a literal or of the wire, whose two fields are in range and
+/// of one sign.
+fn durationValue(fields: SecondsNanos) value.RuntimeError!value.Value {
     if (!cel_time.isValidDuration(fields.seconds, fields.nanos)) return value.RuntimeError.Overflow;
     return .{ .duration = .{ .seconds = fields.seconds, .nanos = @intCast(fields.nanos) } };
 }
@@ -989,16 +991,6 @@ fn decodeScalarValue(
     };
 }
 
-fn decodeTimestamp(data: []const u8) DecodeError!value.Value {
-    const fields = try decodeSecondsNanos(data);
-    return .{ .timestamp = cel_time.Timestamp.fromComponents(fields.seconds, fields.nanos) catch return value.RuntimeError.Overflow };
-}
-
-fn decodeDuration(data: []const u8) DecodeError!value.Value {
-    const fields = try decodeSecondsNanos(data);
-    return .{ .duration = cel_time.Duration.fromComponents(fields.seconds, fields.nanos) catch return value.RuntimeError.Overflow };
-}
-
 fn decodeWrapperMessage(
     allocator: std.mem.Allocator,
     kind: schema.MessageKind,
@@ -1146,7 +1138,7 @@ fn decodeAnyMessage(
     };
 }
 
-fn decodeSecondsNanos(data: []const u8) DecodeError!struct { seconds: i64, nanos: i32 } {
+fn decodeSecondsNanos(data: []const u8) DecodeError!SecondsNanos {
     var cursor: usize = 0;
     var seconds: i64 = 0;
     var nanos: i32 = 0;
@@ -1393,6 +1385,39 @@ test "a timestamp or duration literal refuses nanos that do not fit its seconds"
         } else |err| {
             try std.testing.expectEqual(value.RuntimeError.Overflow, err);
             try std.testing.expect(!case.valid);
+        }
+    }
+}
+
+test "the wire rejects the seconds and nanos that a literal rejects" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+
+    const cases = [_]struct { seconds: i64, nanos: i32, duration: bool, timestamp: bool }{
+        .{ .seconds = 1, .nanos = 999_999_999, .duration = true, .timestamp = true },
+        .{ .seconds = -1, .nanos = -999_999_999, .duration = true, .timestamp = false },
+        .{ .seconds = -1, .nanos = 999_999_999, .duration = false, .timestamp = true },
+        .{ .seconds = 1, .nanos = -1, .duration = false, .timestamp = false },
+        .{ .seconds = 0, .nanos = 1_000_000_000, .duration = false, .timestamp = false },
+        .{ .seconds = 0, .nanos = -1_000_000_000, .duration = false, .timestamp = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("seconds {d}, nanos {d}\n", .{ case.seconds, case.nanos });
+        var data: std.ArrayListUnmanaged(u8) = .empty;
+        defer data.deinit(std.testing.allocator);
+        for ([_]u64{ @bitCast(case.seconds), @bitCast(@as(i64, case.nanos)) }, [_]u8{ 0x08, 0x10 }) |field, tag| {
+            try data.append(std.testing.allocator, tag);
+            var rest = field;
+            while (rest >= 0x80) : (rest >>= 7) try data.append(std.testing.allocator, @as(u8, @truncate(rest)) | 0x80);
+            try data.append(std.testing.allocator, @intCast(rest));
+        }
+        for ([_][]const u8{ "google.protobuf.Duration", "google.protobuf.Timestamp" }, [_]bool{ case.duration, case.timestamp }) |name, valid| {
+            if (decodeMessage(std.testing.allocator, &environment, name, data.items)) |_| {
+                try std.testing.expect(valid);
+            } else |err| {
+                try std.testing.expectEqual(value.RuntimeError.Overflow, err);
+                try std.testing.expect(!valid);
+            }
         }
     }
 }
