@@ -73,11 +73,10 @@ fn appendEntry(
     out.appendAssumeCapacity(.{ .key = key, .value = try entry.value.clone(allocator) });
 }
 
-/// `==` that rounds an integer to compare it with a double, and takes NaN as
-/// one key.
+/// `==` that takes NaN as one key.
 fn sameKey(allocator: std.mem.Allocator, lhs: value.Value, rhs: value.Value) limits.Error!bool {
     if (lhs == .double and rhs == .double and std.math.isNan(lhs.double) and std.math.isNan(rhs.double)) return true;
-    return value.Value.equal(.rounded, allocator, lhs, rhs);
+    return value.Value.equal(allocator, lhs, rhs);
 }
 
 test "maps merge library works" {
@@ -124,6 +123,7 @@ test "maps merge takes numerically equal keys as one" {
     try std.testing.expect(try sameKey(allocator, .{ .int = 1 }, .{ .uint = 1 }));
     try std.testing.expect(try sameKey(allocator, .{ .int = 1 }, .{ .double = 1.0 }));
     try std.testing.expect(!try sameKey(allocator, .{ .int = 1 }, .{ .double = 1.5 }));
+    try std.testing.expect(!try sameKey(allocator, .{ .int = (1 << 53) + 1 }, .{ .double = 0x1p53 }));
     try std.testing.expect(!try sameKey(allocator, .{ .uint = 1 }, .{ .double = std.math.inf(f64) }));
     try std.testing.expect(try sameKey(allocator, .{ .double = std.math.nan(f64) }, .{ .double = std.math.nan(f64) }));
     try std.testing.expectError(value.RuntimeError.TypeMismatch, evalMapMerge(allocator, &.{ .{ .int = 1 }, .{ .map = .empty } }));
