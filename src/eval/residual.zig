@@ -1,11 +1,15 @@
 const std = @import("std");
 const ast = @import("../parse/ast.zig");
 const unparse_mod = @import("../parse/unparse.zig");
+const appendFormat = @import("../util/fmt.zig").appendFormat;
+const cel_time = @import("../library/cel_time.zig");
 const compiler_program = @import("../compiler/program.zig");
 const checker = @import("../checker/check.zig");
 const env = @import("../env/env.zig");
 const eval = @import("eval.zig");
+const resolve = @import("../checker/resolve.zig");
 const static_bool = @import("../compiler/static_bool.zig");
+const stdlib = @import("../library/stdlib.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
 
@@ -22,6 +26,13 @@ pub const PartialEvaluation = struct {
     }
 };
 
+/// The program as text, with what the state holds of it written as values.
+///
+/// `cel.compileExpanded` reads the text in the environment of the program. A
+/// value stands in it only as text that means it there: a name is written from
+/// the root, and only when the root gives that name the meaning, and no value
+/// nests deeper than the parse limit. Else the expression that gave the value
+/// stays.
 pub fn residualize(
     allocator: std.mem.Allocator,
     program: *const compiler_program.Program,
@@ -39,7 +50,6 @@ pub fn residualize(
         .tree = &program.ast,
         .override = overrideNode,
         .override_ctx = @ptrCast(&ctx),
-        .absolute_names = program.env.qualifiesNames(),
     };
     errdefer writer.buffer.deinit(allocator);
     try writer.writeNode(program.ast.root.?, 0, .none);
@@ -93,16 +103,17 @@ fn writeTyped(
     pos: unparse_mod.Position,
 ) std.mem.Allocator.Error!bool {
     const checkpoint = writer.buffer.items.len;
+    const depth = writer.depth;
     const spec = ctx.program.typeSpec(ty);
     const written = switch (spec) {
         .dyn => blk: {
-            try writer.appendName("dyn(");
-            if (!try writer.appendValueLiteral(known)) break :blk false;
+            if (!try openCall(ctx, writer, "dyn", &stdlib.evalDyn, .any)) break :blk false;
+            if (!try appendValue(ctx, writer, known)) break :blk false;
             try writer.buffer.append(writer.allocator, ')');
             break :blk true;
         },
         .list => |element| blk: {
-            if (known != .list or known.list.items.len == 0) break :blk false;
+            if (known != .list or known.list.items.len == 0 or !enter(ctx, writer)) break :blk false;
             try writer.buffer.append(writer.allocator, '[');
             for (known.list.items, 0..) |item, i| {
                 if (i != 0) try writer.buffer.appendSlice(writer.allocator, ", ");
@@ -112,7 +123,7 @@ fn writeTyped(
             break :blk true;
         },
         .map => |map| blk: {
-            if (known != .map or known.map.items.len == 0) break :blk false;
+            if (known != .map or known.map.items.len == 0 or !enter(ctx, writer)) break :blk false;
             try writer.buffer.append(writer.allocator, '{');
             for (known.map.items, 0..) |entry, i| {
                 if (i != 0) try writer.buffer.appendSlice(writer.allocator, ", ");
@@ -127,17 +138,237 @@ fn writeTyped(
             if (abstract.params.len != 1 or !std.mem.eql(u8, abstract.name, "optional_type")) break :blk false;
             if (known != .optional) break :blk false;
             const inner = known.optional.value orelse break :blk false;
-            try writer.appendName("optional.of(");
+            if (!try openCall(ctx, writer, "optional.of", &stdlib.evalOptionalOf, .any)) break :blk false;
             if (!try writeTyped(ctx, writer, abstract.params[0], inner.*, 0, .none)) break :blk false;
             try writer.buffer.append(writer.allocator, ')');
             break :blk true;
         },
         // A type is written as a name, which cannot be a target.
         else => !(pos == .target and known == .type_name) and static_bool.literalHasType(spec, known) and
-            try writer.appendValueOperand(known, parent_prec, pos),
+            try appendOperand(ctx, writer, known, parent_prec, pos),
     };
+    writer.depth = depth;
     if (!written) writer.buffer.items.len = checkpoint;
     return written;
+}
+
+/// Goes one level deeper in the text, as the parser does for a list item, an
+/// argument or a part in parentheses. False when the parser would refuse it.
+/// `writeTyped` and `appendValue` restore the depth.
+fn enter(ctx: *const ResidualCtx, writer: *unparse_mod.Writer) bool {
+    if (writer.depth >= ctx.program.env.parse_limits.nesting_depth) return false;
+    writer.depth += 1;
+    return true;
+}
+
+/// The argument that a written call of a function gets.
+const Argument = enum { none, string, any };
+
+/// Writes `.name(`, one level deeper, when the text of a call of `name` from
+/// the root runs `standard` for such an argument. False, and nothing written,
+/// when the host has another function there.
+fn openCall(
+    ctx: *const ResidualCtx,
+    writer: *unparse_mod.Writer,
+    comptime name: []const u8,
+    standard: env.FunctionImpl,
+    argument: Argument,
+) std.mem.Allocator.Error!bool {
+    if (!isStandardFunction(ctx.program.env, name, argument, standard)) return false;
+    if (argument != .none and !enter(ctx, writer)) return false;
+    try writer.buffer.appendSlice(writer.allocator, "." ++ name ++ "(");
+    return true;
+}
+
+/// Whether the root of `environment` has `standard` under this name, and no
+/// other function that could take such an argument.
+fn isStandardFunction(environment: *const env.Env, name: []const u8, argument: Argument, standard: env.FunctionImpl) bool {
+    var found = false;
+    var scope: ?*const env.Env = environment;
+    while (scope) |current| : (scope = current.parent) {
+        for (current.overloads.items) |*overload| {
+            if (overload.receiver_style or overload.params.len != @intFromBool(argument != .none)) continue;
+            if (!std.mem.eql(u8, overload.name, name)) continue;
+            if (overload.implementation == standard) {
+                found = true;
+                continue;
+            }
+            if (!environment.admitsOverload(current.types, overload)) continue;
+            if (argument != .string) return false;
+            switch (current.types.spec(overload.params[0])) {
+                .dyn, .type_param, .string => return false,
+                .wrapper => |inner| if (inner == current.types.builtins.string_type) return false,
+                else => {},
+            }
+        }
+        // A dynamic function says by its matcher what it takes, so any other
+        // one of the name counts.
+        for (current.dynamic_functions.items) |*function| {
+            if (function.receiver_style or !std.mem.eql(u8, function.name, name)) continue;
+            if (function.implementation != standard) return false;
+            found = true;
+        }
+    }
+    return found;
+}
+
+/// Whether the name from the root of `environment` is the type value `name`.
+fn namesType(environment: *const env.Env, name: []const u8) bool {
+    return switch (resolve.findDeclaration(environment, name, true) orelse return false) {
+        .variable => false,
+        .constant => |ref| blk: {
+            const known = environment.constantAt(ref).value;
+            break :blk known == .type_name and std.mem.eql(u8, known.type_name, name);
+        },
+        .builtin => |builtin_type| std.mem.eql(u8, @tagName(builtin_type), name),
+        .message => |decl| std.mem.eql(u8, decl.name, name),
+    };
+}
+
+/// `appendValue` for an operand: a negative number binds like a unary minus,
+/// so the target of a select, index or call needs parentheses.
+fn appendOperand(
+    ctx: *const ResidualCtx,
+    writer: *unparse_mod.Writer,
+    known: value.Value,
+    parent_prec: u8,
+    pos: unparse_mod.Position,
+) std.mem.Allocator.Error!bool {
+    const data: ast.Data = switch (known) {
+        .int => |v| .{ .literal_int = v },
+        .double => |v| .{ .literal_double = v },
+        else => .literal_null,
+    };
+    if (!unparse_mod.needsParens(data, parent_prec, pos)) return appendValue(ctx, writer, known);
+    const depth = writer.depth;
+    defer writer.depth = depth;
+    if (!enter(ctx, writer)) return false;
+    const checkpoint = writer.buffer.items.len;
+    try writer.buffer.append(writer.allocator, '(');
+    if (!try appendValue(ctx, writer, known)) {
+        writer.buffer.items.len = checkpoint;
+        return false;
+    }
+    try writer.buffer.append(writer.allocator, ')');
+    return true;
+}
+
+/// Writes text that evaluates to `known`. False, and nothing written, when the
+/// value has none here.
+fn appendValue(ctx: *const ResidualCtx, writer: *unparse_mod.Writer, known: value.Value) std.mem.Allocator.Error!bool {
+    const checkpoint = writer.buffer.items.len;
+    const depth = writer.depth;
+    var committed = false;
+    defer {
+        writer.depth = depth;
+        if (!committed) writer.buffer.items.len = checkpoint;
+    }
+    const allocator = writer.allocator;
+    const environment = ctx.program.env;
+
+    switch (known) {
+        .int => |v| {
+            // A minus is one level of the parser.
+            if (v < 0 and !enter(ctx, writer)) return false;
+            try appendFormat(&writer.buffer, allocator, "{d}", .{v});
+        },
+        .uint => |v| try appendFormat(&writer.buffer, allocator, "{d}u", .{v}),
+        .double => |v| {
+            if (!std.math.isFinite(v)) return false;
+            if (std.math.signbit(v) and !enter(ctx, writer)) return false;
+            try writer.appendDouble(v);
+        },
+        .bool => |v| try writer.buffer.appendSlice(allocator, if (v) "true" else "false"),
+        // A string literal holds text: other bytes have no literal form.
+        .string => |text| {
+            if (!std.unicode.utf8ValidateSlice(text)) return false;
+            try writer.appendQuoted(text, false);
+        },
+        .bytes => |bytes| try writer.appendQuoted(bytes, true),
+        .timestamp => |ts| {
+            if (!try openCall(ctx, writer, "timestamp", &stdlib.evalTimestamp, .string)) return false;
+            const text = try cel_time.formatTimestamp(allocator, ts);
+            defer allocator.free(text);
+            try writer.appendQuoted(text, false);
+            try writer.buffer.append(allocator, ')');
+        },
+        .duration => |duration| {
+            if (!try openCall(ctx, writer, "duration", &stdlib.evalDuration, .string)) return false;
+            const text = try cel_time.formatDuration(allocator, duration);
+            defer allocator.free(text);
+            try writer.appendQuoted(text, false);
+            try writer.buffer.append(allocator, ')');
+        },
+        .enum_value => |enum_value| {
+            if (environment.enum_mode != .strong or environment.findEnum(enum_value.type_name) == null) return false;
+            if (!unparse_mod.isTypeLiteralName(enum_value.type_name) or !enter(ctx, writer)) return false;
+            try writer.buffer.append(allocator, '.');
+            try writer.buffer.appendSlice(allocator, enum_value.type_name);
+            try writer.buffer.append(allocator, '(');
+            if (enum_value.value < 0 and !enter(ctx, writer)) return false;
+            try appendFormat(&writer.buffer, allocator, "{d}", .{enum_value.value});
+            try writer.buffer.append(allocator, ')');
+        },
+        .host, .unknown => return false,
+        .null => try writer.buffer.appendSlice(allocator, "null"),
+        .optional => |optional| {
+            const inner = optional.value orelse {
+                if (!try openCall(ctx, writer, "optional.none", &stdlib.evalOptionalNone, .none)) return false;
+                try writer.buffer.append(allocator, ')');
+                committed = true;
+                return true;
+            };
+            if (!try openCall(ctx, writer, "optional.of", &stdlib.evalOptionalOf, .any)) return false;
+            if (!try appendValue(ctx, writer, inner.*)) return false;
+            try writer.buffer.append(allocator, ')');
+        },
+        .type_name => |name| {
+            // Always from the root: a macro can bind the name.
+            if (!unparse_mod.isTypeLiteralName(name) or !namesType(environment, name)) return false;
+            try writer.buffer.append(allocator, '.');
+            try writer.buffer.appendSlice(allocator, name);
+        },
+        .list => |items| {
+            if (items.items.len != 0 and !enter(ctx, writer)) return false;
+            try writer.buffer.append(allocator, '[');
+            for (items.items, 0..) |item, i| {
+                if (i != 0) try writer.buffer.appendSlice(allocator, ", ");
+                if (!try appendValue(ctx, writer, item)) return false;
+            }
+            try writer.buffer.append(allocator, ']');
+        },
+        .map => |entries| {
+            if (entries.items.len != 0 and !enter(ctx, writer)) return false;
+            try writer.buffer.append(allocator, '{');
+            for (entries.items, 0..) |entry, i| {
+                if (i != 0) try writer.buffer.appendSlice(allocator, ", ");
+                if (!try appendValue(ctx, writer, entry.key)) return false;
+                try writer.buffer.appendSlice(allocator, ": ");
+                if (!try appendValue(ctx, writer, entry.value)) return false;
+            }
+            try writer.buffer.append(allocator, '}');
+        },
+        .message => |msg| {
+            const declared = resolve.findDeclaration(environment, msg.name, true) orelse return false;
+            if (declared != .message or !std.mem.eql(u8, declared.message.name, msg.name)) return false;
+            if (!unparse_mod.isTypeLiteralName(msg.name)) return false;
+            if (msg.fields.items.len != 0 and !enter(ctx, writer)) return false;
+            try writer.buffer.append(allocator, '.');
+            try writer.buffer.appendSlice(allocator, msg.name);
+            try writer.buffer.append(allocator, '{');
+            for (msg.fields.items, 0..) |field, i| {
+                if (i != 0) try writer.buffer.appendSlice(allocator, ", ");
+                // Backticks cannot quote a name that holds one.
+                if (std.mem.indexOfScalar(u8, field.name, '`') != null) return false;
+                try writer.writeIdentifier(field.name);
+                try writer.buffer.appendSlice(allocator, ": ");
+                if (!try appendValue(ctx, writer, field.value)) return false;
+            }
+            try writer.buffer.append(allocator, '}');
+        },
+    }
+    committed = true;
+    return true;
 }
 
 fn overrideNode(
@@ -192,7 +423,13 @@ fn overrideNode(
                 if (ctx.program.nodeType(branch) == ty) {
                     try writer.writeNode(branch, parent_prec, pos);
                 } else if (ctx.program.typeSpec(ty) == .dyn) {
-                    try writer.appendName("dyn(");
+                    // `dyn(` puts the branch one level deeper than it can
+                    // stand in the conditional.
+                    const depth = writer.depth;
+                    const need = try unparse_mod.nesting(writer.allocator, writer.tree, branch);
+                    if (depth + 1 + need > ctx.program.env.parse_limits.nesting_depth) return false;
+                    if (!try openCall(ctx, writer, "dyn", &stdlib.evalDyn, .any)) return false;
+                    defer writer.depth = depth;
                     try writer.writeNode(branch, 0, .none);
                     try writer.buffer.append(writer.allocator, ')');
                 } else return false;
@@ -1562,17 +1799,17 @@ test "a known value is written only as text of the type of its node" {
     try partly.addUnknownVariable("q");
 
     for ([_][2][]const u8{
-        .{ "[y == 'x', y, q]", "[false, dyn(\"no\"), q]" },
-        .{ "[mixed, q]", "[[dyn(1), dyn(2)], q]" },
+        .{ "[y == 'x', y, q]", "[false, .dyn(\"no\"), q]" },
+        .{ "[mixed, q]", "[[.dyn(1), .dyn(2)], q]" },
         .{ "[ids, size(ids), q]", "[[7], 1, q]" },
         // No literal is an empty `list(int)`, so the expression stays.
         .{ "[[n].filter(e, p), q]", "[[3].filter(e, p), q]" },
-        .{ "cel.bind(dyn, 1, [y, q])", "cel.bind(dyn, 1, [dyn(\"no\"), q])" },
+        .{ "cel.bind(dyn, 1, [y, q])", "cel.bind(dyn, 1, [.dyn(\"no\"), q])" },
         // A branch of another type than its conditional keeps that type.
-        .{ "[p ? 'a' : n, q]", "[dyn(3), q]" },
-        .{ "denied(p ? y : n, q)", "denied(dyn(3), q)" },
+        .{ "[p ? 'a' : n, q]", "[.dyn(3), q]" },
+        .{ "denied(p ? y : n, q)", "denied(.dyn(3), q)" },
         // Static type bool, value "no".
-        .{ "[optional.ofNonZeroValue(false).orValue(y), q]", "[optional.ofNonZeroValue(false).orValue(dyn(\"no\")), q]" },
+        .{ "[optional.ofNonZeroValue(false).orValue(y), q]", "[optional.ofNonZeroValue(false).orValue(.dyn(\"no\")), q]" },
     }) |case| {
         errdefer std.debug.print("expression: {s}\n", .{case[0]});
         try expectResidual(&environment, &partly, case[0], case[1]);
@@ -1874,6 +2111,96 @@ test "a branch whose type the other one binds does not stand for its conditional
         defer program.deinit();
         try expectDecides(&environment, source, &program, &full, &partly);
     }
+}
+
+/// The residual of `source` when `q` is unknown and `known` is put, which must
+/// read as `expected` and compile.
+fn expectWritten(
+    environment: *env.Env,
+    known: []const struct { []const u8, value.Value },
+    source: []const u8,
+    expected: []const u8,
+) !void {
+    const allocator = std.testing.allocator;
+    errdefer std.debug.print("expression: {s}\n", .{source});
+    var activation = eval.Activation.init(allocator);
+    defer activation.deinit();
+    for (known) |entry| try activation.put(entry[0], entry[1]);
+    try activation.addUnknownVariable("q");
+    try expectResidual(environment, &activation, source, expected);
+    var again = try @import("../cel.zig").compileExpanded(allocator, environment, expected);
+    again.deinit();
+}
+
+test "a value is written by a name only when the root gives the name that meaning" {
+    const cel = @import("../cel.zig");
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    try environment.addLibrary(cel.semver);
+    const b = environment.types.builtins;
+    try environment.addVarTyped("q", b.dyn_type);
+    // Variables of these names hide the type `list` and the type `string`.
+    try environment.addVarTyped("list", try environment.types.listOf(b.string_type));
+    try environment.addVarTyped("o", try environment.types.optionalOf(b.int_type));
+    try environment.addVarTyped("t", b.timestamp_type);
+    try environment.addVarTyped("d", b.dyn_type);
+    try environment.addVarTyped("s", b.string_type);
+
+    var items = [_]value.Value{.{ .int = 1 }};
+    try environment.addVarTyped("ids", try environment.types.listOf(b.int_type));
+    try expectWritten(&environment, &.{.{ "ids", .{ .list = .fromOwnedSlice(&items) } }}, "[type(ids), q]", "[type([1]), q]");
+    // `type` of a host value is a name that nothing declares.
+    try expectWritten(&environment, &.{}, "type(semver('1.2.3')) == type(dyn(q))", "type(semver(\"1.2.3\")) == type(dyn(q))");
+
+    // A macro variable named `optional` or `dyn` does not take a written name.
+    var five = try value.optionalSomeOwned(std.testing.allocator, .{ .int = 5 });
+    defer five.deinit(std.testing.allocator);
+    try expectWritten(&environment, &.{.{ "o", five }}, "cel.bind(optional, q, [o, optional])", "cel.bind(optional, q, [.optional.of(5), optional])");
+
+    // The host's own `timestamp(string)` and `dyn(int)` keep the writer off them.
+    _ = try environment.addFunction("timestamp", false, &.{b.string_type}, b.timestamp_type, Pick.ofString);
+    _ = try environment.addFunction("dyn", false, &.{b.int_type}, b.dyn_type, Pick.ofString);
+    const epoch: value.Value = .{ .timestamp = .{ .seconds = 5, .nanos = 0 } };
+    try expectWritten(&environment, &.{.{ "t", epoch }}, "[t, q]", "[t, q]");
+    try expectWritten(&environment, &.{.{ "d", .{ .int = 7 } }}, "[d, q]", "[d, q]");
+    // A host's `duration` of another type takes no string.
+    _ = try environment.addFunction("duration", false, &.{b.int_type}, b.duration_type, Pick.ofString);
+    try environment.addVarTyped("span", b.duration_type);
+    try expectWritten(&environment, &.{.{ "span", .{ .duration = .{ .seconds = 1, .nanos = 0 } } }}, "[span, q]", "[.duration(\"1s\"), q]");
+}
+
+test "a written enum is written from the root" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    environment.setEnumMode(.strong);
+    try environment.addEnumValue("p.q.Color", "RED", 1);
+    try environment.addVarTyped("q", environment.types.builtins.dyn_type);
+    try environment.addVarTyped("c", environment.types.lookupEnum("p.q.Color").?.ty);
+    var red = try value.enumValue(std.testing.allocator, "p.q.Color", 1);
+    defer red.deinit(std.testing.allocator);
+    // A macro variable `p` does not take the written name.
+    try expectWritten(&environment, &.{.{ "c", red }}, "cel.bind(p, q, [c, p])", "cel.bind(p, q, [.p.q.Color(1), p])");
+}
+
+test "no written value or wrapper nests deeper than the parse limit" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    try environment.addVarTyped("q", b.dyn_type);
+    try environment.addVarTyped("v", b.dyn_type);
+    try environment.addVarTyped("n", b.int_type);
+    environment.setParseLimits(.{ .nesting_depth = 5 });
+
+    // In a list, `.dyn(` and a list of a list open three levels, one more
+    // does not fit.
+    var inner = [_]value.Value{.{ .int = 1 }};
+    var middle = [_]value.Value{.{ .list = .fromOwnedSlice(&inner) }};
+    var outer = [_]value.Value{.{ .list = .fromOwnedSlice(&middle) }};
+    try expectWritten(&environment, &.{.{ "v", .{ .list = .fromOwnedSlice(&middle) } }}, "[v, q]", "[.dyn([[1]]), q]");
+    try expectWritten(&environment, &.{.{ "v", .{ .list = .fromOwnedSlice(&outer) } }}, "[v, q]", "[v, q]");
+    // `dyn(` around the branch would be one level too many.
+    try expectWritten(&environment, &.{.{ "n", .{ .int = 1 } }}, "[[[true ? size(q) : 's']]]", "[[[true ? size(q) : \"s\"]]]");
+    try expectWritten(&environment, &.{.{ "n", .{ .int = 1 } }}, "[[true ? size(q) : 's']]", "[[.dyn(size(q))]]");
 }
 
 test "bindings that read the one before twice are residualized in linear time" {

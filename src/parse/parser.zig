@@ -21,7 +21,8 @@ pub const Error = std.mem.Allocator.Error ||
         ExpressionNestingExceeded,
         ExpressionTooLarge,
         /// A template of a host macro names an argument or a receiver that
-        /// the call does not have.
+        /// the call does not have, or holds a literal that no text has: a
+        /// double that is not finite, or a string that is not UTF-8.
         InvalidMacro,
     };
 
@@ -874,8 +875,8 @@ const Parser = struct {
             .arg, .target => unreachable,
             .int => |v| .{ .literal_int = v },
             .uint => |v| .{ .literal_uint = v },
-            .double => |v| .{ .literal_double = v },
-            .string => |text| .{ .literal_string = try self.intern(text) },
+            .double => |v| if (std.math.isFinite(v)) .{ .literal_double = v } else return Error.InvalidMacro,
+            .string => |text| .{ .literal_string = if (std.unicode.utf8ValidateSlice(text)) try self.intern(text) else return Error.InvalidMacro },
             .bytes => |text| .{ .literal_bytes = try self.intern(text) },
             .boolean => |v| .{ .literal_bool = v },
             .null_value => .literal_null,

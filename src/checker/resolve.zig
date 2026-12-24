@@ -1,5 +1,7 @@
 const std = @import("std");
 const ast = @import("../parse/ast.zig");
+const env = @import("../env/env.zig");
+const schema = @import("../env/schema.zig");
 const program = @import("../compiler/program.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
@@ -26,6 +28,26 @@ pub fn lookupQualifiedExpr(comptime ErrorType: type, self: anytype, index: ast.I
     return lookupName(ErrorType, self, name.text, name.absolute);
 }
 
+/// What one full name is declared as.
+pub const Declaration = union(enum) {
+    variable: env.Env.VarEntry,
+    constant: env.ResolutionRef,
+    builtin: types.BuiltinTypeName,
+    message: *const schema.MessageDecl,
+};
+
+/// The declaration that the full name stands for. A built-in type is only the
+/// name `as_written`, without a prefix.
+pub fn findDeclaration(environment: *const env.Env, full: []const u8, as_written: bool) ?Declaration {
+    if (environment.findVarEntry(full)) |found| return .{ .variable = found };
+    if (environment.findConstRef(full)) |ref| return .{ .constant = ref };
+    if (as_written) {
+        if (std.meta.stringToEnum(types.BuiltinTypeName, full)) |builtin_type| return .{ .builtin = builtin_type };
+    }
+    if (environment.findMessage(full)) |found| return .{ .message = found.decl };
+    return null;
+}
+
 /// A name that no macro binds: a variable, a constant, a type or a message.
 /// One walk over the prefixes asks at each for all four, so the nearest scope
 /// wins.
@@ -36,34 +58,33 @@ pub fn lookupName(comptime ErrorType: type, self: anytype, name: []const u8, abs
     defer names.deinit(self.allocator);
     var entry: program.Name = .{ .open = names.prefixes, .found = .none };
     while (try names.next(self.allocator)) |full| : (entry.tries += 1) {
-        if (environment.findVarEntry(full)) |found| {
-            const spec = found.types.spec(found.type);
-            const inner = if (spec == .wrapper) found.types.spec(spec.wrapper) else spec;
-            entry.found = .{ .variable = .{
-                .name = found.name,
-                .bool = spec == .bool,
-                .uint = inner == .uint,
-                .abbreviated = if (environment.standsForItself(name, absolute)) 0 else @intCast(name.len),
-            } };
-            return .{ .type = try provider.import(found.types, found.type), .entry = entry };
-        }
-        if (environment.findConstRef(full)) |ref| {
-            const constant = environment.findConst(full).?;
-            entry.found = .{ .constant = ref };
-            return .{ .type = try provider.import(constant.types, constant.decl.ty), .entry = entry };
-        }
-        // A built-in type is only the name as it is written.
-        const builtin_name = if (full.len == name.len and environment.standsForItself(name, absolute))
-            std.meta.stringToEnum(types.BuiltinTypeName, name)
-        else
-            null;
-        const denoted = if (builtin_name) |builtin_type| blk: {
-            entry.found = .{ .type_name = @tagName(builtin_type) };
-            break :blk try builtinType(provider, builtin_type);
-        } else if (environment.findMessage(full)) |found| blk: {
-            entry.found = .{ .type_name = found.decl.name };
-            break :blk try provider.messageOf(found.decl.name);
-        } else continue;
+        const as_written = full.len == name.len and environment.standsForItself(name, absolute);
+        const denoted = switch (findDeclaration(environment, full, as_written) orelse continue) {
+            .variable => |found| {
+                const spec = found.types.spec(found.type);
+                const inner = if (spec == .wrapper) found.types.spec(spec.wrapper) else spec;
+                entry.found = .{ .variable = .{
+                    .name = found.name,
+                    .bool = spec == .bool,
+                    .uint = inner == .uint,
+                    .abbreviated = if (environment.standsForItself(name, absolute)) 0 else @intCast(name.len),
+                } };
+                return .{ .type = try provider.import(found.types, found.type), .entry = entry };
+            },
+            .constant => |ref| {
+                const constant = environment.findConst(full).?;
+                entry.found = .{ .constant = ref };
+                return .{ .type = try provider.import(constant.types, constant.decl.ty), .entry = entry };
+            },
+            .builtin => |builtin_type| blk: {
+                entry.found = .{ .type_name = @tagName(builtin_type) };
+                break :blk try builtinType(provider, builtin_type);
+            },
+            .message => |decl| blk: {
+                entry.found = .{ .type_name = decl.name };
+                break :blk try provider.messageOf(decl.name);
+            },
+        };
         return .{ .type = provider.builtins.type_type, .denotes = .{ .type = denoted }, .entry = entry };
     }
     return null;

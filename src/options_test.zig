@@ -689,8 +689,51 @@ test "which macro takes a call" {
     }
 }
 
+fn echo(allocator: std.mem.Allocator, args: []const cel.Value) cel.env.EvalError!cel.Value {
+    return args[0].clone(allocator);
+}
+
+test "compileExpanded reads written text without expanding it once more" {
+    // `check(x)` becomes `!check(x)`, a call of the function `check`.
+    const call: Template = .{ .call = .{ .name = "check", .args = &.{&arg0} } };
+    const negated: Template = .{ .unary = .{ .op = .logical_not, .expr = &call } };
+    var environment = try cel.Env.init(gpa, &.{
+        cel.variable("b", cel.BoolType),
+        cel.variable("u", cel.BoolType),
+        cel.macro(.{ .name = "check", .args = 1, .expand = gives(&negated) }),
+    });
+    defer environment.deinit();
+    _ = try environment.addFunction("check", false, &.{environment.types.builtins.bool_type}, environment.types.builtins.bool_type, echo);
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try activation.put("b", .{ .bool = true });
+    try activation.addUnknownVariable("u");
+
+    var program = try cel.compile(gpa, &environment, "check(b) || u");
+    defer program.deinit();
+    var partial = try cel.eval.residual.partialEvaluate(gpa, &program, &activation);
+    defer partial.deinit();
+    const unparsed = try cel.unparseProgram(gpa, &program);
+    defer gpa.free(unparsed);
+    try std.testing.expectEqualStrings("!check(b) || u", unparsed);
+
+    var full = cel.Activation.init(gpa);
+    defer full.deinit();
+    try full.put("b", .{ .bool = true });
+    try full.put("u", .{ .bool = false });
+    for ([_][]const u8{ partial.residual, unparsed }) |text| {
+        var again = try cel.compileExpanded(gpa, &environment, text);
+        defer again.deinit();
+        var result = try cel.evaluate(gpa, &again, &full, .{});
+        defer result.deinit(gpa);
+        try std.testing.expect(!result.bool);
+    }
+}
+
 test "what a template can and cannot say" {
     const missing: Template = .{ .arg = 3 };
+    const nan: Template = .{ .double = std.math.nan(f64) };
+    const not_text: Template = .{ .string = "\xff" };
     const again: Template = .{ .call = .{ .name = "again", .args = &.{&arg0} } };
     const root_name: Template = .{ .ident = ".x" };
     const deep = comptime blk: {
@@ -713,6 +756,8 @@ test "what a template can and cannot say" {
         cel.variable("ns.x", cel.IntType),
         cel.macro(.{ .name = "missing", .args = 1, .expand = gives(&missing) }),
         cel.macro(.{ .name = "noTarget", .args = 0, .expand = gives(&target) }),
+        cel.macro(.{ .name = "nan", .args = 0, .expand = gives(&nan) }),
+        cel.macro(.{ .name = "notText", .args = 0, .expand = gives(&not_text) }),
         cel.macro(.{ .name = "again", .args = 1, .expand = gives(&again) }),
         cel.macro(.{ .name = "rootX", .args = 0, .expand = gives(&root_name) }),
         cel.macro(.{ .name = "deep", .args = 0, .expand = gives(&deep) }),
@@ -728,6 +773,8 @@ test "what a template can and cannot say" {
 
     try expectCompileError(error.InvalidMacro, &environment, "missing(1)");
     try expectCompileError(error.InvalidMacro, &environment, "noTarget()");
+    try expectCompileError(error.InvalidMacro, &environment, "nan()");
+    try expectCompileError(error.InvalidMacro, &environment, "notText()");
     try expectCompileError(error.ExpressionNestingExceeded, &environment, "deep()");
     // A call of a template is not expanded again.
     try expectCompileError(error.InvalidCall, &environment, "again(1)");

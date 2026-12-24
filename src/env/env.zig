@@ -634,9 +634,11 @@ pub const Env = struct {
         return self.envAtDepth(ref.depth).constants.items[ref.index];
     }
 
+    pub const VarEntry = struct { name: []const u8, types: *const types.TypeProvider, type: types.TypeRef };
+
     /// `findVar` with the name as the environment holds it, which lives as
     /// long as the environment.
-    pub fn findVarEntry(self: *const Env, name: []const u8) ?struct { name: []const u8, types: *const types.TypeProvider, type: types.TypeRef } {
+    pub fn findVarEntry(self: *const Env, name: []const u8) ?VarEntry {
         if (self.variables.getEntry(name)) |entry| return .{ .name = entry.key_ptr.*, .types = self.types, .type = entry.value_ptr.* };
         return if (self.parent) |parent| parent.findVarEntry(name) else null;
     }

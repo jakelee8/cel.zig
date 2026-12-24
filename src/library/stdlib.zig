@@ -76,12 +76,12 @@ pub fn installStandardLibrary(environment: *cel_env.Env) !void {
     _ = try environment.addDynamicFunction("getSeconds", true, matchTimeAccessor, evalGetSeconds);
 }
 
-fn evalOptionalNone(_: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+pub fn evalOptionalNone(_: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 0) return value.RuntimeError.TypeMismatch;
     return value.optionalNone();
 }
 
-fn evalOptionalOf(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+pub fn evalOptionalOf(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1) return value.RuntimeError.TypeMismatch;
     return optionalClone(allocator, args[0]);
 }
@@ -441,7 +441,7 @@ pub fn evalType(allocator: std.mem.Allocator, args: []const value.Value) cel_env
     return value.typeNameValue(allocator, args[0].typeName());
 }
 
-fn evalDyn(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+pub fn evalDyn(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1) return value.RuntimeError.TypeMismatch;
     return args[0].clone(allocator);
 }

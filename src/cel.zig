@@ -210,6 +210,21 @@ pub fn compileOptimized(
     return program;
 }
 
+/// Compiles text that cel.zig wrote from a program: a residual, or an unparsed
+/// program. Its macros are expanded, so the host macros of `environment` are
+/// not applied, which could expand a call of the text once more. The rest is
+/// as `compile`.
+pub fn compileExpanded(
+    allocator: std.mem.Allocator,
+    environment: *Env,
+    text: []const u8,
+) checker.Error!Program {
+    var options = environment.parserOptions();
+    options.macros = &.{};
+    const tree = try parse.parser.parseWithOptions(allocator, text, options);
+    return compiler.compile.compileParsed(allocator, environment, tree);
+}
+
 pub fn unparseProgram(allocator: std.mem.Allocator, program: *const Program) std.mem.Allocator.Error![]u8 {
     return parse.unparse.unparse(allocator, &program.ast);
 }
