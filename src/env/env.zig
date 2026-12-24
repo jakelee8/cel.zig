@@ -457,18 +457,6 @@ pub const Env = struct {
         return absolute or self.expansionOf(name) == null;
     }
 
-    /// Whether a relative name can mean more than itself here.
-    pub fn qualifiesNames(self: *const Env) bool {
-        var scope: ?*const Env = self;
-        while (scope) |current| : (scope = current.parent) {
-            if (current.abbreviations.count() != 0) return true;
-            if (current.container) |name| {
-                if (name.len != 0) return true;
-            }
-        }
-        return false;
-    }
-
     pub fn addValidators(self: *Env, validators: []const validate.Validator) !void {
         try self.validators.appendSlice(self.allocator, validators);
     }

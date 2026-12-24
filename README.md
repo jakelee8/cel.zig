@@ -379,7 +379,7 @@ defer partial.deinit();
 try std.testing.expectEqualStrings("x > 0 && x < 100", partial.residual);
 ```
 
-`cel.compileExpanded` reads a residual, in the `Env` of its program. A residual can name a known variable, such as one that holds an empty list, so evaluate it with the known variables too.
+`cel.compileExpanded` reads a residual, in the `Env` of its program, under its [parse limits](#parse-limits): a residual that holds known values can be longer than its source, so it can be `ExpressionTooLarge` where `source_bytes` or `nodes` is set. A residual can name a known variable, such as one that holds an empty list, so evaluate it with the known variables too.
 
 A value stands in a residual only as text that means it there. The writer adds names from the root (`.int`, `.timestamp(...)`, `.dyn(...)`), and only when the root of the `Env` gives that name the type, message, enum or standard function; `dyn(...)` keeps the static type of a part. It opens no more nesting than `nesting_depth` allows. Else the expression that gave the value stays.
 
@@ -422,7 +422,7 @@ A `switch` without `else` names every tag, so it has to name these too:
 - `cel.checker.Error`: `ValidationFailed` and `ExpressionTooLarge`
 - `cel.EnvOption`: `abbreviation`, `validators`, `parse_limits`, `optional_types` and `macro`
 
-Code that used these internal declarations has to expect that they are gone: `cel.eval.scratch.LocalBinding`; `compiler.program.bindingMatchesIdent`; the `block_index` tag of `compiler.program.BindingRef`; `joinNameRef`, `isLocalBinding` and `buildScopedName` of `checker/resolve.zig`; `lookupTypeMapping` and `setTypeMapping` of `checker/typing.zig`; `findFirst`, `findAll` and `Match` of `library/cel_regex.zig`. `EvalState.initBorrowed` takes no `eval_counts`.
+Code that used these internal declarations has to expect that they are gone: `cel.eval.scratch.LocalBinding`; `compiler.program.bindingMatchesIdent`; the `block_index` tag of `compiler.program.BindingRef`; `joinNameRef`, `isLocalBinding` and `buildScopedName` of `checker/resolve.zig`; `appendName`, `appendValueOperand`, `appendValueLiteral` and `absolute_names` of `parse.unparse.Writer`; `Env.qualifiesNames`; `lookupTypeMapping` and `setTypeMapping` of `checker/typing.zig`; `findFirst`, `findAll` and `Match` of `library/cel_regex.zig`. `EvalState.initBorrowed` takes no `eval_counts`.
 
 ## Limits
 
@@ -753,7 +753,7 @@ Code that used an earlier version of the library has to expect these:
 - A function runs only for values that fit its parameters, so `k(double)` with a `dyn` that holds an int is `NoMatchingOverload`. A call whose candidates disagree has the type `dyn`, which changes `Program.result_type` and what `homogeneousLiterals` reports.
 - A declared `bool` that holds another value, `null` too, is `TypeMismatch`.
 - An error or unknown of a binding that nothing reads does not count. `orValue` and `or` do not fail for an argument that they do not need.
-- `has(x.a)` on a value without fields is `NoSuchField`.
+- `has(x.a)` on a value without fields is `NoSuchField`, and `has` of a proto3 `double` field that holds -0.0 is `true`.
 - `optional.ofNonZeroValue` keeps `timestamp(0)` and `optional.of(false)`.
 - Messages are equal by proto3: a field without presence that holds its default equals an absent one, so `t.User{nums: []} == t.User{}`.
 - `string(1e6)` is `'1e+06'`, and the infinities are `'+Inf'` and `'-Inf'`.

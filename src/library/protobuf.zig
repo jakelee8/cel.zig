@@ -390,7 +390,7 @@ fn rawAnyMessage(
 /// has one, whatever the declaration says. A field with a declared default
 /// counts as one with presence: equality sees only the value, and only the zero
 /// of its kind can stand for its absence.
-fn isImplicit(field: *const schema.FieldDecl) bool {
+pub fn isImplicit(field: *const schema.FieldDecl) bool {
     if (field.default_value != null) return false;
     return switch (field.encoding) {
         .repeated, .map => true,

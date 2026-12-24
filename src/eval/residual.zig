@@ -7,7 +7,9 @@ const compiler_program = @import("../compiler/program.zig");
 const checker = @import("../checker/check.zig");
 const env = @import("../env/env.zig");
 const eval = @import("eval.zig");
+const protobuf = @import("../library/protobuf.zig");
 const resolve = @import("../checker/resolve.zig");
+const schema = @import("../env/schema.zig");
 const static_bool = @import("../compiler/static_bool.zig");
 const stdlib = @import("../library/stdlib.zig");
 const types = @import("../env/types.zig");
@@ -45,6 +47,7 @@ pub fn residualize(
         .bindings = &bindings,
         .state = state,
     };
+    defer allocator.free(ctx.nestings);
     var writer = unparse_mod.Writer{
         .allocator = allocator,
         .tree = &program.ast,
@@ -89,6 +92,8 @@ const ResidualCtx = struct {
     program: *const compiler_program.Program,
     bindings: *const static_bool.Bindings,
     state: *const eval.EvalState,
+    /// `unparse.nestings` of the program, made when first read.
+    nestings: []u32 = &.{},
 };
 
 /// Writes `known` as text whose static type is exactly `ty`, the type of the
@@ -227,6 +232,18 @@ fn namesType(environment: *const env.Env, name: []const u8) bool {
     };
 }
 
+/// Whether a literal of `declared` with the fields of `message` builds a
+/// message equal to it. A literal marks each field as the declaration says, and
+/// a message that a host built by hand can hold a default without the mark, or
+/// the other way, which equality tells apart.
+fn literalBuilds(declared: *const schema.MessageDecl, message: value.DynamicMessage) bool {
+    for (message.fields.items) |field| {
+        const decl = declared.lookupField(field.name) orelse return false;
+        if (field.implicit != protobuf.isImplicit(decl) and field.value.isProto3Default()) return false;
+    }
+    return true;
+}
+
 /// `appendValue` for an operand: a negative number binds like a unary minus,
 /// so the target of a select, index or call needs parentheses.
 fn appendOperand(
@@ -353,7 +370,7 @@ fn appendValue(ctx: *const ResidualCtx, writer: *unparse_mod.Writer, known: valu
         .message => |msg| {
             const declared = resolve.findDeclaration(environment, msg.name, true) orelse return false;
             if (declared != .message or !std.mem.eql(u8, declared.message.name, msg.name)) return false;
-            if (!unparse_mod.isTypeLiteralName(msg.name)) return false;
+            if (!unparse_mod.isTypeLiteralName(msg.name) or !literalBuilds(declared.message, msg)) return false;
             if (msg.fields.items.len != 0 and !enter(ctx, writer)) return false;
             try writer.buffer.append(allocator, '.');
             try writer.buffer.appendSlice(allocator, msg.name);
@@ -428,7 +445,8 @@ fn overrideNode(
                     // `dyn(` puts the branch one level deeper than it can
                     // stand in the conditional.
                     const depth = writer.depth;
-                    const need = try unparse_mod.nesting(writer.allocator, writer.tree, branch);
+                    if (ctx.nestings.len == 0) ctx.nestings = try unparse_mod.nestings(writer.allocator, writer.tree);
+                    const need = ctx.nestings[@backingInt(branch)];
                     if (depth + 1 + need > ctx.program.env.parse_limits.nesting_depth) return false;
                     if (!try openCall(ctx, writer, "dyn", &stdlib.evalDyn, .any)) return false;
                     defer writer.depth = depth;
@@ -2171,6 +2189,29 @@ test "a value is written by a name only when the root gives the name that meanin
     try expectWritten(&environment, &.{.{ "span", .{ .duration = .{ .seconds = 1, .nanos = 0 } } }}, "[span, q]", "[.duration(\"1s\"), q]");
 }
 
+test "a message is written only when its literal builds the same message" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    _ = try environment.addMessage("t.M");
+    try environment.addProtobufFieldWithPresence("t.M", "n", 1, b.int_type, .{ .singular = .{ .scalar = .int64 } }, .implicit);
+    try environment.addVarTyped("q", b.dyn_type);
+    try environment.addVarTyped("m", try environment.types.messageOf("t.M"));
+    try environment.addVarTyped("l", try environment.types.listOf(try environment.types.messageOf("t.M")));
+
+    var name = "t.M".*;
+    var field_name = "n".*;
+    // Built by hand: a 0 without the mark is not the 0 that `t.M{n: 0}` builds.
+    var fields = [_]value.MessageField{.{ .name = &field_name, .value = .{ .int = 0 } }};
+    var message: value.DynamicMessage = .{ .name = &name, .fields = .fromOwnedSlice(&fields) };
+    var items = [_]value.Value{.{ .message = message }};
+    try expectWritten(&environment, &.{.{ "m", .{ .message = message } }}, "[m, q]", "[m, q]");
+    try expectWritten(&environment, &.{.{ "l", .{ .list = .fromOwnedSlice(&items) } }}, "[l, q]", "[l, q]");
+    fields[0].implicit = true;
+    message.fields = .fromOwnedSlice(&fields);
+    try expectWritten(&environment, &.{.{ "m", .{ .message = message } }}, "[m, q]", "[.t.M{n: 0}, q]");
+}
+
 test "a written enum is written from the root" {
     var environment = try env.Env.initDefault(std.testing.allocator);
     defer environment.deinit();
@@ -2273,6 +2314,34 @@ test "bindings that read the one before twice are residualized in linear time" {
         defer result.deinit();
         try std.testing.expect(std.mem.indexOf(u8, result.residual, "[3, q]") != null);
     }
+}
+
+test "a residual with nested dyn wrappers is written in linear work" {
+    const allocator = std.testing.allocator;
+    var environment = try Pick.environment();
+    defer environment.deinit();
+    var activation = try Pick.activation();
+    defer activation.deinit();
+    try activation.addUnknownVariable("q");
+
+    const levels = 40;
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(allocator);
+    for (0..levels) |_| try source.appendSlice(allocator, "false ? 1 : [");
+    try source.appendSlice(allocator, "q");
+    try source.appendNTimes(allocator, ']', levels);
+    var program = try checker.compile(allocator, &environment, source.items);
+    defer program.deinit();
+    var tracked = try eval.evalTracked(allocator, &program, &activation);
+    defer tracked.deinit();
+
+    var counting = std.testing.FailingAllocator.init(allocator, .{});
+    const text = try residualize(counting.allocator(), &program, &tracked.state);
+    defer counting.allocator().free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, ".dyn([.dyn([.dyn(["));
+    // Measuring each wrapped branch by writing it allocates with the square of
+    // the levels.
+    try std.testing.expect(counting.allocated_bytes < 8 * text.len);
 }
 
 test "a macro form that the evaluator rejects does not crash a rewrite" {

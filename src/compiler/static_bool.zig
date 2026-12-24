@@ -52,6 +52,13 @@ pub const Bindings = struct {
     pub fn isClosed(self: *const Bindings, index: ast.Index) bool {
         return !self.open.isSet(@backingInt(index));
     }
+
+    /// Records that the node at `source` now also stands at `index`.
+    pub fn copy(self: *Bindings, index: ast.Index, source: ast.Index) void {
+        self.bound.setValue(@backingInt(index), self.binds(source));
+        self.open.setValue(@backingInt(index), !self.isClosed(source));
+        self.values.setValue(@backingInt(index), self.values.isSet(@backingInt(source)));
+    }
 };
 
 /// The lowest scope position that a subtree reads: 0 for a variable or for what
@@ -206,7 +213,7 @@ const Walk = struct {
 
 /// Whether each function and operator that the node itself can run is declared
 /// pure.
-fn isPure(program: *const Program, index: ast.Index) bool {
+pub fn isPure(program: *const Program, index: ast.Index) bool {
     const environment = program.env;
     if (program.operator_resolution.items[@backingInt(index)]) |ref| {
         return environment.overloadAt(ref).pure orelse false;

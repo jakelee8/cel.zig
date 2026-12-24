@@ -31,8 +31,6 @@ pub const Writer = struct {
     /// the expression, and one for each item, argument, index, unary operator,
     /// pair of parentheses and `else` around it.
     depth: u32 = 1,
-    /// The largest `depth` so far.
-    peak: u32 = 1,
 
     /// Optional callback invoked before writing each node. If it returns true
     /// the node was handled externally (e.g. substituted with a known value)
@@ -59,15 +57,8 @@ pub const Writer = struct {
         defer self.depth = depth;
         if (needs_parens) {
             try self.buffer.append(self.allocator, '(');
-            self.deepen();
+            self.depth += 1;
         }
-        // A minus of a literal is one level of its own.
-        const minus = switch (node.data) {
-            .literal_int => |v| v < 0,
-            .literal_double => |v| std.math.signbit(v),
-            else => false,
-        };
-        if (minus) self.peak = @max(self.peak, self.depth + 1);
         switch (node.data) {
             .literal_int => |v| try appendFormat(&self.buffer, self.allocator, "{d}", .{v}),
             .literal_uint => |v| try appendFormat(&self.buffer, self.allocator, "{d}u", .{v}),
@@ -170,14 +161,9 @@ pub const Writer = struct {
         if (needs_parens) try self.buffer.append(self.allocator, ')');
     }
 
-    fn deepen(self: *Writer) void {
-        self.depth += 1;
-        self.peak = @max(self.peak, self.depth);
-    }
-
     /// `writeNode` one level deeper.
     fn writeNested(self: *Writer, index: ast.Index, parent_prec: u8, pos: Position) std.mem.Allocator.Error!void {
-        self.deepen();
+        self.depth += 1;
         defer self.depth -= 1;
         try self.writeNode(index, parent_prec, pos);
     }
@@ -255,13 +241,66 @@ fn isPlainIdentifier(name: []const u8) bool {
     return !token.isReservedWord(name);
 }
 
-/// The levels of nesting that the text of the node at `index` takes below the
-/// place where it stands, when it stands there without parentheses.
-pub fn nesting(allocator: std.mem.Allocator, tree: *const ast.Ast, index: ast.Index) std.mem.Allocator.Error!u32 {
-    var writer = Writer{ .allocator = allocator, .tree = tree };
-    defer writer.buffer.deinit(allocator);
-    try writer.writeNode(index, 0, .none);
-    return writer.peak - writer.depth;
+/// For each node of the tree the levels of nesting that its text takes below
+/// the place where it stands, when it stands there without parentheses. It
+/// counts as `Writer.writeNode` does, in one walk from the leaves up. The
+/// caller frees the result.
+pub fn nestings(allocator: std.mem.Allocator, tree: *const ast.Ast) std.mem.Allocator.Error![]u32 {
+    const out = try allocator.alloc(u32, tree.nodes.items.len);
+    @memset(out, 0);
+    _ = measure(tree, tree.root.?, out);
+    return out;
+}
+
+fn measure(tree: *const ast.Ast, index: ast.Index, out: []u32) u32 {
+    const data = tree.node(index).data;
+    const prec = precedence(data);
+    var most: u32 = 0;
+    switch (data) {
+        .literal_int => |v| most = @intFromBool(v < 0),
+        .literal_double => |v| most = @intFromBool(std.math.signbit(v)),
+        .literal_uint, .literal_string, .literal_bytes, .literal_bool, .literal_null, .ident => {},
+        .unary => |unary| most = below(tree, unary.expr, prec, .right, 1, out),
+        .binary => |binary| most = @max(
+            below(tree, binary.left, prec, .left, 0, out),
+            below(tree, binary.right, prec, .right, 0, out),
+        ),
+        .conditional => |c| most = @max(
+            below(tree, c.condition, prec, .left, 0, out),
+            below(tree, c.then_expr, prec, .left, 0, out),
+            below(tree, c.else_expr, prec, .right, 1, out),
+        ),
+        .list => |range| for (tree.list_items.items[range.start..][0..range.len]) |item| {
+            most = @max(most, below(tree, item.value, 0, .none, 1, out));
+        },
+        .map => |range| for (tree.map_entries.items[range.start..][0..range.len]) |entry| {
+            most = @max(most, below(tree, entry.key, 0, .none, 1, out), below(tree, entry.value, 0, .none, 1, out));
+        },
+        .message => |msg| for (tree.field_inits.items[msg.fields.start..][0..msg.fields.len]) |field| {
+            most = @max(most, below(tree, field.value, 0, .none, 1, out));
+        },
+        .call => |call| for (tree.expr_ranges.items[call.args.start..][0..call.args.len]) |arg| {
+            most = @max(most, below(tree, arg, 0, .none, 1, out));
+        },
+        .receiver_call => |call| {
+            most = below(tree, call.target, prec, .target, 0, out);
+            for (tree.expr_ranges.items[call.args.start..][0..call.args.len]) |arg| {
+                most = @max(most, below(tree, arg, 0, .none, 1, out));
+            }
+        },
+        .select => |select| most = below(tree, select.target, prec, .target, 0, out),
+        .index => |access| most = @max(
+            below(tree, access.target, prec, .left, 0, out),
+            below(tree, access.index, 0, .none, 1, out),
+        ),
+    }
+    out[@backingInt(index)] = most;
+    return most;
+}
+
+/// `measure` of a child, as its parent writes it.
+fn below(tree: *const ast.Ast, child: ast.Index, parent_prec: u8, pos: Position, nested: u32, out: []u32) u32 {
+    return nested + @intFromBool(needsParens(tree.node(child).data, parent_prec, pos)) + measure(tree, child, out);
 }
 
 pub fn precedence(data: ast.Data) u8 {
