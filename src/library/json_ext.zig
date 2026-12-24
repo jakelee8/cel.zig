@@ -362,9 +362,11 @@ fn isNumber(allocator: std.mem.Allocator, text: []const u8) std.mem.Allocator.Er
 /// no rounding. Null when it is none, or beyond `i128`.
 fn decimalInteger(text: []const u8) ?i128 {
     const exponent_at = std.mem.findAny(u8, text, "eE") orelse text.len;
-    const exponent: i64 = if (exponent_at == text.len) 0 else go_number.parseInt(i32, text[exponent_at + 1 ..]) catch return null;
     const negative = text[0] == '-';
     const mantissa = text[@intFromBool(negative)..exponent_at];
+    // A zero is 0 with any exponent, also one that no number holds.
+    if (std.mem.findNone(u8, mantissa, "0.") == null) return 0;
+    const exponent: i64 = if (exponent_at == text.len) 0 else go_number.parseInt(i32, text[exponent_at + 1 ..]) catch return null;
     const point = std.mem.findScalar(u8, mantissa, '.') orelse mantissa.len;
     const fraction = mantissa[@min(point + 1, mantissa.len)..];
     // The digits beyond the point after the exponent moved it have to be zero.
@@ -381,9 +383,7 @@ fn decimalInteger(text: []const u8) ?i128 {
             remaining -= 1;
         }
     }
-    if (out != 0) {
-        while (scale > 0) : (scale -= 1) out = std.math.mul(i128, out, 10) catch return null;
-    }
+    while (scale > 0) : (scale -= 1) out = std.math.mul(i128, out, 10) catch return null;
     return if (negative) -out else out;
 }
 
@@ -757,6 +757,17 @@ fn nestedText(allocator: std.mem.Allocator, open: []const u8, close: []const u8,
     try out.append(allocator, '0');
     for (0..levels) |_| try out.appendSlice(allocator, close);
     return out.toOwnedSlice(allocator);
+}
+
+test "a zero with any exponent is the integer 0, as in cel-go" {
+    try @import("../util/eval_check.zig").expectAllTrue(json_library, &.{
+        "json.parse('0e99999999999', uint) == optional.of(0u)",
+        "json.parseStrict('-0.00e-99999999999', uint) == optional.of(0u)",
+        "json.parse('\"0E+99999999999\"', uint) == optional.of(0u)",
+        "json.parseStrict('0e99999999999', int) == optional.of(0)",
+        "json.parse('1e99999999999', uint) == optional.none()",
+        "json.parse('0e', uint) == optional.none()",
+    });
 }
 
 test "json-unmarshal-recursion: nesting above 250 is rejected" {
