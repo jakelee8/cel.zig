@@ -428,7 +428,7 @@ const Evaluator = struct {
             if (operand == .unknown) return operand;
             defer operand.deinit(self.allocator);
             const args = [_]value.Value{operand};
-            return self.program.env.overloadAt(overload_ref).implementation(self.allocator, &args);
+            return try self.runOverload(overload_ref, &args) orelse value.RuntimeError.NoMatchingOverload;
         }
 
         var operand = try self.evalNode(unary.expr);
@@ -464,7 +464,7 @@ const Evaluator = struct {
 
         if (self.program.operator_resolution.items[@backingInt(index)]) |overload_ref| {
             const args = [_]value.Value{ lhs, rhs };
-            return self.program.env.overloadAt(overload_ref).implementation(self.allocator, &args);
+            return try self.runOverload(overload_ref, &args) orelse value.RuntimeError.NoMatchingOverload;
         }
 
         return switch (binary.op) {
@@ -924,8 +924,7 @@ const Evaluator = struct {
         }
 
         const include_target = switch (resolution) {
-            .custom => |resolved| resolved.receiver_style,
-            .dynamic => |resolved| resolved.receiver_style,
+            inline .custom, .dynamic, .several => |resolved| resolved.receiver_style,
             .enum_ctor => false,
             .none, .macro, .optional_or, .iter_var, .block_index => maybe_target != null,
         };
@@ -945,8 +944,15 @@ const Evaluator = struct {
 
         return switch (resolution) {
             .none => value.RuntimeError.NoMatchingOverload,
-            .enum_ctor => |enum_ty| try self.evalEnumConstructor(enum_ty, args.items()),
-            .custom => |resolved| self.program.env.overloadAt(resolved.ref).implementation(self.allocator, args.items()),
+            .enum_ctor => |enum_name| try self.evalEnumConstructor(enum_name, args.items()),
+            .custom => |resolved| try self.runOverload(resolved.ref, args.items()) orelse value.RuntimeError.NoMatchingOverload,
+            .several => |several| blk: {
+                for (self.program.candidates.items[several.start..][0..several.len]) |ref| {
+                    if (try self.runOverload(ref, args.items())) |result| break :blk result;
+                }
+                const ref = several.dynamic orelse return value.RuntimeError.NoMatchingOverload;
+                break :blk self.program.env.dynamicFunctionAt(ref).implementation(self.allocator, args.items());
+            },
             .dynamic => |resolved| blk: {
                 const func = self.program.env.dynamicFunctionAt(resolved.ref);
                 if (func.precompile) |pc| {
@@ -998,12 +1004,19 @@ const Evaluator = struct {
         return other;
     }
 
-    fn evalEnumConstructor(self: *Evaluator, enum_ty: types.TypeRef, args: []const value.Value) env.EvalError!value.Value {
+    /// Runs the static overload at `ref` when its parameters fit the values,
+    /// else null. A static type can be wrong at run time, so no host function
+    /// gets a value that it did not declare.
+    fn runOverload(self: *Evaluator, ref: env.ResolutionRef, args: []const value.Value) env.EvalError!?value.Value {
+        const found = self.program.env.declaredOverload(ref);
+        for (found.decl.params, args) |param, arg| {
+            if (!accepts(self.program.env, found.types, param, arg)) return null;
+        }
+        return try found.decl.implementation(self.allocator, args);
+    }
+
+    fn evalEnumConstructor(self: *Evaluator, enum_name: []const u8, args: []const value.Value) env.EvalError!value.Value {
         if (args.len != 1) return value.RuntimeError.NoMatchingOverload;
-        const enum_name = switch (self.program.env.types.spec(enum_ty)) {
-            .enum_type => |name| name,
-            else => return value.RuntimeError.TypeMismatch,
-        };
         const enum_decl = self.program.env.lookupEnum(enum_name) orelse return value.RuntimeError.NoMatchingOverload;
 
         return switch (args[0]) {
@@ -1702,6 +1715,61 @@ const Evaluator = struct {
         return rhs.err;
     }
 };
+
+/// Whether the parameter type `param` of `provider` accepts `arg` at run time:
+/// by the name of the type, and for a list or a map by its first element, as
+/// cel-go's `IsAssignableRuntimeType`.
+fn accepts(environment: *const env.Env, provider: *const types.TypeProvider, param: types.TypeRef, arg: value.Value) bool {
+    return switch (provider.spec(param)) {
+        .dyn, .type_param => true,
+        .null_type => arg == .null,
+        .bool => arg == .bool,
+        .int => arg == .int,
+        .uint => arg == .uint,
+        .double => arg == .double,
+        .string => arg == .string,
+        .bytes => arg == .bytes,
+        .type_type => arg == .type_name,
+        .list => |elem| arg == .list and
+            (arg.list.items.len == 0 or accepts(environment, provider, elem, arg.list.items[0])),
+        .map => |pair| arg == .map and (arg.map.items.len == 0 or
+            (accepts(environment, provider, pair.key, arg.map.items[0].key) and
+                accepts(environment, provider, pair.value, arg.map.items[0].value))),
+        .wrapper => |inner| arg == .null or accepts(environment, provider, inner, arg),
+        // Without strong enums a value of an enum is an int.
+        .enum_type => |name| (arg == .int and environment.enum_mode == .legacy) or named(arg, name),
+        .message => |name| acceptsMessage(name, arg),
+        .abstract => |abstract_ty| named(arg, abstract_ty.name),
+        .host_scalar => |name| named(arg, name),
+    };
+}
+
+fn named(arg: value.Value, name: []const u8) bool {
+    return std.mem.eql(u8, arg.typeName(), name);
+}
+
+/// `accepts` for a message type. A well-known type takes the values that
+/// cel-go declares it as.
+fn acceptsMessage(name: []const u8, arg: value.Value) bool {
+    const prefix = "google.protobuf.";
+    if (!std.mem.startsWith(u8, name, prefix)) return named(arg, name);
+    const WellKnown = enum { Timestamp, Duration, Struct, ListValue, Value, Any, NullValue, BoolValue, BytesValue, DoubleValue, FloatValue, Int32Value, Int64Value, UInt32Value, UInt64Value, StringValue };
+    const known = std.meta.stringToEnum(WellKnown, name[prefix.len..]) orelse return named(arg, name);
+    return switch (known) {
+        .Timestamp => arg == .timestamp,
+        .Duration => arg == .duration,
+        .Struct => arg == .map,
+        .ListValue => arg == .list,
+        .Value, .Any => true,
+        .NullValue => arg == .null,
+        .BoolValue => arg == .null or arg == .bool,
+        .BytesValue => arg == .null or arg == .bytes,
+        .DoubleValue, .FloatValue => arg == .null or arg == .double,
+        .Int32Value, .Int64Value => arg == .null or arg == .int,
+        .UInt32Value, .UInt64Value => arg == .null or arg == .uint,
+        .StringValue => arg == .null or arg == .string,
+    };
+}
 
 /// How many of `fields` follow `prefix` and `root` to spell `variable`, all
 /// joined by dots. Null when they do not spell it.
@@ -4050,11 +4118,6 @@ pub const Corpus = struct {
     }
 };
 
-/// Whether `result` is a CEL error. A resource failure is returned.
-fn expectComputed(result: env.EvalError!void) !void {
-    result catch |err| if (env.isResourceError(err)) return err;
-}
-
 fn evaluateEachWay(allocator: std.mem.Allocator, program: *const compiler_program.Program, activation: *const Activation) !void {
     for ([_]bool{ false, true }) |exhaustive| {
         var result = try evalWithOptions(allocator, program, activation, .{ .exhaustive = exhaustive });
@@ -4235,6 +4298,12 @@ test "every allocation failure in each library function is returned and leaves n
         defer program.deinit();
         for (program.call_resolution.items) |resolution| switch (resolution) {
             .custom => |resolved| try called.put(std.testing.allocator, .{ false, resolved.ref.index }, {}),
+            .several => |several| {
+                for (program.candidates.items[several.start..][0..several.len]) |ref| {
+                    try called.put(std.testing.allocator, .{ false, ref.index }, {});
+                }
+                if (several.dynamic) |ref| try called.put(std.testing.allocator, .{ true, ref.index }, {});
+            },
             .dynamic => |resolved| try called.put(std.testing.allocator, .{ true, resolved.ref.index }, {}),
             // The evaluator runs these itself.
             .optional_or => |resolved| {

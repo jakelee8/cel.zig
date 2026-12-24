@@ -418,7 +418,7 @@ test "optional lists, hasValue of a value and base64url" {
     try expectCompileError(error.InvalidCall, &environment, "optional.of(1).hasValue('a')");
     try expectEvalError(error.TypeMismatch, &environment, "base64.decodeUrl('////')");
     try expectEvalError(error.TypeMismatch, &environment, "base64.decode('____')");
-    try expectEvalError(error.TypeMismatch, &environment, "optional.unwrap(dyn([1]))");
+    try expectEvalError(error.NoMatchingOverload, &environment, "optional.unwrap(dyn([1]))");
 }
 
 test "isMask and the comparisons of two lists" {

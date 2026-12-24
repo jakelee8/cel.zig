@@ -351,8 +351,7 @@ fn foldNode(
 
 fn targetIsValue(program: *const Program, index: ast.Index) bool {
     return switch (program.call_resolution.items[@backingInt(index)]) {
-        .custom => |resolved| resolved.receiver_style,
-        .dynamic => |resolved| resolved.receiver_style,
+        inline .custom, .dynamic, .several => |resolved| resolved.receiver_style,
         .macro => |macro| macro != .bind and macro != .block,
         .enum_ctor, .iter_var, .block_index => false,
         .optional_or, .none => true,

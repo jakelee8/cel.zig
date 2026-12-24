@@ -276,6 +276,17 @@ pub const TypeProvider = struct {
         return self.items.items[idx];
     }
 
+    /// Whether `ref` holds no `dyn` and no type parameter.
+    pub fn isExact(self: *const TypeProvider, ref: TypeRef) bool {
+        const extent = self.extentOf(ref);
+        return !extent.holds_dyn and !extent.holds_param;
+    }
+
+    /// Whether `ref` holds a type parameter.
+    pub fn holdsTypeParam(self: *const TypeProvider, ref: TypeRef) bool {
+        return self.extentOf(ref).holds_param;
+    }
+
     /// Whether `ref` is a type of a declaration: one of the provider that this
     /// one extends, or an imported one.
     pub fn isDeclared(self: *const TypeProvider, ref: TypeRef) bool {
@@ -500,6 +511,8 @@ pub const TypeProvider = struct {
                 extent.add(self.extentOf(m.value));
             },
             .abstract => |abstract_ty| for (abstract_ty.params) |param| extent.add(self.extentOf(param)),
+            .dyn => extent.holds_dyn = true,
+            .type_param => extent.holds_param = true,
             else => {},
         }
         return extent;
@@ -846,8 +859,12 @@ const Extent = struct {
     size: u32,
     /// Whether the type came from a declaration by `import`.
     declared: bool = false,
+    holds_dyn: bool = false,
+    holds_param: bool = false,
 
     fn add(self: *Extent, child: Extent) void {
+        self.holds_dyn = self.holds_dyn or child.holds_dyn;
+        self.holds_param = self.holds_param or child.holds_param;
         self.depth = @max(self.depth, child.depth +| 1);
         self.size +|= child.size;
     }

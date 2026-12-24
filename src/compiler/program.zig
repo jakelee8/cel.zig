@@ -88,18 +88,30 @@ pub const CallResolution = union(enum) {
     /// `or`, or with `unwrap` `orValue`, of the standard library: it reads its
     /// argument only when the optional holds nothing.
     optional_or: struct { unwrap: bool },
-    enum_ctor: types.TypeRef,
+    /// The name of the enum that the call converts its argument to.
+    enum_ctor: []const u8,
     iter_var: IterVar,
     block_index: struct {
         depth: u32,
         index: u32,
     },
+    /// One static overload, and no other function can run.
     custom: struct {
         ref: env.ResolutionRef,
         receiver_style: bool,
     },
+    /// One dynamic function, and no other can run.
     dynamic: struct {
         ref: env.ResolutionRef,
+        receiver_style: bool,
+    },
+    /// The values of the arguments say which runs: the first of the static
+    /// overloads whose parameters fit them, and else the dynamic function.
+    several: struct {
+        /// The static overloads, in `Program.candidates`.
+        start: u32,
+        len: u32,
+        dynamic: ?env.ResolutionRef,
         receiver_style: bool,
     },
 };
@@ -111,6 +123,8 @@ pub const Program = struct {
     call_resolution: std.ArrayListUnmanaged(CallResolution) = .empty,
     operator_resolution: std.ArrayListUnmanaged(?env.ResolutionRef) = .empty,
     result_type: types.TypeRef,
+    /// The static overloads of the calls that have several candidates.
+    candidates: std.ArrayListUnmanaged(env.ResolutionRef) = .empty,
     /// The entries of `names`, one for each node that names something.
     names: std.ArrayListUnmanaged(Name) = .empty,
     /// For each node one more than its place in `names`, 0 for none.
@@ -167,6 +181,7 @@ pub const Program = struct {
         self.analysis_allocator.free(self.name_of);
         self.analysis_allocator.free(self.container);
         self.names.deinit(self.analysis_allocator);
+        self.candidates.deinit(self.analysis_allocator);
         self.type_arguments.deinit(self.analysis_allocator);
         if (self.type_overlay) |*overlay| overlay.deinit();
         for (self.prepared.items) |maybe| {

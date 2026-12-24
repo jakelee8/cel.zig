@@ -268,3 +268,161 @@ test "optional.ofNonZeroValue knows the zero values of cel-go" {
         "!optional.ofNonZeroValue(duration('0s')).hasValue()",
     }) |source| try expectBool(&environment, &activation, source, true);
 }
+
+/// A host function that returns `tag`.
+fn says(comptime tag: []const u8) cel.env.env.FunctionImpl {
+    return struct {
+        fn call(allocator: std.mem.Allocator, _: []const cel.Value) cel.env.EvalError!cel.Value {
+            return cel.value.string(allocator, tag);
+        }
+    }.call;
+}
+
+fn yes(_: std.mem.Allocator, _: []const cel.Value) cel.env.EvalError!cel.Value {
+    return .{ .bool = true };
+}
+
+/// `source` gives `expected` as a checked and as an unchecked program.
+fn expectEitherWay(environment: *cel.Env, activation: *const cel.Activation, source: []const u8, expected: bool) !void {
+    try expectBool(environment, activation, source, expected);
+    errdefer std.debug.print("unchecked: {s}\n", .{source});
+    var unchecked = try cel.compiler.compile.compileUnchecked(gpa, environment, source);
+    defer unchecked.deinit();
+    try std.testing.expectEqual(expected, try holds(&unchecked, activation));
+}
+
+test "the values of the arguments pick the overload" {
+    var environment = try cel.Env.init(gpa, &.{
+        cel.withLibrary(cel.strings),
+        cel.withLibrary(cel.lists),
+        cel.withLibrary(cel.network),
+        cel.variable("data", cel.MapType(cel.StringType, cel.DynType)),
+        cel.variable("t", cel.TimestampType),
+        cel.variable("o", cel.OptionalType(cel.IntType)),
+        cel.variable("d", cel.DoubleType),
+    });
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    const list_int = try environment.types.listOf(b.int_type);
+    const optional_int = try environment.types.optionalOf(b.int_type);
+    _ = try environment.addFunction("ov", false, &.{b.null_type}, b.string_type, says("null"));
+    _ = try environment.addFunction("ov", false, &.{b.int_type}, b.string_type, says("int"));
+    _ = try environment.addFunction("ov", false, &.{b.string_type}, b.string_type, says("string"));
+    _ = try environment.addFunction("ov", false, &.{b.timestamp_type}, b.string_type, says("timestamp"));
+    _ = try environment.addFunction("ov", false, &.{list_int}, b.string_type, says("li"));
+    _ = try environment.addFunction("ov", false, &.{optional_int}, b.string_type, says("oi"));
+    _ = try environment.addFunction("k", false, &.{b.double_type}, b.bool_type, yes);
+
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    var data: cel.Value = .{ .map = .empty };
+    defer data.deinit(gpa);
+    try data.map.append(gpa, .{ .key = try cel.value.string(gpa, "name"), .value = try cel.value.string(gpa, "eve") });
+    var tags: cel.Value = .{ .list = .empty };
+    try tags.list.append(gpa, int(1));
+    try data.map.append(gpa, .{ .key = try cel.value.string(gpa, "tags"), .value = tags });
+    try activation.put("data", data);
+    try activation.put("t", .{ .timestamp = .{ .seconds = 0, .nanos = 0 } });
+    var none = try cel.value.optionalSomeOwned(gpa, int(1));
+    defer none.deinit(gpa);
+    try activation.put("o", none);
+    try activation.put("d", int(1));
+
+    for ([_][]const u8{
+        "ov('eve') == 'string'",
+        "ov(data.name) == 'string'",
+        "ov(data.tags) == 'li'",
+        "ov(t) == 'timestamp'",
+        "ov(o) == 'oi'",
+        "ov(dyn(null)) == 'null'",
+        "data.tags.reverse() == [1]",
+        "dyn([1]).reverse() == [1]",
+        "string(data.name) == 'eve'",
+        "string(dyn(1)) == '1'",
+        "string(dyn(timestamp(0))) == '1970-01-01T00:00:00Z'",
+        "string(dyn(ip('1.2.3.4'))) == '1.2.3.4'",
+        "optional.of(1).value() == 1",
+    }) |source| try expectEitherWay(&environment, &activation, source, true);
+
+    // A function never gets a value that it does not declare.
+    for ([_][]const u8{ "k(dyn(1))", "k(d)", "ov(dyn(1u))", "ov(dyn(['a']))" }) |source| {
+        var program = try cel.compile(gpa, &environment, source);
+        defer program.deinit();
+        try std.testing.expectError(error.NoMatchingOverload, cel.evaluate(gpa, &program, &activation, .{}));
+    }
+}
+
+test "a parameter of each well-known type accepts its values at run time" {
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    const t = &environment.types.builtins;
+    _ = try environment.addEnum("acme.Color");
+    try environment.addEnumValue("acme.Color", "RED", 1);
+    _ = try environment.addMessage("acme.M");
+    const cases = [_]struct { name: []const u8, param: []const u8, fits: []const u8, refused: ?[]const u8 }{
+        .{ .name = "st", .param = "google.protobuf.Struct", .fits = "{'a': 1}", .refused = "[1]" },
+        .{ .name = "lv", .param = "google.protobuf.ListValue", .fits = "[1]", .refused = "1" },
+        .{ .name = "va", .param = "google.protobuf.Value", .fits = "1", .refused = null },
+        .{ .name = "an", .param = "google.protobuf.Any", .fits = "'a'", .refused = null },
+        .{ .name = "bw", .param = "google.protobuf.BoolValue", .fits = "null", .refused = "1" },
+        .{ .name = "iw", .param = "google.protobuf.Int64Value", .fits = "1", .refused = "1u" },
+        .{ .name = "uw", .param = "google.protobuf.UInt32Value", .fits = "1u", .refused = "1" },
+        .{ .name = "dw", .param = "google.protobuf.FloatValue", .fits = "1.5", .refused = "1" },
+        .{ .name = "sw", .param = "google.protobuf.StringValue", .fits = "'a'", .refused = "b'a'" },
+        .{ .name = "yw", .param = "google.protobuf.BytesValue", .fits = "b'a'", .refused = "'a'" },
+        .{ .name = "nv", .param = "google.protobuf.NullValue", .fits = "null", .refused = "0" },
+        .{ .name = "ts", .param = "google.protobuf.Timestamp", .fits = "timestamp(0)", .refused = "0" },
+        .{ .name = "du", .param = "google.protobuf.Duration", .fits = "duration('1s')", .refused = "1" },
+        .{ .name = "me", .param = "acme.M", .fits = "acme.M{}", .refused = "{}" },
+    };
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    for (cases) |case| {
+        const param = try environment.types.messageOf(case.param);
+        _ = try environment.addFunction(case.name, false, &.{param}, t.bool_type, yes);
+        try expectFit(&environment, &activation, case.name, case.fits, case.refused);
+    }
+    const others = [_]struct { name: []const u8, param: cel.TypeRef, fits: []const u8, refused: []const u8 }{
+        .{ .name = "ty", .param = t.type_type, .fits = "int", .refused = "1" },
+        .{ .name = "nu", .param = t.null_type, .fits = "null", .refused = "0" },
+        .{ .name = "en", .param = try environment.types.enumOf("acme.Color"), .fits = "acme.Color.RED", .refused = "'RED'" },
+        .{ .name = "op", .param = try environment.types.optionalOf(t.dyn_type), .fits = "optional.none()", .refused = "1" },
+        .{ .name = "li", .param = try environment.types.listOf(t.int_type), .fits = "[]", .refused = "['a']" },
+        .{ .name = "mp", .param = try environment.types.mapOf(t.string_type, t.int_type), .fits = "{}", .refused = "{'a': 'b'}" },
+        .{ .name = "wr", .param = try environment.types.wrapperOf(t.int_type), .fits = "null", .refused = "'a'" },
+        .{ .name = "ho", .param = try environment.types.hostScalarOf("acme.M"), .fits = "acme.M{}", .refused = "1" },
+    };
+    for (others) |case| {
+        _ = try environment.addFunction(case.name, false, &.{case.param}, t.bool_type, yes);
+        try expectFit(&environment, &activation, case.name, case.fits, case.refused);
+    }
+}
+
+/// `name(dyn(fits))` runs, and `name(dyn(refused))` finds no overload.
+fn expectFit(environment: *cel.Env, activation: *const cel.Activation, name: []const u8, fits: []const u8, refused: ?[]const u8) !void {
+    errdefer std.debug.print("function: {s}\n", .{name});
+    var buffer: [128]u8 = undefined;
+    try expectBool(environment, activation, try std.fmt.bufPrint(&buffer, "{s}(dyn({s}))", .{ name, fits }), true);
+    const source = try std.fmt.bufPrint(&buffer, "{s}(dyn({s}))", .{ name, refused orelse return });
+    var program = try cel.compile(gpa, environment, source);
+    defer program.deinit();
+    try std.testing.expectError(error.NoMatchingOverload, cel.evaluate(gpa, &program, activation, .{}));
+}
+
+test "candidates that disagree give dyn" {
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    _ = try environment.addFunction("f", false, &.{b.int_type}, b.int_type, says("x"));
+    _ = try environment.addFunction("f", false, &.{b.string_type}, b.string_type, says("x"));
+    try environment.addVarTyped("d", b.dyn_type);
+    for ([_]struct { source: []const u8, result: cel.TypeRef }{
+        .{ .source = "f(d)", .result = b.dyn_type },
+        // The first overload always fits an int, so it hides the other.
+        .{ .source = "f(1)", .result = b.int_type },
+    }) |case| {
+        var program = try cel.compile(gpa, &environment, case.source);
+        defer program.deinit();
+        try std.testing.expectEqual(case.result, program.result_type);
+    }
+}

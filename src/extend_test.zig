@@ -13,6 +13,10 @@ fn stub(_: std.mem.Allocator, _: []const cel.Value) cel.env.EvalError!cel.Value 
     return .{ .int = 1 };
 }
 
+fn emptyList(_: std.mem.Allocator, _: []const cel.Value) cel.env.EvalError!cel.Value {
+    return .{ .list = .empty };
+}
+
 fn oneAndAHalf(allocator: std.mem.Allocator, _: []const cel.Value) cel.env.EvalError!cel.Value {
     var out: cel.Value = .{ .list = .empty };
     errdefer out.deinit(allocator);
@@ -207,7 +211,7 @@ test "a late overload with a type deeper than the limit on derived types" {
 
     var deep = parent.types.builtins.int_type;
     for (0..300) |_| deep = try parent.types.listOf(deep);
-    _ = try parent.addFunction("deep", false, &.{}, deep, oneAndAHalf);
+    _ = try parent.addFunction("deep", false, &.{}, deep, emptyList);
     _ = try parent.addFunction("take", false, &.{deep}, parent.types.builtins.int_type, stub);
     try parent.addVarTyped("d", deep);
 

@@ -28,78 +28,93 @@ pub const Arguments = struct {
     }
 };
 
-pub fn resolveStaticOverloadScoped(comptime ErrorType: type, self: anytype, name: []const u8, absolute: bool, receiver_style: bool, params: []const types.TypeRef, arguments: Arguments) ErrorType!?StaticResolution() {
-    var names = self.env.candidates(name, absolute);
+/// The static overloads that accept the arguments, over all prefixes and
+/// parents, in the order in which they run. Returns true when the fit can never
+/// refuse the last one for these arguments, so that every later one is hidden.
+/// Each overload is matched from the same state of the type mappings, which is
+/// the state on return.
+pub fn collectStaticOverloads(comptime ErrorType: type, self: anytype, name: []const u8, absolute: bool, receiver_style: bool, params: []const types.TypeRef, arguments: Arguments, out: *InlineList(StaticResolution(), 4)) ErrorType!bool {
+    // A receiver function has no container scope.
+    var names = self.env.candidates(name, absolute or receiver_style);
     defer names.deinit(self.allocator);
-    while (try names.next(self.allocator)) |candidate| {
-        if (try resolveStaticOverload(ErrorType, self, candidate, receiver_style, params, arguments)) |resolved| return resolved;
+    while (try names.next(self.allocator)) |full| {
+        var scope: ?*const env.Env = self.env;
+        var depth: u32 = 0;
+        while (scope) |current| : ({
+            scope = current.parent;
+            depth += 1;
+        }) {
+            for (current.overloads.items, 0..) |*overload, i| {
+                if (overload.receiver_style != receiver_style) continue;
+                if (overload.params.len != params.len) continue;
+                if (!std.mem.eql(u8, overload.name, full)) continue;
+                if (!self.env.admitsOverload(current.types, overload)) continue;
+                const mark = self.type_mappings.mark();
+                defer self.type_mappings.rollback(mark);
+                const ref: env.ResolutionRef = .{ .depth = depth, .index = @intCast(i) };
+                const resolved = try matchOverload(ErrorType, self, ref, params, arguments) orelse continue;
+                try out.append(resolved);
+                if (try alwaysFits(ErrorType, self, current, overload, params)) return true;
+            }
+        }
     }
-    return null;
+    return false;
 }
 
-pub fn resolveStaticOverload(comptime ErrorType: type, self: anytype, name: []const u8, receiver_style: bool, params: []const types.TypeRef, arguments: Arguments) ErrorType!?StaticResolution() {
-    return resolveStaticOverloadIn(ErrorType, self, self.env, 0, name, receiver_style, params, arguments);
-}
+/// Matches the overload at `ref`, of the name and the arity of the call, with
+/// the argument types. The mappings of a match stay.
+pub fn matchOverload(comptime ErrorType: type, self: anytype, ref: env.ResolutionRef, params: []const types.TypeRef, arguments: Arguments) ErrorType!?StaticResolution() {
+    const found = self.env.declaredOverload(ref);
+    const overload = found.decl;
 
-pub fn resolveStaticOverloadIn(comptime ErrorType: type, self: anytype, scope: *const env.Env, depth: u32, name: []const u8, receiver_style: bool, params: []const types.TypeRef, arguments: Arguments) ErrorType!?StaticResolution() {
-    for (scope.overloads.items, 0..) |*overload, i| {
-        if (overload.receiver_style != receiver_style) continue;
-        if (!std.mem.eql(u8, overload.name, name)) continue;
-        if (overload.params.len != params.len) continue;
-        if (!self.env.admitsOverload(scope.types, overload)) continue;
+    var instantiations = InlineList(@TypeOf(self.*).TypeMapping, 8).init(self.allocator);
+    defer instantiations.deinit();
+    var candidate_params = InlineList(types.TypeRef, 8).init(self.allocator);
+    defer candidate_params.deinit();
+    try candidate_params.ensureTotalCapacity(overload.params.len);
+    for (overload.params) |param_ty| {
+        const param = try self.env.types.import(found.types, param_ty);
+        try candidate_params.append(try instantiateType(ErrorType, self, param, &instantiations));
+    }
+    const result = try self.env.types.import(found.types, overload.result);
+    const candidate_result = try instantiateType(ErrorType, self, result, &instantiations);
 
-        var instantiations = InlineList(@TypeOf(self.*).TypeMapping, 8).init(self.allocator);
-        defer instantiations.deinit();
-        var candidate_params = InlineList(types.TypeRef, 8).init(self.allocator);
-        defer candidate_params.deinit();
-        try candidate_params.ensureTotalCapacity(overload.params.len);
-        for (overload.params) |param_ty| {
-            const param = try self.env.types.import(scope.types, param_ty);
-            try candidate_params.append(try instantiateType(ErrorType, self, param, &instantiations));
-        }
-        const result = try self.env.types.import(scope.types, overload.result);
-        const candidate_result = try instantiateType(ErrorType, self, result, &instantiations);
-
-        const mark = self.type_mappings.mark();
-        var matched = true;
-        for (candidate_params.items(), params, 0..) |expected, actual, position| {
-            if (!(try self.isAssignableType(expected, actual))) {
-                matched = false;
-                break;
-            }
-            if (position >= overload.denoted_params.len) continue;
-            const declared = overload.denoted_params[position] orelse continue;
-            const wanted = try instantiateType(ErrorType, self, try self.env.types.import(scope.types, declared.type), &instantiations);
-            const given = try denotedAt(ErrorType, self, arguments.at(self.ast, position), declared.depth) orelse {
-                matched = false;
-                break;
-            };
-            if (!(try self.isAssignableType(wanted, given))) {
-                matched = false;
-                break;
-            }
-        }
-        if (!matched) {
-            self.type_mappings.rollback(mark);
-            continue;
-        }
-
+    const mark = self.type_mappings.mark();
+    for (candidate_params.items(), params, 0..) |expected, actual, position| {
+        if (!(try self.isAssignableType(expected, actual))) break;
+        if (position >= overload.denoted_params.len) continue;
+        const declared = overload.denoted_params[position] orelse continue;
+        const wanted = try instantiateType(ErrorType, self, try self.env.types.import(found.types, declared.type), &instantiations);
+        const given = try denotedAt(ErrorType, self, arguments.at(self.ast, position), declared.depth) orelse break;
+        if (!(try self.isAssignableType(wanted, given))) break;
+    } else {
         var denotes: ?types.Denoted = null;
         if (overload.result_denoted) |declared| {
-            const ty = try instantiateType(ErrorType, self, try self.env.types.import(scope.types, declared.type), &instantiations);
+            const ty = try instantiateType(ErrorType, self, try self.env.types.import(found.types, declared.type), &instantiations);
             denotes = .{ .type = try self.substituteType(ty, false), .depth = declared.depth };
         }
         return .{
-            .ref = .{
-                .depth = depth,
-                .index = @intCast(i),
-            },
+            .ref = ref,
             .result = try self.substituteType(candidate_result, false),
             .denotes = denotes,
         };
     }
-    const parent = scope.parent orelse return null;
-    return resolveStaticOverloadIn(ErrorType, self, parent, depth + 1, name, receiver_style, params, arguments);
+    self.type_mappings.rollback(mark);
+    return null;
+}
+
+/// Whether each parameter is `dyn`, a type parameter, or the type of its
+/// argument with no `dyn` and no free type in it.
+fn alwaysFits(comptime ErrorType: type, self: anytype, scope: *const env.Env, overload: *const env.Overload, params: []const types.TypeRef) ErrorType!bool {
+    for (overload.params, params) |declared, actual| {
+        switch (scope.types.spec(declared)) {
+            .dyn, .type_param => continue,
+            else => {},
+        }
+        const param = try self.env.types.import(scope.types, declared);
+        if (param != try self.substituteType(actual, false) or !self.env.types.isExact(param)) return false;
+    }
+    return true;
 }
 
 /// The type that a `type(T)` parameter of `depth` matches `T` with for the

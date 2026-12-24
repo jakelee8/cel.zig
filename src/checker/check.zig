@@ -160,6 +160,9 @@ fn compileParsedMode(
     try operator_resolutions.resize(analysis_allocator, tree.nodes.items.len);
     @memset(operator_resolutions.items, null);
 
+    var candidates: std.ArrayListUnmanaged(env.ResolutionRef) = .empty;
+    errdefer candidates.deinit(analysis_allocator);
+
     var type_arguments: std.AutoHashMapUnmanaged(ast.Index, void) = .empty;
     errdefer type_arguments.deinit(analysis_allocator);
 
@@ -188,6 +191,7 @@ fn compileParsedMode(
                 .type_arguments = &type_arguments,
                 .names = &names,
                 .name_of = name_of,
+                .candidates = &candidates,
             };
             defer {
                 typed_checker.scope.deinit(analysis_allocator);
@@ -212,20 +216,18 @@ fn compileParsedMode(
                 .type_arguments = &type_arguments,
                 .names = &names,
                 .name_of = name_of,
+                .candidates = &candidates,
             } };
             defer {
                 untyped.checker.scope.deinit(analysis_allocator);
                 untyped.checker.type_mappings.deinit(analysis_allocator);
+                untyped.checker.call_denotes.deinit(analysis_allocator);
             }
             break :blk try untyped.walk(tree.root.?);
         },
     };
     const result_type = try environment.types.adopt(&overlay, derived_type);
     if (result_denotes) |*known| known.type = try environment.types.adopt(&overlay, known.type);
-    for (resolutions.items) |*resolution| switch (resolution.*) {
-        .enum_ctor => |*ty| ty.* = try environment.types.adopt(&overlay, ty.*),
-        else => {},
-    };
     // The program keeps the overlay only when a node type lives in it.
     const keeps_overlay = for (node_types) |ty| {
         if (@backingInt(ty) >= overlay.parent_len) break true;
@@ -256,6 +258,7 @@ fn compileParsedMode(
         .type_arguments = type_arguments,
         .node_types = node_types,
         .type_overlay = if (keeps_overlay) overlay else null,
+        .candidates = candidates,
         .names = names,
         .name_of = name_of,
         .container = container,
@@ -524,15 +527,12 @@ const UncheckedCompiler = struct {
         const c = &self.checker;
         if (c.env.enum_mode != .strong or args.len != 1) return null;
         const found = try c.env.findEnumScoped(c.allocator, name, absolute) orelse return null;
-        const ty = try c.env.types.import(found.types, found.decl.ty);
-        c.resolutions[@backingInt(index)] = .{ .enum_ctor = ty };
-        return ty;
+        c.resolutions[@backingInt(index)] = .{ .enum_ctor = found.decl.name };
+        return try c.env.types.import(found.types, found.decl.ty);
     }
 
-    /// Records the function that the call runs and returns its result type. A
-    /// static overload must declare exactly `params`: `dyn` is assignable to
-    /// every type, so the checker's rule would pass a host function a value
-    /// that it did not declare.
+    /// `Checker.resolveFunction` over the types that the tree shows. A match of
+    /// its type parameters ends with the call.
     fn resolveFunction(
         self: *UncheckedCompiler,
         index: ast.Index,
@@ -543,23 +543,18 @@ const UncheckedCompiler = struct {
         arguments: check_overload.Arguments,
     ) parser.Error!?types.TypeRef {
         const c = &self.checker;
-        // A receiver function has no container scope.
-        const static = if (receiver_style)
-            c.env.findOverload(name, true, params)
-        else
-            try c.env.findOverloadScoped(c.allocator, name, absolute, false, params);
-        if (static) |ref| {
-            c.resolutions[@backingInt(index)] = .{ .custom = .{ .ref = ref, .receiver_style = receiver_style } };
-            const result = try check_overload.overloadResult(c, ref);
-            const overload = c.env.overloadAt(ref);
-            if (!overload.hasTypeValues()) return result;
-            try c.keepTypeArguments(overload, arguments);
-            // A type parameter is bound by a checked compile only.
-            return try typing.substituteType(parser.Error, c, result, true);
+        const mark = c.type_mappings.mark();
+        defer c.type_mappings.rollback(mark);
+        // The only errors of a resolution are those of an allocation.
+        const result = c.resolveFunction(index, name, absolute, receiver_style, params, arguments) catch |err| return @errorCast(err);
+        var found = result orelse return null;
+        // A checked compile alone says what a type parameter of the result
+        // stands for.
+        switch (c.resolutions[@backingInt(index)]) {
+            .custom => |resolved| found = try check_overload.overloadResult(c, resolved.ref),
+            else => {},
         }
-        const dynamic = try findDynamicFunction(c.env, c.allocator, name, absolute or receiver_style, receiver_style, params) orelse return null;
-        c.resolutions[@backingInt(index)] = .{ .dynamic = .{ .ref = dynamic.ref, .receiver_style = receiver_style } };
-        return dynamic.result;
+        return c.substituteType(found, true) catch |err| return @errorCast(err);
     }
 
     fn walkReceiverCall(self: *UncheckedCompiler, index: ast.Index, call: ast.ReceiverCall) parser.Error!types.TypeRef {
@@ -649,6 +644,8 @@ const Checker = struct {
     /// What the program keeps of each name, and where each node's is.
     names: *std.ArrayListUnmanaged(Name),
     name_of: []u32,
+    /// The static overloads of the calls that have several candidates.
+    candidates: *std.ArrayListUnmanaged(env.ResolutionRef),
 
     pub const TypeMapping = typing.TypeMapping;
 
@@ -739,7 +736,10 @@ const Checker = struct {
                 return named.denotes;
             },
             .call, .receiver_call => {
-                if (self.resolutions[@backingInt(index)] == .custom) return self.call_denotes.get(index);
+                switch (self.resolutions[@backingInt(index)]) {
+                    .custom, .several => return self.call_denotes.get(index),
+                    else => {},
+                }
                 const argument = self.typeCallArgument(index) orelse return null;
                 if (try self.denotes(argument)) |known| return .{ .type = known.type, .depth = known.depth + 1 };
                 return .{ .type = self.node_types[@backingInt(argument)] };
@@ -1077,7 +1077,7 @@ const Checker = struct {
         var args = InlineList(types.TypeRef, 8).init(self.allocator);
         defer args.deinit();
         try self.checkArgs(call.args, &args);
-        return try self.resolveFunction(index, joined_name, call.name.absolute, false, args.itemsMut(), .{ .rest = call.args }) orelse Error.InvalidCall;
+        return try self.resolveFunction(index, joined_name, call.name.absolute, false, args.items(), .{ .rest = call.args }) orelse Error.InvalidCall;
     }
 
     /// A call of a strong enum's name converts its argument to the enum.
@@ -1090,7 +1090,7 @@ const Checker = struct {
         {
             return Error.InvalidCall;
         }
-        self.resolutions[@backingInt(index)] = .{ .enum_ctor = enum_ty };
+        self.resolutions[@backingInt(index)] = .{ .enum_ctor = self.env.types.spec(enum_ty).enum_type };
         return enum_ty;
     }
 
@@ -1100,46 +1100,77 @@ const Checker = struct {
         }
     }
 
-    /// Finds the function that a call of `name` with `params` runs, records it
-    /// for the node, and returns its result type.
+    /// Finds the functions that a call of `name` with `params` can run, records
+    /// them for the node, and returns the result type that they agree on, or
+    /// `dyn`. Null when there is none.
     fn resolveFunction(
         self: *Checker,
         index: ast.Index,
         name: []const u8,
         absolute: bool,
         receiver_style: bool,
-        params: []types.TypeRef,
+        params: []const types.TypeRef,
         arguments: check_overload.Arguments,
     ) Error!?types.TypeRef {
-        const static = if (receiver_style)
-            try self.resolveStaticOverload(name, true, params, arguments)
-        else
-            try self.resolveStaticOverloadScoped(name, absolute, false, params, arguments);
-        if (static) |resolved| {
-            const overload = self.env.overloadAt(resolved.ref);
-            try self.keepTypeArguments(overload, arguments);
-            if (resolved.denotes) |known| try self.call_denotes.put(self.allocator, index, known);
-            self.resolutions[@backingInt(index)] = if (overload.implementation == &stdlib.evalOptionalOr or
-                overload.implementation == &stdlib.evalOptionalOrValue)
-                .{ .optional_or = .{ .unwrap = overload.implementation == &stdlib.evalOptionalOrValue } }
+        var static = InlineList(StaticResolution, 4).init(self.allocator);
+        defer static.deinit();
+        const hidden = try check_overload.collectStaticOverloads(Error, self, name, absolute, receiver_style, params, arguments, &static);
+        const found = static.items();
+
+        var dynamic: ?env.DynamicResolution = null;
+        if (!hidden) {
+            const mark = self.type_mappings.mark();
+            // A matcher reads what each type is and binds none.
+            var bound = InlineList(types.TypeRef, 8).init(self.allocator);
+            defer bound.deinit();
+            try bound.ensureTotalCapacity(params.len);
+            for (params) |param| try bound.append(try self.boundType(param));
+            // A receiver function has no container scope.
+            dynamic = try findDynamicFunction(self.env, self.allocator, name, absolute or receiver_style, receiver_style, bound.items());
+            if (found.len != 0) self.type_mappings.rollback(mark);
+        }
+
+        const resolution = &self.resolutions[@backingInt(index)];
+        if (found.len == 0) {
+            const only = dynamic orelse return null;
+            resolution.* = .{ .dynamic = .{ .ref = only.ref, .receiver_style = receiver_style } };
+            return only.result;
+        }
+
+        for (found) |candidate| try self.keepTypeArguments(self.env.overloadAt(candidate.ref), arguments);
+
+        if (found.len == 1 and dynamic == null) {
+            // The only candidate, so the types that its match binds stay.
+            const only = (try check_overload.matchOverload(Error, self, found[0].ref, params, arguments)).?;
+            if (only.denotes) |known| try self.call_denotes.put(self.allocator, index, known);
+            const implementation = self.env.overloadAt(only.ref).implementation;
+            resolution.* = if (implementation == &stdlib.evalOptionalOr or implementation == &stdlib.evalOptionalOrValue)
+                .{ .optional_or = .{ .unwrap = implementation == &stdlib.evalOptionalOrValue } }
             else
-                .{ .custom = .{
-                    .ref = resolved.ref,
-                    .receiver_style = receiver_style,
-                } };
-            return resolved.result;
+                .{ .custom = .{ .ref = only.ref, .receiver_style = receiver_style } };
+            return only.result;
         }
-        // A matcher reads what each type is and binds none.
-        for (params) |*param| param.* = try self.boundType(param.*);
-        // A receiver function has no container scope.
-        if (try findDynamicFunction(self.env, self.allocator, name, absolute or receiver_style, receiver_style, params)) |resolved| {
-            self.resolutions[@backingInt(index)] = .{ .dynamic = .{
-                .ref = resolved.ref,
-                .receiver_style = receiver_style,
-            } };
-            return resolved.result;
+
+        const start: u32 = @intCast(self.candidates.items.len);
+        var result = found[0].result;
+        var known_value = found[0].denotes;
+        for (found) |candidate| {
+            try self.candidates.append(self.allocator, candidate.ref);
+            if (candidate.result != result) result = self.env.types.builtins.dyn_type;
+            if (!std.meta.eql(candidate.denotes, known_value)) known_value = null;
         }
-        return null;
+        if (dynamic) |last| {
+            if (last.result != result) result = self.env.types.builtins.dyn_type;
+        } else if (known_value) |known| {
+            try self.call_denotes.put(self.allocator, index, known);
+        }
+        resolution.* = .{ .several = .{
+            .start = start,
+            .len = @intCast(found.len),
+            .dynamic = if (dynamic) |last| last.ref else null,
+            .receiver_style = receiver_style,
+        } };
+        return result;
     }
 
     fn checkBindMacro(self: *Checker, index: ast.Index, call: ast.Call) Error!types.TypeRef {
@@ -1202,7 +1233,7 @@ const Checker = struct {
                 }
                 try self.checkArgs(call.args, &args);
                 args_checked = true;
-                if (try self.resolveFunction(index, qualified.text, qualified.absolute, false, args.itemsMut()[1..], .{ .rest = call.args })) |result| {
+                if (try self.resolveFunction(index, qualified.text, qualified.absolute, false, args.items()[1..], .{ .rest = call.args })) |result| {
                     return result;
                 }
             }
@@ -1213,7 +1244,7 @@ const Checker = struct {
         args.itemsMut()[0] = target_ty;
 
         const field_name = self.ast.strings.get(call.name);
-        return try self.resolveFunction(index, field_name, false, true, args.itemsMut(), .{ .target = call.target, .rest = call.args }) orelse Error.InvalidCall;
+        return try self.resolveFunction(index, field_name, false, true, args.items(), .{ .target = call.target, .rest = call.args }) orelse Error.InvalidCall;
     }
 
     fn checkHasMacro(self: *Checker, index: ast.Index, call: ast.Call) Error!types.TypeRef {
@@ -1226,27 +1257,6 @@ const Checker = struct {
 
     fn receiverTargetIsNamespace(self: *Checker, target: ast.Index, namespace: []const u8) bool {
         return check_macro.receiverTargetIsNamespace(self, target, namespace);
-    }
-
-    fn resolveStaticOverloadScoped(
-        self: *Checker,
-        name: []const u8,
-        absolute: bool,
-        receiver_style: bool,
-        params: []const types.TypeRef,
-        arguments: check_overload.Arguments,
-    ) Error!?StaticResolution {
-        return check_overload.resolveStaticOverloadScoped(Error, self, name, absolute, receiver_style, params, arguments);
-    }
-
-    fn resolveStaticOverload(
-        self: *Checker,
-        name: []const u8,
-        receiver_style: bool,
-        params: []const types.TypeRef,
-        arguments: check_overload.Arguments,
-    ) Error!?StaticResolution {
-        return check_overload.resolveStaticOverload(Error, self, name, receiver_style, params, arguments);
     }
 
     fn instantiateType(

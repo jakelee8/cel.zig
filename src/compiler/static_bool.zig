@@ -336,6 +336,10 @@ pub fn isStaticBool(program: *const Program, index: ast.Index) bool {
                 else => false,
             },
             .custom => |resolved| environment.overloadAt(resolved.ref).result == bool_type,
+            .several => |several| several.dynamic == null and
+                for (program.candidates.items[several.start..][0..several.len]) |ref| {
+                    if (environment.overloadAt(ref).result != bool_type) break false;
+                } else true,
             else => false,
         },
         .ident => {
