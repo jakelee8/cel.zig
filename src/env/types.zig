@@ -1,5 +1,6 @@
 const std = @import("std");
 const schema = @import("schema.zig");
+const PrefixIndex = @import("../util/prefix_index.zig").PrefixIndex;
 
 pub const TypeRef = enum(u32) { _ };
 
@@ -187,9 +188,9 @@ pub const TypeProvider = struct {
     parent: ?*const TypeProvider = null,
     parent_len: u32 = 0,
     items: std.ArrayListUnmanaged(TypeSpec) = .empty,
-    /// Finds the type of each entry of `items`. A key borrows the slices of
-    /// its entry.
-    index: std.HashMapUnmanaged(TypeSpec, u32, SpecContext, std.hash_map.default_max_load_percentage) = .empty,
+    /// Finds the type of each entry of `items`, by its `TypeKey`. Expression
+    /// text chooses the types that a compile derives.
+    index: PrefixIndex = .{},
     /// The extent of each entry of `items`.
     extents: std.ArrayListUnmanaged(Extent) = .empty,
     /// Whether a type above `max_derived_type_depth` or `max_derived_type_size`
@@ -396,7 +397,15 @@ pub const TypeProvider = struct {
     /// this provider nor a parent holds it. The slices of `candidate` are
     /// borrowed for the call.
     fn intern(self: *TypeProvider, candidate: TypeSpec) !TypeRef {
-        if (self.find(candidate)) |existing| return existing;
+        const key = TypeKey.of(candidate);
+        const missing = switch (self.index.find(TypeKeys{ .provider = self }, key)) {
+            .item => |existing| return @enumFromInt(existing),
+            .missing => |position| position,
+        };
+        if (self.parent) |parent| {
+            // A parent may have grown after `extend`. Those entries are not ours.
+            if (parent.findBelow(key, self.parent_len)) |existing| return existing;
+        }
 
         const extent = self.extentOfNew(candidate);
         if (self.bounded and (extent.depth > max_derived_type_depth or extent.size > max_derived_type_size)) {
@@ -406,12 +415,13 @@ pub const TypeProvider = struct {
         errdefer self.alloc_failed = true;
         const owned = try dupeSpec(self.allocator, candidate);
         errdefer freeSpec(self.allocator, owned);
-        const idx = self.len();
+        const idx: u31 = @intCast(self.len());
         try self.items.append(self.allocator, owned);
         errdefer _ = self.items.pop();
         try self.extents.append(self.allocator, extent);
         errdefer _ = self.extents.pop();
-        try self.index.put(self.allocator, owned, idx);
+        // `key` borrows the slices of `candidate`, which equal those of `owned`.
+        try self.index.insert(self.allocator, key, missing, idx);
         return @enumFromInt(idx);
     }
 
@@ -438,18 +448,15 @@ pub const TypeProvider = struct {
         return self.extents.items[idx];
     }
 
-    fn find(self: *const TypeProvider, ty_spec: TypeSpec) ?TypeRef {
-        var provider = self;
-        // A parent may have grown after `extend`. Those entries are not ours.
-        var limit = self.len();
-        while (true) {
-            if (provider.index.get(ty_spec)) |idx| {
-                if (idx < limit) return @enumFromInt(idx);
-            }
-            const parent = provider.parent orelse return null;
-            limit = @min(limit, provider.parent_len);
-            provider = parent;
+    /// The type of `key` among the first `limit` types of this provider and its
+    /// parents.
+    fn findBelow(self: *const TypeProvider, key: TypeKey, limit: u32) ?TypeRef {
+        switch (self.index.find(TypeKeys{ .provider = self }, key)) {
+            .item => |idx| if (idx < limit) return @enumFromInt(idx),
+            .missing => {},
         }
+        const parent = self.parent orelse return null;
+        return parent.findBelow(key, @min(limit, self.parent_len));
     }
 
     /// Returns the type of this provider that equals `ref` of `overlay`, a
@@ -756,48 +763,58 @@ const Extent = struct {
     }
 };
 
-const SpecContext = struct {
-    pub fn hash(_: SpecContext, key: TypeSpec) u64 {
-        var hasher = std.hash.Wyhash.init(@intFromEnum(key));
-        switch (key) {
+/// The bytes of a type: its tag, then the references of its children as four
+/// bytes each, then its name. An abstract type puts the count of its
+/// parameters before them. Two types are equal when their bytes are.
+const TypeKey = struct {
+    head: [9]u8,
+    head_len: u8 = 1,
+    params: []const u8 = &.{},
+    name: []const u8 = &.{},
+
+    /// The key borrows the slices of `ty_spec`.
+    fn of(ty_spec: TypeSpec) TypeKey {
+        var key: TypeKey = .{ .head = undefined };
+        key.head[0] = @intFromEnum(ty_spec);
+        switch (ty_spec) {
             .dyn, .null_type, .bool, .int, .uint, .double, .string, .bytes, .type_type => {},
-            .list, .wrapper => |child| hasher.update(std.mem.asBytes(&child)),
+            .list, .wrapper => |child| key.append(@intFromEnum(child)),
             .map => |m| {
-                hasher.update(std.mem.asBytes(&m.key));
-                hasher.update(std.mem.asBytes(&m.value));
+                key.append(@intFromEnum(m.key));
+                key.append(@intFromEnum(m.value));
             },
             .abstract => |abstract_ty| {
-                hasher.update(abstract_ty.name);
-                hasher.update(std.mem.sliceAsBytes(abstract_ty.params));
+                key.append(@intCast(abstract_ty.params.len));
+                key.params = std.mem.sliceAsBytes(abstract_ty.params);
+                key.name = abstract_ty.name;
             },
-            .enum_type, .message, .host_scalar, .type_param => |text| hasher.update(text),
+            .enum_type, .message, .host_scalar, .type_param => |text| key.name = text,
         }
-        return hasher.final();
+        return key;
     }
 
-    pub fn eql(_: SpecContext, a: TypeSpec, b: TypeSpec) bool {
-        return typeSpecEql(a, b);
+    fn append(self: *TypeKey, number: u32) void {
+        std.mem.writeInt(u32, self.head[self.head_len..][0..4], number, .little);
+        self.head_len += 4;
+    }
+
+    pub fn byte(self: TypeKey, i: u32) ?u8 {
+        if (i < self.head_len) return self.head[i];
+        const in_params = i - self.head_len;
+        if (in_params < self.params.len) return self.params[in_params];
+        const in_name = in_params - self.params.len;
+        return if (in_name < self.name.len) self.name[in_name] else null;
     }
 };
 
-fn typeSpecEql(a: TypeSpec, b: TypeSpec) bool {
-    const ta = std.meta.activeTag(a);
-    const tb = std.meta.activeTag(b);
-    if (ta != tb) return false;
+/// The keys of the types that an index of `provider` holds.
+const TypeKeys = struct {
+    provider: *const TypeProvider,
 
-    return switch (a) {
-        .dyn, .null_type, .bool, .int, .uint, .double, .string, .bytes, .type_type => true,
-        .list => |child| child == b.list,
-        .map => |m| m.key == b.map.key and m.value == b.map.value,
-        .abstract => |abstract_ty| std.mem.eql(u8, abstract_ty.name, b.abstract.name) and
-            std.mem.eql(TypeRef, abstract_ty.params, b.abstract.params),
-        .wrapper => |inner| inner == b.wrapper,
-        .enum_type => |name| std.mem.eql(u8, name, b.enum_type),
-        .message => |name| std.mem.eql(u8, name, b.message),
-        .host_scalar => |name| std.mem.eql(u8, name, b.host_scalar),
-        .type_param => |name| std.mem.eql(u8, name, b.type_param),
-    };
-}
+    pub fn key(self: TypeKeys, id: u32) TypeKey {
+        return TypeKey.of(self.provider.spec(@enumFromInt(id)));
+    }
+};
 
 test "type arena interns builtin and composite types" {
     var arena = try TypeProvider.init(std.testing.allocator);
