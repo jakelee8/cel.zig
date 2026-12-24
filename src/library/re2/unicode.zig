@@ -186,15 +186,6 @@ pub fn isPrint(r: u21) bool {
     return false;
 }
 
-/// Reports whether r is a Unicode letter (category L) or decimal digit (Nd),
-/// matching `unicode.IsLetter(r) || unicode.IsDigit(r)` used by Go's `extract`
-/// for `$name` / `${name}` template parsing.
-pub fn isLetterOrDigit(r: u21) bool {
-    const letters = comptime classRanges("L");
-    const digits = comptime classRanges("Nd");
-    return inRanges(r, letters) or inRanges(r, digits);
-}
-
 test "simpleFold ASCII and Unicode" {
     try std.testing.expectEqual(@as(u21, 'a'), simpleFold('A'));
     try std.testing.expectEqual(@as(u21, 'A'), simpleFold('a'));

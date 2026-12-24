@@ -6,7 +6,8 @@ These sources are `src/*.zig` of <https://github.com/zoptia/zoptia0regex> at com
 
 A search charges the meter of the allocator of its `Scratch`, so a budget, a deadline or a cancel flag of an evaluation stops it.
 
-- The forms that wrap a caller's allocator are gone: `match`, `matchString`, `find`, `findIndex`, `findSubmatch`, `findSubmatchIndex`, `findAll`, `findAllIndex`, `findAllSubmatch`, `findAllSubmatchIndex`, `matches`, `split`, `splitIterator` and the package-level `match`. `replaceAll` and its variants and `expand`, which only they used, are gone too.
+- The forms that wrap a caller's allocator are gone: `match`, `matchString`, `find`, `findIndex`, `findSubmatch`, `findSubmatchIndex`, `findAll`, `findAllIndex`, `findAllSubmatch`, `findAllSubmatchIndex`, `matches`, `split`, `splitIterator` and the package-level `match`. `replaceAll` and its variants and `expand`, which only they used, are gone too, and so is `unicode.isLetterOrDigit`, which read the names of a template.
+- The export `syntax.compileProg`, which nothing used, is gone.
 - `matchesScratchN` is public.
 - Each step of the Pike VM, the one-pass engine and the bitstate backtracker charges one regex step. Each copy or clear of capture slots and of visit marks charges its bytes. A plain literal pattern is found by a substring search, which charges nothing and is linear in the text.
 - A search can return `CostBudgetExceeded`, `DeadlineExceeded` and `Cancelled`.
