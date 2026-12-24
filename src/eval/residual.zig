@@ -149,6 +149,9 @@ fn overrideNode(
 ) std.mem.Allocator.Error!bool {
     const ctx: *ResidualCtx = @ptrCast(@alignCast(ctx_ptr));
 
+    // Written as it stands, and what is inside it as ever.
+    if (ctx.program.type_arguments.contains(index)) return false;
+
     const node = writer.tree.node(index);
 
     // If we have a known value for this node, emit it as a literal. A list or

@@ -373,7 +373,8 @@ fn evalBase64Decode(allocator: std.mem.Allocator, args: []const value.Value) cel
     return .{ .bytes = decoded };
 }
 
-fn evalType(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+/// Public for the checker, which knows what a call of it denotes.
+pub fn evalType(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1) return value.RuntimeError.TypeMismatch;
     return value.typeNameValue(allocator, args[0].typeName());
 }

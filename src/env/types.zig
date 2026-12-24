@@ -183,6 +183,13 @@ pub const Type = union(enum) {
     }
 };
 
+/// What a type value is known to denote: `type` when `depth` is 1. With a
+/// depth of 2 the value is `type(type)`, a type of a type.
+pub const Denoted = struct {
+    type: TypeRef,
+    depth: u32 = 1,
+};
+
 /// A declaration with the table that holds it. The numbers of its types have a
 /// meaning only there, and in a provider that extends that table, up to the
 /// point of `extend`: read them with `types.spec`, or take them into another

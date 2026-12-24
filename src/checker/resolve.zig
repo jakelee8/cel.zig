@@ -8,29 +8,53 @@ pub const QualifiedName = struct {
     text: []u8,
 };
 
-pub fn lookupQualifiedExpr(comptime ErrorType: type, self: anytype, index: ast.Index) ErrorType!?types.TypeRef {
+/// What a name stands for.
+pub const Named = struct {
+    type: types.TypeRef,
+    /// What the value of a type name or of a message name denotes. A variable
+    /// or constant of type `type` says nothing of its value.
+    denotes: ?types.Denoted = null,
+};
+
+pub fn lookupQualifiedExpr(comptime ErrorType: type, self: anytype, index: ast.Index) ErrorType!?Named {
     const qualified = try joinQualifiedExpr(ErrorType, self, index);
     defer if (qualified) |name| self.allocator.free(name.text);
     const name = qualified orelse return null;
     return lookupName(ErrorType, self, name.text, name.absolute);
 }
 
-/// The type of a name that no macro binds: a variable, a constant, a type or a
-/// message.
-pub fn lookupName(comptime ErrorType: type, self: anytype, name: []const u8, absolute: bool) ErrorType!?types.TypeRef {
+/// A name that no macro binds: a variable, a constant, a type or a message.
+pub fn lookupName(comptime ErrorType: type, self: anytype, name: []const u8, absolute: bool) ErrorType!?Named {
+    const provider = self.env.types;
     if (try self.env.findVarScoped(self.allocator, name, absolute)) |found| {
-        return try self.env.types.import(found.types, found.decl);
+        return .{ .type = try provider.import(found.types, found.decl) };
     }
     if (try self.env.findConstScoped(self.allocator, name, absolute)) |found| {
-        return try self.env.types.import(found.types, found.decl.ty);
+        return .{ .type = try provider.import(found.types, found.decl.ty) };
     }
-    if (types.isBuiltinTypeDenotation(name) and self.env.standsForItself(name, absolute)) {
-        return self.env.types.builtins.type_type;
-    }
-    if (try self.env.findMessageScoped(self.allocator, name, absolute)) |_| {
-        return self.env.types.builtins.type_type;
-    }
-    return null;
+    const denoted = if (types.isBuiltinTypeDenotation(name) and self.env.standsForItself(name, absolute))
+        try builtinType(provider, name)
+    else if (try self.env.findMessageScoped(self.allocator, name, absolute)) |found|
+        try provider.messageOf(found.decl.name)
+    else
+        return null;
+    return .{ .type = provider.builtins.type_type, .denotes = .{ .type = denoted } };
+}
+
+/// The type that a name of `isBuiltinTypeDenotation` stands for.
+fn builtinType(provider: *types.TypeProvider, name: []const u8) std.mem.Allocator.Error!types.TypeRef {
+    const builtins = &provider.builtins;
+    const dyn = builtins.dyn_type;
+    if (std.mem.eql(u8, name, "bool")) return builtins.bool_type;
+    if (std.mem.eql(u8, name, "bytes")) return builtins.bytes_type;
+    if (std.mem.eql(u8, name, "double")) return builtins.double_type;
+    if (std.mem.eql(u8, name, "int")) return builtins.int_type;
+    if (std.mem.eql(u8, name, "uint")) return builtins.uint_type;
+    if (std.mem.eql(u8, name, "string")) return builtins.string_type;
+    if (std.mem.eql(u8, name, "null_type")) return builtins.null_type;
+    if (std.mem.eql(u8, name, "list")) return provider.listOf(dyn);
+    if (std.mem.eql(u8, name, "map")) return provider.mapOf(dyn, dyn);
+    return builtins.type_type;
 }
 
 pub fn joinQualifiedExpr(comptime ErrorType: type, self: anytype, index: ast.Index) ErrorType!?QualifiedName {

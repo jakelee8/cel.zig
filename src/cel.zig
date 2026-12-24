@@ -33,6 +33,8 @@ pub const Value = types.Value;
 pub const value = env.value;
 pub const Type = types.Type;
 pub const TypeRef = types.TypeRef;
+pub const Param = env.Param;
+pub const Denoted = env.Denoted;
 pub const EvalOptions = eval.EvalOptions;
 pub const EvalScratch = eval.EvalScratch;
 pub const EvalState = eval.EvalState;
@@ -457,6 +459,7 @@ test {
     _ = @import("extend_test.zig");
     _ = @import("options_test.zig");
     _ = @import("prefix_order_test.zig");
+    _ = @import("type_value_test.zig");
 }
 
 test "Type resolves builtins correctly" {

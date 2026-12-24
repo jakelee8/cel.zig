@@ -159,12 +159,16 @@ fn compileParsedMode(
     try operator_resolutions.resize(analysis_allocator, tree.nodes.items.len);
     @memset(operator_resolutions.items, null);
 
+    var type_arguments: std.AutoHashMapUnmanaged(ast.Index, void) = .empty;
+    errdefer type_arguments.deinit(analysis_allocator);
+
     // The static type of each node, `dyn` for one that is no expression of
     // its own, such as the name that a macro binds.
     const node_types = try analysis_allocator.alloc(types.TypeRef, tree.nodes.items.len);
     errdefer analysis_allocator.free(node_types);
     @memset(node_types, environment.types.builtins.dyn_type);
 
+    var result_denotes: ?types.Denoted = null;
     const derived_type = switch (mode) {
         .checked => blk: {
             var typed_checker = Checker{
@@ -174,13 +178,18 @@ fn compileParsedMode(
                 .resolutions = resolutions.items,
                 .operator_resolutions = operator_resolutions.items,
                 .node_types = node_types,
+                .type_arguments = &type_arguments,
             };
             defer {
                 typed_checker.scope.deinit(analysis_allocator);
                 typed_checker.type_mappings.deinit(analysis_allocator);
+                typed_checker.call_denotes.deinit(analysis_allocator);
             }
             const raw_result = try typed_checker.check(tree.root.?);
             try typed_checker.substituteNodeTypes();
+            if (try typed_checker.denotes(tree.root.?)) |known| {
+                result_denotes = .{ .type = try typed_checker.substituteType(known.type, true), .depth = known.depth };
+            }
             break :blk try typed_checker.substituteType(raw_result, true);
         },
         .unchecked => blk: {
@@ -191,6 +200,7 @@ fn compileParsedMode(
                 .resolutions = resolutions.items,
                 .operator_resolutions = operator_resolutions.items,
                 .node_types = node_types,
+                .type_arguments = &type_arguments,
             } };
             defer {
                 untyped.checker.scope.deinit(analysis_allocator);
@@ -200,6 +210,7 @@ fn compileParsedMode(
         },
     };
     const result_type = try environment.types.adopt(&overlay, derived_type);
+    if (result_denotes) |*known| known.type = try environment.types.adopt(&overlay, known.type);
     for (resolutions.items) |*resolution| switch (resolution.*) {
         .enum_ctor => |*ty| ty.* = try environment.types.adopt(&overlay, ty.*),
         else => {},
@@ -216,6 +227,8 @@ fn compileParsedMode(
         .call_resolution = resolutions,
         .operator_resolution = operator_resolutions,
         .result_type = result_type,
+        .result_denotes = result_denotes,
+        .type_arguments = type_arguments,
         .node_types = node_types,
         .type_overlay = if (keeps_overlay) overlay else null,
     };
@@ -452,7 +465,7 @@ const UncheckedCompiler = struct {
         defer params.deinit();
         try self.walkArgs(call.args, &params);
         if (try self.enumConstructor(index, name, call.name.absolute, call.args)) |ty| return ty;
-        return try self.resolveFunction(index, name, call.name.absolute, false, params.items()) orelse builtins.dyn_type;
+        return try self.resolveFunction(index, name, call.name.absolute, false, params.items(), .{ .rest = call.args }) orelse builtins.dyn_type;
     }
 
     fn walkArgs(self: *UncheckedCompiler, range: ast.Range, params: *InlineList(types.TypeRef, 8)) parser.Error!void {
@@ -481,6 +494,7 @@ const UncheckedCompiler = struct {
         absolute: bool,
         receiver_style: bool,
         params: []const types.TypeRef,
+        arguments: check_overload.Arguments,
     ) parser.Error!?types.TypeRef {
         const c = &self.checker;
         // A receiver function has no container scope.
@@ -490,7 +504,12 @@ const UncheckedCompiler = struct {
             try c.env.findOverloadScoped(c.allocator, name, absolute, false, params);
         if (static) |ref| {
             c.resolutions[@backingInt(index)] = .{ .custom = .{ .ref = ref, .receiver_style = receiver_style } };
-            return try check_overload.overloadResult(c, ref);
+            const result = try check_overload.overloadResult(c, ref);
+            const overload = c.env.overloadAt(ref);
+            if (!overload.hasTypeValues()) return result;
+            try c.keepTypeArguments(overload, arguments);
+            // A type parameter is bound by a checked compile only.
+            return try typing.substituteType(parser.Error, c, result, true);
         }
         const dynamic = try findDynamicFunction(c.env, c.allocator, name, absolute or receiver_style, receiver_style, params) orelse return null;
         c.resolutions[@backingInt(index)] = .{ .dynamic = .{ .ref = dynamic.ref, .receiver_style = receiver_style } };
@@ -530,12 +549,12 @@ const UncheckedCompiler = struct {
             if (try resolve.joinQualifiedCallName(parser.Error, c, call.target, call.name)) |qualified| {
                 defer c.allocator.free(qualified.text);
                 if (try self.enumConstructor(index, qualified.text, qualified.absolute, call.args)) |ty| return ty;
-                if (try self.resolveFunction(index, qualified.text, qualified.absolute, false, params.items()[1..])) |result| return result;
+                if (try self.resolveFunction(index, qualified.text, qualified.absolute, false, params.items()[1..], .{ .rest = call.args })) |result| return result;
             }
         }
 
         params.itemsMut()[0] = try self.walk(call.target);
-        return try self.resolveFunction(index, name, false, true, params.items()) orelse builtins.dyn_type;
+        return try self.resolveFunction(index, name, false, true, params.items(), .{ .target = call.target, .rest = call.args }) orelse builtins.dyn_type;
     }
 
     /// The comprehension or optional macro that a receiver call is.
@@ -576,6 +595,11 @@ const Checker = struct {
     type_mappings: typing.TypeMappings = .{},
     free_type_var_counter: u32 = 0,
     node_types: []types.TypeRef,
+    /// The arguments that a call matched with a `type(T)` parameter.
+    type_arguments: *std.AutoHashMapUnmanaged(ast.Index, void),
+    /// What the type value that a call returns denotes, when its declaration
+    /// says it.
+    call_denotes: std.AutoHashMapUnmanaged(ast.Index, types.Denoted) = .empty,
 
     pub const TypeMapping = typing.TypeMapping;
 
@@ -634,7 +658,54 @@ const Checker = struct {
         defer name_storage.deinit(self.allocator);
         var name_small: [256]u8 = undefined;
         const name = try self.joinNameRefInto(name_ref, &name_storage, name_small[0..]);
-        return try resolve.lookupName(Error, self, name, name_ref.absolute) orelse Error.UndefinedIdentifier;
+        const named = try resolve.lookupName(Error, self, name, name_ref.absolute) orelse return Error.UndefinedIdentifier;
+        return named.type;
+    }
+
+    /// What the value of the node denotes, when it is a type value and the
+    /// check knows: from a type name, a message name, the standard `type`
+    /// function or a declaration with a `type(T)` result. The node is checked,
+    /// in the scope that is open now.
+    pub fn denotes(self: *Checker, index: ast.Index) Error!?types.Denoted {
+        switch (self.ast.node(index).data) {
+            .ident => |name_ref| {
+                if (!name_ref.absolute and name_ref.segments.len == 1 and
+                    self.scope.binds(self.ast.name_segments.items[name_ref.segments.start])) return null;
+                var storage: std.ArrayListUnmanaged(u8) = .empty;
+                defer storage.deinit(self.allocator);
+                var small: [256]u8 = undefined;
+                const name = try self.joinNameRefInto(name_ref, &storage, small[0..]);
+                const named = try resolve.lookupName(Error, self, name, name_ref.absolute) orelse return null;
+                return named.denotes;
+            },
+            .select => |select| {
+                if (select.optional or self.qualifiedExprShadowedByLocal(index)) return null;
+                const named = try resolve.lookupQualifiedExpr(Error, self, index) orelse return null;
+                return named.denotes;
+            },
+            .call, .receiver_call => switch (self.resolutions[@backingInt(index)]) {
+                .custom => return self.call_denotes.get(index),
+                .dynamic => |resolved| {
+                    if (self.env.dynamicFunctionAt(resolved.ref).implementation != stdlib.evalType) return null;
+                    // No prefix gives a receiver call this name.
+                    const call = switch (self.ast.node(index).data) {
+                        .call => |call| call,
+                        else => return null,
+                    };
+                    const argument = self.ast.expr_ranges.items[call.args.start];
+                    if (try self.denotes(argument)) |known| return .{ .type = known.type, .depth = known.depth + 1 };
+                    return .{ .type = self.node_types[@backingInt(argument)] };
+                },
+                else => return null,
+            },
+            else => return null,
+        }
+    }
+
+    fn keepTypeArguments(self: *Checker, overload: *const env.Overload, arguments: check_overload.Arguments) std.mem.Allocator.Error!void {
+        for (overload.denoted_params, 0..) |param, i| {
+            if (param != null) try self.type_arguments.put(self.allocator, arguments.at(self.ast, i), {});
+        }
     }
 
     fn checkUnary(self: *Checker, index: ast.Index, unary: ast.Unary) Error!types.TypeRef {
@@ -867,7 +938,8 @@ const Checker = struct {
     /// The type of a select that names a declaration as a whole.
     pub fn qualifiedSelectType(self: *Checker, index: ast.Index, select: ast.Select) Error!?types.TypeRef {
         if (select.optional or self.qualifiedExprShadowedByLocal(index)) return null;
-        return resolve.lookupQualifiedExpr(Error, self, index);
+        const named = try resolve.lookupQualifiedExpr(Error, self, index) orelse return null;
+        return named.type;
     }
 
     pub fn selectType(self: *Checker, target_ty: types.TypeRef, select: ast.Select) Error!types.TypeRef {
@@ -931,7 +1003,7 @@ const Checker = struct {
         var args = InlineList(types.TypeRef, 8).init(self.allocator);
         defer args.deinit();
         try self.checkArgs(call.args, &args);
-        return try self.resolveFunction(index, joined_name, call.name.absolute, false, args.itemsMut()) orelse Error.InvalidCall;
+        return try self.resolveFunction(index, joined_name, call.name.absolute, false, args.itemsMut(), .{ .rest = call.args }) orelse Error.InvalidCall;
     }
 
     /// A call of a strong enum's name converts its argument to the enum.
@@ -963,12 +1035,15 @@ const Checker = struct {
         absolute: bool,
         receiver_style: bool,
         params: []types.TypeRef,
+        arguments: check_overload.Arguments,
     ) Error!?types.TypeRef {
         const static = if (receiver_style)
-            try self.resolveStaticOverload(name, true, params)
+            try self.resolveStaticOverload(name, true, params, arguments)
         else
-            try self.resolveStaticOverloadScoped(name, absolute, false, params);
+            try self.resolveStaticOverloadScoped(name, absolute, false, params, arguments);
         if (static) |resolved| {
+            try self.keepTypeArguments(self.env.overloadAt(resolved.ref), arguments);
+            if (resolved.denotes) |known| try self.call_denotes.put(self.allocator, index, known);
             self.resolutions[@backingInt(index)] = .{ .custom = .{
                 .ref = resolved.ref,
                 .receiver_style = receiver_style,
@@ -1048,7 +1123,7 @@ const Checker = struct {
                 }
                 try self.checkArgs(call.args, &args);
                 args_checked = true;
-                if (try self.resolveFunction(index, qualified.text, qualified.absolute, false, args.itemsMut()[1..])) |result| {
+                if (try self.resolveFunction(index, qualified.text, qualified.absolute, false, args.itemsMut()[1..], .{ .rest = call.args })) |result| {
                     return result;
                 }
             }
@@ -1059,7 +1134,7 @@ const Checker = struct {
         args.itemsMut()[0] = target_ty;
 
         const field_name = self.ast.strings.get(call.name);
-        return try self.resolveFunction(index, field_name, false, true, args.itemsMut()) orelse Error.InvalidCall;
+        return try self.resolveFunction(index, field_name, false, true, args.itemsMut(), .{ .target = call.target, .rest = call.args }) orelse Error.InvalidCall;
     }
 
     fn checkHasMacro(self: *Checker, index: ast.Index, call: ast.Call) Error!types.TypeRef {
@@ -1080,8 +1155,9 @@ const Checker = struct {
         absolute: bool,
         receiver_style: bool,
         params: []const types.TypeRef,
+        arguments: check_overload.Arguments,
     ) Error!?StaticResolution {
-        return check_overload.resolveStaticOverloadScoped(Error, self, name, absolute, receiver_style, params);
+        return check_overload.resolveStaticOverloadScoped(Error, self, name, absolute, receiver_style, params, arguments);
     }
 
     fn resolveStaticOverload(
@@ -1089,8 +1165,9 @@ const Checker = struct {
         name: []const u8,
         receiver_style: bool,
         params: []const types.TypeRef,
+        arguments: check_overload.Arguments,
     ) Error!?StaticResolution {
-        return check_overload.resolveStaticOverload(Error, self, name, receiver_style, params);
+        return check_overload.resolveStaticOverload(Error, self, name, receiver_style, params, arguments);
     }
 
     fn instantiateType(

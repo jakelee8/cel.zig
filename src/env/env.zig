@@ -35,6 +35,25 @@ pub const Overload = struct {
     params: []types.TypeRef,
     result: types.TypeRef,
     implementation: FunctionImpl,
+    /// For each parameter what the type value of a `type(T)` one denotes, null
+    /// for a value. Empty when all are values.
+    denoted_params: []const ?types.Denoted = &.{},
+    /// What a result of type `type` denotes.
+    result_denoted: ?types.Denoted = null,
+
+    /// Whether a type value takes part in the declaration.
+    pub fn hasTypeValues(self: *const Overload) bool {
+        return self.denoted_params.len != 0 or self.result_denoted != null;
+    }
+};
+
+/// A parameter or the result of a function declaration.
+pub const Param = union(enum) {
+    /// A value of the type.
+    value: types.TypeRef,
+    /// A type value that denotes the type: `type(T)`, or `type(type(T))` with
+    /// a depth of 2.
+    type_value: types.Denoted,
 };
 
 pub const DynamicMatcher = *const fn (
@@ -320,6 +339,7 @@ pub const Env = struct {
         for (self.overloads.items) |overload| {
             self.allocator.free(overload.name);
             self.allocator.free(overload.params);
+            self.allocator.free(overload.denoted_params);
         }
         self.overloads.deinit(self.allocator);
         for (self.dynamic_functions.items) |fn_decl| {
@@ -465,6 +485,18 @@ pub const Env = struct {
             if (holdsOptional(owner, param)) return false;
         }
         return !holdsOptional(owner, result);
+    }
+
+    /// `admits` for an overload of `owner`, with what its type values denote.
+    pub fn admitsOverload(self: *const Env, owner: *const types.TypeProvider, overload: *const Overload) bool {
+        if (!self.admits(owner, overload.params, overload.result)) return false;
+        if (self.optional_types) return true;
+        for (overload.denoted_params) |param| {
+            if (param) |denoted| {
+                if (holdsOptional(owner, denoted.type)) return false;
+            }
+        }
+        return if (overload.result_denoted) |denoted| !holdsOptional(owner, denoted.type) else true;
     }
 
     pub fn addHostType(self: *Env, name: []const u8) !types.TypeRef {
@@ -669,6 +701,62 @@ pub const Env = struct {
         return idx;
     }
 
+    /// `addFunction` for a declaration that takes or returns a type value
+    /// `type(T)`. A checked compile binds `T` to what the argument denotes. A
+    /// depth of 0 is `error.InvalidTypeDepth`.
+    pub fn addFunctionSignature(
+        self: *Env,
+        name: []const u8,
+        receiver_style: bool,
+        params: []const Param,
+        result: Param,
+        implementation: FunctionImpl,
+    ) !u32 {
+        var type_values = false;
+        for (params) |param| switch (param) {
+            .value => {},
+            .type_value => |denoted| {
+                if (denoted.depth == 0) return error.InvalidTypeDepth;
+                type_values = true;
+            },
+        };
+        const result_denoted: ?types.Denoted = switch (result) {
+            .value => null,
+            .type_value => |denoted| if (denoted.depth == 0) return error.InvalidTypeDepth else denoted,
+        };
+        const owned_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned_name);
+        const value_types = try self.allocator.alloc(types.TypeRef, params.len);
+        errdefer self.allocator.free(value_types);
+        const denoted_params = try self.allocator.alloc(?types.Denoted, if (type_values) params.len else 0);
+        errdefer self.allocator.free(denoted_params);
+        for (params, value_types, 0..) |param, *ty, i| {
+            ty.* = switch (param) {
+                .value => |value_ty| value_ty,
+                .type_value => self.types.builtins.type_type,
+            };
+            if (type_values) denoted_params[i] = switch (param) {
+                .value => null,
+                .type_value => |denoted| denoted,
+            };
+        }
+
+        const idx: u32 = @intCast(self.overloads.items.len);
+        try self.overloads.append(self.allocator, .{
+            .name = owned_name,
+            .receiver_style = receiver_style,
+            .params = value_types,
+            .result = switch (result) {
+                .value => |value_ty| value_ty,
+                .type_value => self.types.builtins.type_type,
+            },
+            .implementation = implementation,
+            .denoted_params = denoted_params,
+            .result_denoted = result_denoted,
+        });
+        return idx;
+    }
+
     pub fn addDynamicFunction(
         self: *Env,
         name: []const u8,
@@ -775,7 +863,7 @@ pub const Env = struct {
         receiver_style: bool,
         params: []const types.TypeRef,
     ) ?ResolutionRef {
-        for (self.overloads.items, 0..) |overload, i| {
+        for (self.overloads.items, 0..) |*overload, i| {
             if (overload.receiver_style != receiver_style) continue;
             if (!std.mem.eql(u8, overload.name, name)) continue;
             if (overload.params.len != params.len) continue;
@@ -783,7 +871,7 @@ pub const Env = struct {
                 if (!query_env.types.sameType(param, self.types, declared)) break false;
             } else true;
             if (!same) continue;
-            if (!query_env.admits(self.types, overload.params, overload.result)) continue;
+            if (!query_env.admitsOverload(self.types, overload)) continue;
             return .{
                 .depth = depth,
                 .index = @intCast(i),

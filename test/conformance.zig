@@ -144,12 +144,6 @@ const excluded_cases = [_]CaseName{
     // `lists.range` has no cap: the specification calls the limit overridable,
     // and the budget of an evaluation bounds the call.
     .{ .suite = "lists_ext", .section = "range", .name = "limit_exceeded_error" },
-    // Every type value has the one type `type`, so no host function can declare
-    // a parameter `type(T)` that binds `T`.
-    .{ .suite = "type_deduction", .section = "type_parameters_in_type_type", .name = "type_param_in_type_type_int" },
-    .{ .suite = "type_deduction", .section = "type_parameters_in_type_type", .name = "type_param_in_type_type_string" },
-    .{ .suite = "type_deduction", .section = "type_parameters_in_type_type", .name = "composite_type_param_in_type_type" },
-    .{ .suite = "type_deduction", .section = "type_parameters_in_type_type", .name = "nested_type_param_in_type_type" },
 };
 
 fn isExcluded(suite: []const u8, test_case: TestCase) bool {
@@ -299,18 +293,18 @@ fn applyDecl(environment: *env.Env, decl: Decl) !void {
 
     if (std.mem.eql(u8, decl.kind, "function")) {
         for (decl.overloads) |overload| {
-            var params = std.ArrayListUnmanaged(types.TypeRef).empty;
+            var params = std.ArrayListUnmanaged(env.Param).empty;
             defer params.deinit(environment.allocator);
             try params.ensureTotalCapacity(environment.allocator, overload.params.len);
             for (overload.params) |param_text| {
-                params.appendAssumeCapacity(try parseType(environment, param_text));
+                params.appendAssumeCapacity(try parseParam(environment, param_text));
             }
-            const result_ty = try parseType(environment, overload.result orelse return error.InvalidType);
-            _ = try environment.addFunction(
+            const result = try parseParam(environment, overload.result orelse return error.InvalidType);
+            _ = try environment.addFunctionSignature(
                 decl.name,
                 overload.receiver_style,
                 params.items,
-                result_ty,
+                result,
                 declaredFunctionUnimplemented,
             );
         }
@@ -360,14 +354,21 @@ fn assertExpected(
     }
 
     if (test_case.expected.deduced_type) |expected_ty| {
-        try expectTypeName(environment, program.result_type, expected_ty);
+        try expectTypeName(environment, program, expected_ty);
     }
 }
 
-fn expectTypeName(environment: *env.Env, actual: types.TypeRef, expected_name: []const u8) !void {
+/// The specification writes a type of a type value as `type(T)`, which only
+/// the result of a program says: every type value has the static type `type`.
+fn expectTypeName(environment: *env.Env, program: *const checker.Program, expected_name: []const u8) !void {
     var actual_name: std.ArrayListUnmanaged(u8) = .empty;
     defer actual_name.deinit(environment.allocator);
-    try writeType(environment, &actual_name, actual);
+    if (std.mem.startsWith(u8, expected_name, "type(")) {
+        const denoted = program.resultDenotes() orelse return error.DeducedTypeMismatch;
+        for (0..denoted.depth) |_| try actual_name.appendSlice(environment.allocator, "type(");
+        try writeType(environment, &actual_name, denoted.type);
+        for (0..denoted.depth) |_| try actual_name.append(environment.allocator, ')');
+    } else try writeType(environment, &actual_name, program.result_type);
     if (!std.mem.eql(u8, actual_name.items, expected_name)) {
         std.debug.print("expected type {s}, got {s}\n", .{ expected_name, actual_name.items });
         return error.DeducedTypeMismatch;
@@ -434,6 +435,18 @@ fn decodeValue(allocator: std.mem.Allocator, environment: *env.Env, encoded: Jso
     }
 
     return error.Unsupported;
+}
+
+/// A parameter or a result of a function: `type(T)` takes or returns a type
+/// value that denotes `T`.
+fn parseParam(environment: *env.Env, text: []const u8) anyerror!env.Param {
+    var inner = text;
+    var depth: u32 = 0;
+    while (std.mem.startsWith(u8, inner, "type(") and std.mem.endsWith(u8, inner, ")")) : (depth += 1) {
+        inner = inner[5 .. inner.len - 1];
+    }
+    const ty = try parseType(environment, inner);
+    return if (depth == 0) .{ .value = ty } else .{ .type_value = .{ .type = ty, .depth = depth } };
 }
 
 fn parseType(environment: *env.Env, text: []const u8) anyerror!types.TypeRef {

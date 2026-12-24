@@ -8,28 +8,45 @@ pub fn StaticResolution() type {
     return struct {
         ref: env.ResolutionRef,
         result: types.TypeRef,
+        /// What the result denotes, when it is a type value that the
+        /// declaration says more of.
+        denotes: ?types.Denoted,
     };
 }
 
-pub fn resolveStaticOverloadScoped(comptime ErrorType: type, self: anytype, name: []const u8, absolute: bool, receiver_style: bool, params: []const types.TypeRef) ErrorType!?StaticResolution() {
+/// The nodes of the arguments of a call, the target of a receiver call first.
+pub const Arguments = struct {
+    target: ?ast.Index = null,
+    rest: ast.Range,
+
+    pub fn at(self: Arguments, tree: *const ast.Ast, i: usize) ast.Index {
+        if (self.target) |target| {
+            if (i == 0) return target;
+            return tree.expr_ranges.items[self.rest.start + i - 1];
+        }
+        return tree.expr_ranges.items[self.rest.start + i];
+    }
+};
+
+pub fn resolveStaticOverloadScoped(comptime ErrorType: type, self: anytype, name: []const u8, absolute: bool, receiver_style: bool, params: []const types.TypeRef, arguments: Arguments) ErrorType!?StaticResolution() {
     var names = self.env.candidates(name, absolute);
     defer names.deinit(self.allocator);
     while (try names.next(self.allocator)) |candidate| {
-        if (try resolveStaticOverload(ErrorType, self, candidate, receiver_style, params)) |resolved| return resolved;
+        if (try resolveStaticOverload(ErrorType, self, candidate, receiver_style, params, arguments)) |resolved| return resolved;
     }
     return null;
 }
 
-pub fn resolveStaticOverload(comptime ErrorType: type, self: anytype, name: []const u8, receiver_style: bool, params: []const types.TypeRef) ErrorType!?StaticResolution() {
-    return resolveStaticOverloadIn(ErrorType, self, self.env, 0, name, receiver_style, params);
+pub fn resolveStaticOverload(comptime ErrorType: type, self: anytype, name: []const u8, receiver_style: bool, params: []const types.TypeRef, arguments: Arguments) ErrorType!?StaticResolution() {
+    return resolveStaticOverloadIn(ErrorType, self, self.env, 0, name, receiver_style, params, arguments);
 }
 
-pub fn resolveStaticOverloadIn(comptime ErrorType: type, self: anytype, scope: *const env.Env, depth: u32, name: []const u8, receiver_style: bool, params: []const types.TypeRef) ErrorType!?StaticResolution() {
-    for (scope.overloads.items, 0..) |overload, i| {
+pub fn resolveStaticOverloadIn(comptime ErrorType: type, self: anytype, scope: *const env.Env, depth: u32, name: []const u8, receiver_style: bool, params: []const types.TypeRef, arguments: Arguments) ErrorType!?StaticResolution() {
+    for (scope.overloads.items, 0..) |*overload, i| {
         if (overload.receiver_style != receiver_style) continue;
         if (!std.mem.eql(u8, overload.name, name)) continue;
         if (overload.params.len != params.len) continue;
-        if (!self.env.admits(scope.types, overload.params, overload.result)) continue;
+        if (!self.env.admitsOverload(scope.types, overload)) continue;
 
         var instantiations = InlineList(@TypeOf(self.*).TypeMapping, 8).init(self.allocator);
         defer instantiations.deinit();
@@ -45,8 +62,19 @@ pub fn resolveStaticOverloadIn(comptime ErrorType: type, self: anytype, scope: *
 
         const mark = self.type_mappings.mark();
         var matched = true;
-        for (candidate_params.items(), params) |expected, actual| {
+        for (candidate_params.items(), params, 0..) |expected, actual, position| {
             if (!(try self.isAssignableType(expected, actual))) {
+                matched = false;
+                break;
+            }
+            if (position >= overload.denoted_params.len) continue;
+            const declared = overload.denoted_params[position] orelse continue;
+            const wanted = try instantiateType(ErrorType, self, try self.env.types.import(scope.types, declared.type), &instantiations);
+            const given = try denotedAt(ErrorType, self, arguments.at(self.ast, position), declared.depth) orelse {
+                matched = false;
+                break;
+            };
+            if (!(try self.isAssignableType(wanted, given))) {
                 matched = false;
                 break;
             }
@@ -56,16 +84,32 @@ pub fn resolveStaticOverloadIn(comptime ErrorType: type, self: anytype, scope: *
             continue;
         }
 
+        var denotes: ?types.Denoted = null;
+        if (overload.result_denoted) |declared| {
+            const ty = try instantiateType(ErrorType, self, try self.env.types.import(scope.types, declared.type), &instantiations);
+            denotes = .{ .type = try self.substituteType(ty, false), .depth = declared.depth };
+        }
         return .{
             .ref = .{
                 .depth = depth,
                 .index = @intCast(i),
             },
             .result = try self.substituteType(candidate_result, false),
+            .denotes = denotes,
         };
     }
     const parent = scope.parent orelse return null;
-    return resolveStaticOverloadIn(ErrorType, self, parent, depth + 1, name, receiver_style, params);
+    return resolveStaticOverloadIn(ErrorType, self, parent, depth + 1, name, receiver_style, params, arguments);
+}
+
+/// The type that a `type(T)` parameter of `depth` matches `T` with for the
+/// argument at `node`: what it denotes at that depth, `dyn` when nothing is
+/// known. A deeper type value leaves `T` the type `type`. Null when the
+/// argument is a type value of a lower depth.
+fn denotedAt(comptime ErrorType: type, self: anytype, node: ast.Index, depth: u32) ErrorType!?types.TypeRef {
+    const known = try self.denotes(node) orelse return self.env.types.builtins.dyn_type;
+    if (known.depth < depth) return null;
+    return if (known.depth > depth) self.env.types.builtins.type_type else known.type;
 }
 
 pub fn instantiateType(comptime ErrorType: type, self: anytype, ty: types.TypeRef, instantiations: anytype) ErrorType!types.TypeRef {

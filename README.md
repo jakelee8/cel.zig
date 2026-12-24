@@ -197,6 +197,25 @@ var env = try cel.Env.init(allocator, &.{
 - `.args = null` takes any count. The nearest environment's macro wins, and within one environment an exact count before any count. `error.MacroExists` rejects a second one for the same name, style and count, and the name of a macro of the language. Calls on `cel` are never given to a host macro.
 - Unparsed text holds the expansion, which can nest deeper than its source and then needs a higher `nesting_depth` to compile.
 
+### Type parameters in type values
+
+A function can take or return a type value and bind a type parameter to what it denotes:
+
+```zig
+// cast(dyn, type(T)) -> T
+const t = try env.types.typeParamOf("T");
+_ = try env.addFunctionSignature("cast", false, &.{
+    .{ .value = env.types.builtins.dyn_type },
+    .{ .type_value = .{ .type = t } },
+}, .{ .value = t }, castImplementation);
+```
+
+`cast(x, int)` then has the type `int`, and `cast(x, type([1]))` the type `list(int)`. A `depth` of 2 is `type(type(T))`. A type value of a greater depth than the parameter leaves `T` the type `type`.
+
+A checked compile knows what a type name, a message name, the standard `type` function and a `type(T)` result denote. It does not know what a macro variable, a variable or constant of type `type`, the name of a strong enum, a field, a list element, a conditional or a `type` function of the host denotes: `T` is then `dyn`. `Program.resultDenotes()` gives what the whole expression denotes, as types of `env.types`.
+
+The optimizer and the residual writer leave an argument of a `type(T)` parameter as it is written, and still rewrite what is inside it. An unchecked compile finds such a function only for an argument of static type `type`, and binds nothing.
+
 ### Evaluation
 
 ```zig

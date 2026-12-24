@@ -171,7 +171,9 @@ fn foldNode(
             // compile-time constant in the Env, replace it with the value.
             // The checker takes a macro binding first, then a variable of any
             // container scope, and then a constant.
-            if (name_ref.segments.len == 1 and !name_ref.absolute and !bindings.binds(index)) {
+            if (name_ref.segments.len == 1 and !name_ref.absolute and !bindings.binds(index) and
+                !program.type_arguments.contains(index))
+            {
                 const id = program.ast.name_segments.items[name_ref.segments.start];
                 const name = program.ast.strings.get(id);
                 if (try program.env.findVarScoped(allocator, name, false) != null) return false;
@@ -227,7 +229,7 @@ fn foldNode(
             _ = try foldNode(meter, program, bindings, c.then_expr, .other, changed);
             _ = try foldNode(meter, program, bindings, c.else_expr, .other, changed);
 
-            if (cond_is_lit) {
+            if (cond_is_lit and !program.type_arguments.contains(index)) {
                 const cond_node = program.ast.node(c.condition);
                 if (cond_node.data == .literal_bool) {
                     const kept = if (cond_node.data.literal_bool) c.then_expr else c.else_expr;
@@ -500,7 +502,7 @@ fn tryEvalAndReplace(
     index: ast.Index,
     changed: *bool,
 ) !bool {
-    if (meter.err != null) return false;
+    if (meter.err != null or program.type_arguments.contains(index)) return false;
     const allocator = meter.child;
     const original_root = program.ast.root;
     program.ast.root = index;
