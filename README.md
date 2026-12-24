@@ -33,22 +33,22 @@ Beyond the CEL standard library:
 
 | Library | Functions |
 |---------|-----------|
-| **strings** | charAt, indexOf, lastIndexOf, lowerAscii, upperAscii, replace, split, substring, trim, join, reverse, quote |
+| **strings** | charAt, indexOf, lastIndexOf, lowerAscii, upperAscii, replace, split, substring, trim, join, reverse, format, `strings.quote` |
 | **math** | abs, ceil, floor, round, sign, sqrt, trunc, greatest, least, isNaN, isInf, isFinite, bitAnd/Or/Xor/Not, bitShiftLeft/Right |
-| **lists** | sort, sortBy, flatten, slice, distinct, reverse, range, zip, first, last, sum, min, max, indexOf, lastIndexOf, isSorted, hasAll, hasAny, hasExactly, hasOnly. `cel.listsWith(.{ .max_range = n })` caps `lists.range` |
+| **lists** | sort, sortBy, flatten, slice, distinct, reverse, range, zip, first, last, sum, min, max, indexOf, lastIndexOf, isSorted, hasAll, hasAny, hasExactly, hasOnly, `lists.setAtIndex`, `lists.insertAtIndex`, `lists.removeAtIndex`. `cel.listsWith(.{ .max_range = n })` is this library with a cap for `lists.range` |
 | **sets** | contains, equivalent, intersects |
 | **regex** | find, findAll, `regex.replace`, `regex.replaceN`, `regex.extract`, `regex.extractAll`; includes **re2** |
 | **re2** | [RE2 syntax for `matches`](#regular-expressions) |
 | **json** | marshal, unmarshal, [encode, parse, parseStrict](#json) |
 | **maps** | merge |
-| **format** | named and positional format strings |
+| **format** | the named formats of Kubernetes, such as `format.dns1123Label`, `format.uri` and `format.uuid`, `format.named` and validate |
 | **hash** | fnv64a, md5, sha256 |
-| **network** | IP/CIDR parsing, containment. A CIDR keeps its address as written, which `ip()`, `string()` and `==` read |
-| **semver** | parse, compare, validate |
-| **url** | parse, component access |
-| **jsonpatch** | RFC 6902 patch application |
+| **network** | ip, cidr, isIP, isCIDR, `ip.isCanonical`, string, family, isUnspecified, isLoopback, isGlobalUnicast, isLinkLocalMulticast, isLinkLocalUnicast, containsIP, containsCIDR, masked, isMask, prefixLength. A CIDR keeps its address as written, which `ip()`, `string()` and `==` read |
+| **semver** | semver, isSemver, major, minor, patch, compareTo, isGreaterThan, isLessThan |
+| **url** | url, isURL, getScheme, getHost, getHostname, getPort, getEscapedPath, getQuery |
+| **jsonpatch** | `jsonpatch.escapeKey`, which escapes a key for a JSON Pointer. It builds and applies no patch |
 | **encoders** (standard) | base64.encode, base64.decode, base64.encodeUrl, base64.decodeUrl |
-| **protos** | message construction, field presence, well-known types, proto2 extensions |
+| **protos** | `proto.hasExt` and `proto.getExt` for proto2 extensions |
 | **comprehensions** | two-variable transform macros (transformList, transformMap, transformMapEntry) |
 | **optional types** (standard, [on by default](#optional-types)) | optional.of, optional.none, optional.ofNonZeroValue, optional.unwrap, unwrapOpt, hasValue, value, or, orValue, optMap, optFlatMap, `.?`, `[?`, `?` elements |
 
@@ -75,7 +75,7 @@ var result = try program.evaluate(allocator, .{
     .path = "/api/v1/pods",
 }, .{});
 defer result.deinit(allocator);
-// result.bool == true
+try std.testing.expect(result.bool);
 ```
 
 ## API
@@ -88,11 +88,11 @@ var env = try cel.Env.init(allocator, &.{
     cel.message("Request", &.{
         cel.field("method", cel.StringType),
         cel.field("path", cel.StringType),
-        cel.field("headers", cel.MapType(cel.StringType, cel.StringType)),
     }),
 
     // Variables
     cel.variable("request", cel.ObjectType("Request")),
+    cel.variable("headers", cel.MapType(cel.StringType, cel.StringType)),
     cel.variable("items", cel.ListType(cel.StringType)),
     cel.variable("config", cel.MapType(cel.StringType, cel.IntType)),
 
@@ -102,9 +102,15 @@ var env = try cel.Env.init(allocator, &.{
 });
 defer env.deinit();
 
-var program = try env.compile(source);
+var program = try env.compile("request.method == 'GET' && 'admin' in items");
 defer program.deinit();
 ```
+
+A field of `cel.message` holds a bool, an int, a uint, a double, a string, bytes or another message.
+
+`Env.init` takes the value of each `cel.constant` option and frees it, also when `Env.init` fails.
+
+An `Env` and its children install a library name once. A library that is installed again is left as it is, and another library under an installed name, such as `cel.listsWith` beside `cel.lists` or two different caps, is `error.LibraryExists`.
 
 `cel.container("acme.v1")` makes a name be looked up under `acme.v1`, then under `acme`, then as it is written. A name with a leading dot is only the name as it is written. A child made with `env.extend` has the options of its parent and takes more through the methods of `Env`. It also finds what its parent gets later: a variable, a function, a message field, a library. A parent must not get declarations while a child compiles or evaluates.
 
@@ -150,7 +156,10 @@ var env = try cel.Env.init(allocator, &.{
     cel.abbreviation("acme.types.User"),
     cel.variable("acme.types.User", cel.IntType),
 });
+defer env.deinit();
+
 var program = try env.compile("User > 0"); // reads acme.types.User
+defer program.deinit();
 ```
 
 A name whose first segment is an abbreviation is looked up with its qualifier only, without the container. A name that a macro binds comes first. A child sees the abbreviations of its parent, and its own come first. `error.InvalidAbbreviation` rejects a name without a dot, with an empty segment, or whose last segment is the first segment of the container, and `error.AbbreviationExists` a second meaning for one abbreviation.
@@ -164,10 +173,15 @@ const validate = cel.checker.validate;
 var env = try cel.Env.init(allocator, &.{
     cel.validators(&.{ validate.homogeneousLiterals, validate.nodeLimit(500) }),
 });
+defer env.deinit();
 
 var outcome = try cel.compileWithIssues(allocator, &env, "[1, 'a']");
 defer outcome.deinit();
-// outcome.program == null; outcome.issues holds "expected type 'int' but found 'string'"
+try std.testing.expect(outcome.program == null);
+try std.testing.expectEqualStrings(
+    "expected type 'int' but found 'string'",
+    outcome.issues.issues.items[0].message,
+);
 ```
 
 A checked compile runs the validators of the parent environments and then its own, after the check and before any optimization. An issue of severity `err` makes the compile fail with `error.ValidationFailed`, and `compileWithDiagnostic` reports its line and column. `compileWithIssues` returns warnings too. A validator's error other than OutOfMemory is an issue with the name of the error. An unchecked compile runs none.
@@ -185,6 +199,7 @@ A checked compile runs the validators of the parent environments and then its ow
 var env = try cel.Env.init(allocator, &.{
     cel.parseLimits(.{ .source_bytes = 4096, .nodes = 1000 }),
 });
+defer env.deinit();
 ```
 
 | Field | Default | Above it |
@@ -201,6 +216,7 @@ Raise `nesting_depth` or `stack_bytes` only when the threads that compile and ev
 
 ```zig
 var env = try cel.Env.init(allocator, &.{cel.optionalTypes(false)});
+defer env.deinit();
 ```
 
 Without them `.?`, `[?`, `{?` and `?` before a list item, map entry or message field are syntax errors, and no function whose parameters or result hold an optional type is found, in the standard library or any other. `optMap` and `optFlatMap` are then unknown functions.
@@ -209,7 +225,7 @@ Without them `.?`, `[?`, `{?` and `?` before a list item, map entry or message f
 
 A macro replaces a call with another expression while the source is parsed. It returns a `cel.Template`, or null to leave the call as it is.
 
-```zig
+```zig top
 fn allPositive(_: ?*anyopaque, _: std.mem.Allocator, _: cel.parse.macro.CallSite) std.mem.Allocator.Error!?*const cel.Template {
     // target.all(v, v > 0)
     return &.{ .receiver_call = .{
@@ -221,10 +237,16 @@ fn allPositive(_: ?*anyopaque, _: std.mem.Allocator, _: cel.parse.macro.CallSite
         },
     } };
 }
+```
 
+```zig
 var env = try cel.Env.init(allocator, &.{
     cel.macro(.{ .name = "allPositive", .receiver = true, .args = 0, .expand = allPositive }),
 });
+defer env.deinit();
+
+var program = try env.compile("[1, 2].allPositive()");
+defer program.deinit();
 ```
 
 - `.arg = i` and `.target` take the parsed expression, and copy it on each further use. A call in a template is not expanded again: write a loop or a binding as the receiver call of `all`, `map`, `cel.bind` and the like.
@@ -236,6 +258,15 @@ var env = try cel.Env.init(allocator, &.{
 
 A function can take or return a type value and bind a type parameter to what it denotes:
 
+<!--zig top
+fn castImplementation(a: std.mem.Allocator, args: []const cel.Value) cel.env.EvalError!cel.Value {
+    return args[0].clone(a);
+}
+-->
+<!--zig
+var env = try cel.Env.init(allocator, &.{cel.variable("x", cel.DynType)});
+defer env.deinit();
+-->
 ```zig
 // cast(dyn, type(T)) -> T
 const t = try env.types.typeParamOf("T");
@@ -244,6 +275,10 @@ _ = try env.addFunctionSignature("cast", false, &.{
     .{ .type_value = .{ .type = t } },
 }, .{ .value = t }, castImplementation);
 ```
+<!--zig
+var program = try env.compile("cast(x, int) + 1");
+defer program.deinit();
+-->
 
 `cast(x, int)` then has the type `int`, and `cast(x, type([1]))` the type `list(int)`. A `depth` of 2 is `type(type(T))`. A type value of a greater depth than the parameter leaves `T` the type `type`.
 
@@ -253,31 +288,51 @@ The optimizer and the residual writer leave an argument of a `type(T)` parameter
 
 ### Evaluation
 
+<!--zig
+var env = try cel.Env.init(allocator, &.{cel.variable("x", cel.IntType)});
+defer env.deinit();
+var program = try env.compile("x + 1");
+defer program.deinit();
+-->
 ```zig
 // Comptime struct context
-var result = try program.evaluate(allocator, .{ .x = @as(i64, 10) }, .{});
+var from_struct = try program.evaluate(allocator, .{ .x = @as(i64, 10) }, .{});
+defer from_struct.deinit(allocator);
 
 // Runtime activation
 var activation = cel.Activation.init(allocator);
+defer activation.deinit();
 try activation.put("x", .{ .int = 10 });
 var result = try program.evaluate(allocator, &activation, .{});
+defer result.deinit(allocator);
 
 // With cost budget / deadline, see "Limits"
-var result = try program.evaluate(allocator, &activation, .{
+var bounded = try program.evaluate(allocator, &activation, .{
     .budget = 1000,
     .deadline_ns = 5_000_000_000,
 });
+defer bounded.deinit(allocator);
 
 // The units that an evaluation spent, and a flag that another thread sets
 var cost: u64 = 0;
 var cancel: std.atomic.Value(bool) = .init(false);
-var result = try program.evaluate(allocator, &activation, .{ .cost = &cost, .cancel = &cancel });
+var measured = try program.evaluate(allocator, &activation, .{ .cost = &cost, .cancel = &cancel });
+defer measured.deinit(allocator);
 ```
 
 ### Scratch Evaluation
 
 Reuse internal buffers across evaluations in hot paths:
 
+<!--zig
+var env = try cel.Env.init(allocator, &.{cel.variable("x", cel.IntType)});
+defer env.deinit();
+var program = try env.compile("x + 1");
+defer program.deinit();
+var activation = cel.Activation.init(allocator);
+defer activation.deinit();
+try activation.put("x", .{ .int = 10 });
+-->
 ```zig
 var scratch = cel.EvalScratch.init(allocator);
 defer scratch.deinit();
@@ -287,6 +342,7 @@ defer result.deinit(allocator);
 
 // Zero-copy variant (result valid until next eval call)
 const borrowed = try cel.evaluateBorrowedWithScratch(&scratch, &program, &activation);
+try std.testing.expectEqual(11, borrowed.int);
 
 // Each entry point has a variant that takes EvalOptions
 var limited = try cel.evaluateWithScratchOptions(&scratch, &program, &activation, .{ .budget = 1000 });
@@ -299,13 +355,14 @@ For types discovered at runtime (OpenAPI schemas, protobuf descriptors, CRDs):
 
 ```zig
 var tp = try cel.TypeProvider.init(allocator);
+defer tp.deinit();
 _ = try tp.defineMessage("Point", &.{
     .{ .name = "x", .type = cel.IntType },
     .{ .name = "y", .type = cel.IntType },
 });
 
 var env = try cel.Env.init(allocator, &.{
-    cel.customTypes(tp),
+    cel.customTypes(&tp),
     cel.variable("origin", cel.ObjectType("Point")),
 });
 defer env.deinit();
@@ -313,6 +370,12 @@ defer env.deinit();
 
 ### Partial Evaluation
 
+<!--zig
+var env = try cel.Env.init(allocator, &.{cel.variable("x", cel.IntType)});
+defer env.deinit();
+var program = try env.compile("x > 0 && x < 100");
+defer program.deinit();
+-->
 ```zig
 var activation = cel.Activation.init(allocator);
 defer activation.deinit();
@@ -321,13 +384,20 @@ try activation.addUnknownVariable("x");
 var partial = try cel.eval.residual.partialEvaluate(allocator, &program, &activation);
 defer partial.deinit();
 
-// partial.residual is the simplified CEL string: "x > 0 && x < 100"
+// The simplified CEL string
+try std.testing.expectEqualStrings("x > 0 && x < 100", partial.residual);
 ```
 
 A residual can name a known variable, such as one that holds an empty list, so evaluate it with the known variables too. It can hold `dyn(...)` and names written from the root (`.int`). `evaluateTracked` holds no value for a node in a comprehension body.
 
 ### Expression Unparsing
 
+<!--zig
+var env = try cel.Env.init(allocator, &.{});
+defer env.deinit();
+var program = try env.compile("1 + 2");
+defer program.deinit();
+-->
 ```zig
 const source = try cel.unparseProgram(allocator, &program);
 defer allocator.free(source);
@@ -335,9 +405,9 @@ defer allocator.free(source);
 
 ### Accessing Internals
 
-All internal modules are accessible through namespaced imports:
+All internal modules are accessible through namespaced imports. Their declarations change with the implementation:
 
-```zig
+```zig top
 const cel = @import("cel");
 
 const ast = cel.parse.ast;       // AST types and walker
@@ -347,24 +417,38 @@ const protobuf = cel.library.protobuf;
 const TypeRef = cel.types.TypeRef;
 ```
 
+### Errors and options that a host's `switch` names
+
+A `switch` without `else` names every tag, so it has to name these too:
+
+- `cel.env.EvalError`: `Cancelled`
+- `cel.checker.Error`: `ValidationFailed` and `ExpressionTooLarge`
+- `cel.EnvOption`: `abbreviation`, `validators`, `parse_limits`, `optional_types` and `macro`
+
+Code that used these internal declarations has to expect that they are gone: `cel.eval.scratch.LocalBinding`; `compiler.program.bindingMatchesIdent`; the `block_index` tag of `compiler.program.BindingRef`; `joinNameRef`, `isLocalBinding` and `buildScopedName` of `checker/resolve.zig`; `lookupTypeMapping` and `setTypeMapping` of `checker/typing.zig`; `findFirst`, `findAll` and `Match` of `library/cel_regex.zig`. `EvalState.initBorrowed` takes no `eval_counts`.
+
 ## Limits
 
 ### Budget, deadline, cost and cancel
 
 `EvalOptions.budget` is a number of units, and `deadline_ns` a time from the start of the evaluation. `compileOptimized` folds constants under a budget of its own, and leaves what does not fit in it as it is.
 
-`EvalOptions.cost` receives the units that the evaluation spent, rounded up, also when it ends in an error. It needs no budget.
+`EvalOptions.cost` receives the units that the evaluation spent, rounded down, also when it ends in an error. It needs no budget. A budget gives a part of a unit for free, so the cost of an evaluation that succeeds is never above its budget, and is enough as its budget.
+
+One evaluation costs the same with every allocator. The cost depends on the build mode. `evaluateTracked` and `partialEvaluate` keep a state, and also charge each value that they capture.
 
 When another thread stores true in the flag of `EvalOptions.cancel`, the evaluation ends with `error.Cancelled`. It reads the flag at least once for each 64 units that it spends, so one linear function over its arguments can pass the flag.
 
 | Work | Units |
 |------|------:|
 | One evaluated node | 1 |
-| 1 KiB allocated or compared | 1 |
+| 1 KiB allocated or compared. A value that grows is allocated anew at its new size | 1 |
 | 16 element comparisons or regular expression search steps | 1 |
 | A call that names a time zone | 100 |
 
-So a budget of 1000 also allows about 1 MiB of allocation. `estimateCost` counts nodes only: the size of the data is not in the estimate.
+So a budget of 1000 also allows about 1 MiB of allocation.
+
+`cel.estimateCost` reads the program only: the size of the data is not in the estimate. `min` is a count of nodes that no evaluation which returns a value can stay under, one that is no error and no unknown, and whose `before_eval` hooks give no value. It takes each range as empty and each branch that can be skipped as skipped. `max` is a weight for a gate: a call, list, map or message counts more than one node, and a macro counts 1000 elements.
 
 Out of memory, budget, deadline and cancel errors are returned even where `||`, `&&` or a macro would absorb an error.
 
@@ -394,6 +478,10 @@ A `wasm32-freestanding` build has no clock and no deadline. The budget, the cost
 
 `matches(s, p)` and `s.matches(p)` find a match anywhere in the text. The standard library runs them on a small engine with a part of RE2 syntax. The `cel.re2` library runs them on [zoptia0regex](https://github.com/zoptia/zoptia0regex), a port of Go's `regexp` package, in the `Env` that installs it. `cel.regex` includes `cel.re2`, because its functions need captures.
 
+<!--zig
+var env = try cel.Env.init(allocator, &.{});
+defer env.deinit();
+-->
 ```zig
 try env.addLibrary(cel.re2);
 ```
@@ -441,7 +529,7 @@ A program without `cel.regex` and `cel.re2` holds nothing of the second engine. 
 
 To leave out the tables, declare this in the root file of the program:
 
-```zig
+```zig top
 pub const cel_options: cel.Options = .{ .regex_unicode = false };
 ```
 
@@ -507,6 +595,8 @@ Requires Zig 0.17. A native build links libc. A `wasm32-freestanding` build need
 
 The conformance suites that name the zone `US/Central` need zone data that has it, which some systems keep in a package such as `tzdata-legacy`.
 
+`zig build test` and `zig build test-readme` compile and run each Zig example of this page.
+
 ```sh
 zig build              # build library and perf binary
 zig test src/cel.zig -lc  # run unit tests
@@ -515,6 +605,7 @@ zig build test-conformance  # run upstream CEL conformance suite (requires git, 
 zig build test-conformance -Dsuite=parse  # one suite
 zig build perf         # run benchmarks
 zig build regex-sizes  # build a program with each regex engine
+make fuzz TARGET=eval  # fuzz one target: lexer, parser or eval
 ```
 
 ### Examples
@@ -541,6 +632,7 @@ src/
   util.zig       # util/     index (diagnostics, formatting)
 test/
   conformance.zig      # upstream CEL spec conformance (2,771 cases)
+  regex_program.zig    # the builds of the regex engines
   differential.zig     # cel-go differential tests
   fuzz.zig             # lexer/parser/evaluator fuzz harness
   perf.zig             # benchmarks with allocation tracking

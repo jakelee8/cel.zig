@@ -233,7 +233,7 @@ fn writeAtom(
 // - Without -ffuzz: runs once with first corpus entry as a smoke test
 // - With -ffuzz: runs the coverage-guided fuzzer for real
 //
-// To fuzz: zig test src/eval.zig -lc -ffuzz --test-filter "fuzz lexer"
+// To fuzz: make fuzz TARGET=lexer
 
 test "fuzz lexer" {
     try std.testing.fuzz({}, fuzzLexer, .{
@@ -267,7 +267,7 @@ fn fuzzParser(_: void, smith: *std.testing.Smith) !void {
     tree.deinit();
 }
 
-test "fuzz compile and eval" {
+test "fuzz eval" {
     try std.testing.fuzz({}, fuzzCompileEval, .{
         .corpus = &.{ "1 + 2", "true", "'a' + 'b'", "[1,2].size()" },
     });
