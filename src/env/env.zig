@@ -148,29 +148,14 @@ pub const Env = struct {
             }
         }
 
-        var provider: *types.TypeProvider = undefined;
-        var owns_types: bool = undefined;
-        if (custom_provider) |cp| {
-            provider = cp;
-            owns_types = false;
-        } else {
-            provider = try allocator.create(types.TypeProvider);
-            provider.* = try types.TypeProvider.init(allocator);
-            owns_types = true;
-        }
-        errdefer if (owns_types) {
-            provider.deinit();
-            allocator.destroy(provider);
-        };
-
         var environment: Env = .{
             .allocator = allocator,
-            .types = provider,
-            .owns_types = owns_types,
+            .types = custom_provider orelse try createProvider(allocator),
+            .owns_types = custom_provider == null,
         };
         errdefer environment.deinit();
 
-        if (owns_types) {
+        if (environment.owns_types) {
             try registerWellKnownTypes(&environment);
         }
 
@@ -195,6 +180,13 @@ pub const Env = struct {
         return environment;
     }
 
+    fn createProvider(allocator: std.mem.Allocator) !*types.TypeProvider {
+        const provider = try allocator.create(types.TypeProvider);
+        errdefer allocator.destroy(provider);
+        provider.* = try types.TypeProvider.init(allocator);
+        return provider;
+    }
+
     pub fn initWithProvider(allocator: std.mem.Allocator, provider: *types.TypeProvider) Env {
         return .{
             .allocator = allocator,
@@ -204,6 +196,8 @@ pub const Env = struct {
     }
 
     pub fn extend(self: *const Env, allocator: std.mem.Allocator) !Env {
+        const container = if (self.container) |name| try allocator.dupe(u8, name) else null;
+        errdefer if (container) |name| allocator.free(name);
         const child_types = try allocator.create(types.TypeProvider);
         child_types.* = self.types.extend(allocator);
 
@@ -213,7 +207,7 @@ pub const Env = struct {
             .owns_types = true,
             .parent = self,
             .enum_mode = self.enum_mode,
-            .container = if (self.container) |container| try allocator.dupe(u8, container) else null,
+            .container = container,
         };
     }
 
@@ -306,12 +300,12 @@ pub const Env = struct {
 
     pub fn addVarTyped(self: *Env, name: []const u8, ty: types.TypeRef) !void {
         const gop = try self.variables.getOrPut(self.allocator, name);
-        if (gop.found_existing) {
-            gop.value_ptr.* = ty;
-        } else {
+        if (!gop.found_existing) {
+            // Until it has its own key, the entry borrows `name`.
+            errdefer self.variables.removeByPtr(gop.key_ptr);
             gop.key_ptr.* = try self.allocator.dupe(u8, name);
-            gop.value_ptr.* = ty;
         }
+        gop.value_ptr.* = ty;
     }
 
     pub fn lookupVar(self: *const Env, name: []const u8) ?types.TypeRef {
@@ -319,12 +313,12 @@ pub const Env = struct {
     }
 
     pub fn addConst(self: *Env, name: []const u8, ty: types.TypeRef, constant: value.Value) !void {
-        const owned = try self.allocator.dupe(u8, name);
-        errdefer self.allocator.free(owned);
         errdefer {
             var temp = constant;
             temp.deinit(self.allocator);
         }
+        const owned = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned);
         try self.constants.put(self.allocator, owned, .{
             .ty = ty,
             .value = constant,
@@ -1475,4 +1469,18 @@ test "dynamicFunctionAt resolves across parent chain" {
 
     const func = child.dynamicFunctionAt(result.?.ref);
     try std.testing.expectEqualStrings("dyn", func.name);
+}
+
+fn buildEnvAndDeinit(allocator: std.mem.Allocator) !void {
+    var environment = try Env.init(allocator, &.{.{ .container = "test" }});
+    defer environment.deinit();
+    try environment.addVarTyped("x", environment.types.builtins.int_type);
+    const name = try value.typeNameValue(allocator, "test.Account");
+    try environment.addConst("account_type", environment.types.builtins.type_type, name);
+    var child = try environment.extend(allocator);
+    child.deinit();
+}
+
+test "an environment frees each value once when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, buildEnvAndDeinit, .{});
 }

@@ -500,15 +500,19 @@ pub const TypeProvider = struct {
                 return self.messageOf(name);
             }
         }
-        const idx: u32 = @intCast(self.messages.items.len);
-        try self.messages.append(self.allocator, try schema.MessageDecl.init(
-            self.allocator,
-            name,
-            kind,
-            try self.messageOf(name),
-        ));
-        try self.message_index.put(self.allocator, self.messages.items[idx].name, idx);
-        return self.messageOf(name);
+        const ty = try self.messageOf(name);
+        var decl = try schema.MessageDecl.init(self.allocator, name, kind, ty);
+        errdefer decl.deinit();
+        try self.insertMessage(decl);
+        return ty;
+    }
+
+    /// Takes ownership of `decl`, whose name the index does not hold, when it
+    /// succeeds. Nothing can fail after the index holds the name.
+    fn insertMessage(self: *TypeProvider, decl: schema.MessageDecl) !void {
+        try self.messages.ensureUnusedCapacity(self.allocator, 1);
+        try self.message_index.put(self.allocator, decl.name, @intCast(self.messages.items.len));
+        self.messages.appendAssumeCapacity(decl);
     }
 
     pub fn addMessageField(self: *TypeProvider, message_name: []const u8, field_name: []const u8, ty: TypeRef) !void {
@@ -585,19 +589,11 @@ pub const TypeProvider = struct {
     }
 
     fn cloneMessageDecl(self: *TypeProvider, source: *const schema.MessageDecl) !void {
-        const idx: u32 = @intCast(self.messages.items.len);
-        try self.messages.append(self.allocator, try schema.MessageDecl.init(
-            self.allocator,
-            source.name,
-            source.kind,
-            try self.messageOf(source.name),
-        ));
-        errdefer _ = self.messages.pop();
-        try self.message_index.put(self.allocator, self.messages.items[idx].name, idx);
-        errdefer _ = self.message_index.remove(self.messages.items[idx].name);
-
+        const ty = try self.messageOf(source.name);
+        var decl = try schema.MessageDecl.init(self.allocator, source.name, source.kind, ty);
+        errdefer decl.deinit();
         for (source.fields.items) |field| {
-            try self.messages.items[idx].addFieldWithDefault(
+            try decl.addFieldWithDefault(
                 field.name,
                 field.number,
                 field.ty,
@@ -606,6 +602,7 @@ pub const TypeProvider = struct {
                 field.default_value,
             );
         }
+        try self.insertMessage(decl);
     }
 
     // ---- Enum management ---------------------------------------------------
@@ -621,17 +618,22 @@ pub const TypeProvider = struct {
             }
         }
 
-        const idx: u32 = @intCast(self.enums.items.len);
         const enum_ty = try self.enumOf(name);
-        try self.enums.append(self.allocator, .{
+        var decl: EnumDecl = .{
             .allocator = self.allocator,
             .name = try self.allocator.dupe(u8, name),
             .ty = enum_ty,
-        });
-        errdefer _ = self.enums.pop();
-
-        try self.enum_index.put(self.allocator, self.enums.items[idx].name, idx);
+        };
+        errdefer decl.deinit();
+        try self.insertEnum(decl);
         return enum_ty;
+    }
+
+    /// `insertMessage` for an enum.
+    fn insertEnum(self: *TypeProvider, decl: EnumDecl) !void {
+        try self.enums.ensureUnusedCapacity(self.allocator, 1);
+        try self.enum_index.put(self.allocator, decl.name, @intCast(self.enums.items.len));
+        self.enums.appendAssumeCapacity(decl);
     }
 
     pub fn lookupEnum(self: *const TypeProvider, name: []const u8) ?*const EnumDecl {
@@ -640,20 +642,17 @@ pub const TypeProvider = struct {
     }
 
     fn cloneEnumDecl(self: *TypeProvider, source: *const EnumDecl) !void {
-        const idx: u32 = @intCast(self.enums.items.len);
         const enum_ty = try self.enumOf(source.name);
-        try self.enums.append(self.allocator, .{
+        var decl: EnumDecl = .{
             .allocator = self.allocator,
             .name = try self.allocator.dupe(u8, source.name),
             .ty = enum_ty,
-        });
-        errdefer _ = self.enums.pop();
-        try self.enum_index.put(self.allocator, self.enums.items[idx].name, idx);
-        errdefer _ = self.enum_index.remove(self.enums.items[idx].name);
-
+        };
+        errdefer decl.deinit();
         for (source.values.items) |value_decl| {
-            try self.enums.items[idx].addValue(value_decl.name, value_decl.value);
+            try decl.addValue(value_decl.name, value_decl.value);
         }
+        try self.insertEnum(decl);
     }
 
     // ---- TypeBuilder -------------------------------------------------------
@@ -1085,4 +1084,57 @@ test "extended provider does not see entries that its parent adds later" {
     const own = try child.listOf(child.builtins.int_type);
     try std.testing.expect(own != in_base);
     try std.testing.expectEqual(child.builtins.int_type, child.spec(own).list);
+}
+
+fn addEnumAndDeinit(allocator: std.mem.Allocator) !void {
+    var provider = try TypeProvider.init(allocator);
+    defer provider.deinit();
+    _ = try provider.addEnum("test.Color");
+}
+
+test "addEnum keeps one owner of the enum when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, addEnumAndDeinit, .{});
+}
+
+fn cloneEnumAndDeinit(allocator: std.mem.Allocator, parent: *const TypeProvider) !void {
+    var child = parent.extend(allocator);
+    defer child.deinit();
+    _ = try child.addEnum("test.Color");
+}
+
+test "cloning an enum keeps one owner of it when an allocation fails" {
+    var parent = try TypeProvider.init(std.testing.allocator);
+    defer parent.deinit();
+    _ = try parent.addEnum("test.Color");
+    try parent.enums.items[0].addValue("RED", 0);
+    try parent.enums.items[0].addValue("GREEN", 1);
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneEnumAndDeinit, .{&parent});
+}
+
+fn addMessageAndDeinit(allocator: std.mem.Allocator) !void {
+    var provider = try TypeProvider.init(allocator);
+    defer provider.deinit();
+    _ = try provider.addMessageWithKind("test.Account", .plain);
+}
+
+test "addMessageWithKind keeps one owner of the message when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, addMessageAndDeinit, .{});
+}
+
+fn cloneMessageAndDeinit(allocator: std.mem.Allocator, parent: *const TypeProvider) !void {
+    var child = parent.extend(allocator);
+    defer child.deinit();
+    _ = try child.addMessageWithKind("test.Account", .plain);
+}
+
+test "cloning a message keeps one owner of it when an allocation fails" {
+    var parent = try TypeProvider.init(std.testing.allocator);
+    defer parent.deinit();
+    try parent.addMessageField("test.Account", "name", parent.builtins.string_type);
+    try parent.addProtobufFieldWithOptions("test.Account", "owner", 2, try parent.messageOf("test.User"), .{
+        .singular = .{ .message = "test.User" },
+    }, .explicit, null);
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneMessageAndDeinit, .{&parent});
 }
