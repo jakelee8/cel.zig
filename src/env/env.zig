@@ -1512,6 +1512,19 @@ fn initWithConstants(allocator: std.mem.Allocator, options: []const EnvOption) !
     environment.deinit();
 }
 
+fn initTwoConstants(allocator: std.mem.Allocator) !void {
+    var first: value.Value = .{ .string = try allocator.dupe(u8, "a") };
+    const second = allocator.dupe(u8, "b") catch |err| {
+        first.deinit(allocator);
+        return err;
+    };
+    try initWithConstants(allocator, &.{
+        .{ .constant = .{ .name = "a", .type = .string, .value = first } },
+        .{ .container = "acme" },
+        .{ .constant = .{ .name = "b", .type = .string, .value = .{ .string = second } } },
+    });
+}
+
 test "init takes each constant, wherever it fails" {
     const failing: EnvOption = .{ .library = .{ .name = "broken", .install = failingInstaller } };
     // A constant before the failing option, one after it, and one of each.
@@ -1530,21 +1543,5 @@ test "init takes each constant, wherever it fails" {
         }
         try std.testing.expectError(error.LibraryBroken, initWithConstants(std.testing.allocator, options[0..len]));
     }
-}
-
-fn initTwoConstants(allocator: std.mem.Allocator) !void {
-    var first: value.Value = .{ .string = try allocator.dupe(u8, "a") };
-    const second = allocator.dupe(u8, "b") catch |err| {
-        first.deinit(allocator);
-        return err;
-    };
-    try initWithConstants(allocator, &.{
-        .{ .constant = .{ .name = "a", .type = .string, .value = first } },
-        .{ .container = "acme" },
-        .{ .constant = .{ .name = "b", .type = .string, .value = .{ .string = second } } },
-    });
-}
-
-test "init takes each constant when an allocation fails" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, initTwoConstants, .{});
 }

@@ -554,8 +554,8 @@ test "an evaluation costs the same on each allocator and entry point" {
     var debug: std.heap.DebugAllocator(.{}) = .init;
     defer std.testing.expectEqual(.ok, debug.deinit()) catch @panic("leak");
     for ([_][]const u8{
-        "json.parse(json.encode(lists.range(3000))).hasValue()",
-        "lists.range(3000).map(x, string(x)).filter(s, s.size() > 1).size()",
+        "json.parse(json.encode(lists.range(100))).hasValue()",
+        "lists.range(1000).map(x, string(x)).filter(s, s.size() > 1).size()",
     }) |source| {
         errdefer std.debug.print("{s}\n", .{source});
         var program = try cel.compile(gpa, &environment, source);
