@@ -1826,15 +1826,7 @@ fn expectDecides(
     var folded = Outcome.of(&optimized, full);
     defer folded.deinit();
     try want.expectEqual(folded);
-
-    var partial_result = try partialEvaluate(allocator, program, partly);
-    defer partial_result.deinit();
-    errdefer std.debug.print("residual: {s}\n", .{partial_result.residual});
-    var residual = try checker.compile(allocator, environment, partial_result.residual);
-    defer residual.deinit();
-    var got = Outcome.of(&residual, full);
-    defer got.deinit();
-    try want.expectEqual(got);
+    try expectResidualDecides(environment, program, partly, full, want);
 }
 
 test "bindings that read the one before twice are residualized in linear time" {
