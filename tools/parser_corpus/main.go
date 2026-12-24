@@ -767,6 +767,11 @@ func stringsTable() {
 	for _, clause := range []string{"%.0f", "%.6f", "%.100f", "%.101f", "%.100e", "%.101e"} {
 		t.add("'" + clause + "'.format([1.5])")
 	}
+	t.add("'%.101s'.format(['a'])")
+	t.add("'%.100d'.format([1])")
+	for _, at := range []string{"0000-12-31T20:00:00-05:00", "0000-12-31T23:59:00-00:01", "0000-12-31T23:00:00Z", "0001-01-01T00:00:00+00:01", "9999-12-31T23:00:00-01:00", "9999-12-31T23:59:59+00:00"} {
+		t.add("string(timestamp('" + at + "'))")
+	}
 	t.write("strings", "What cel-go gives for the functions of strings and for numbers as text.")
 }
 

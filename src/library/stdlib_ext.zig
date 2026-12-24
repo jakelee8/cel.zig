@@ -11,7 +11,7 @@ const value = @import("../env/value.zig");
 
 extern "c" fn snprintf(str: ?[*]u8, size: usize, format: [*:0]const u8, ...) c_int;
 
-/// Largest precision of a `%f` or `%e` clause.
+/// Largest precision of a clause.
 const max_format_precision = 100;
 
 pub const string_library = cel_env.Library{
@@ -856,6 +856,8 @@ fn formatString(
             while (cursor < template.len and std.ascii.isDigit(template[cursor])) : (cursor += 1) {}
             if (digits_start == cursor) return value.RuntimeError.TypeMismatch;
             precision = std.fmt.parseInt(usize, template[digits_start..cursor], 10) catch return value.RuntimeError.TypeMismatch;
+            // As cel-go, on every clause, also one that does not read it.
+            if (precision.? > max_format_precision) return value.RuntimeError.TypeMismatch;
         }
         if (cursor >= template.len) return value.RuntimeError.TypeMismatch;
         const clause = template[cursor];
@@ -1048,7 +1050,6 @@ fn appendFloatValue(
     arg: value.Value,
 ) cel_env.EvalError!void {
     const resolved_precision = precision orelse 6;
-    if (resolved_precision > max_format_precision) return value.RuntimeError.TypeMismatch;
 
     const num: f64 = switch (arg) {
         .double => arg.double,

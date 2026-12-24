@@ -172,7 +172,8 @@ pub fn parseTimestamp(text: []const u8) Error!Timestamp {
     if (text[16] != ':') return Error.InvalidTimestamp;
     const second = try parseFixedInt(text, 17, 2, Error.InvalidTimestamp);
 
-    if (year < 1 or year > 9999) return Error.InvalidTimestamp;
+    // Year 0 counts when the offset brings the instant into year 1, which the
+    // range of the result checks.
     if (month < 1 or month > 12) return Error.InvalidTimestamp;
     if (day < 1 or day > daysInMonth(year, @intCast(month))) return Error.InvalidTimestamp;
     if (hour > 23 or minute > 59 or second > 59) return Error.InvalidTimestamp;
