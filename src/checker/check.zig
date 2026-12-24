@@ -56,6 +56,7 @@ pub const MacroCall = compiler_program.MacroCall;
 pub const BindingRef = compiler_program.BindingRef;
 pub const CallResolution = compiler_program.CallResolution;
 pub const Program = compiler_program.Program;
+const Name = compiler_program.Name;
 pub const PrepareError = compile_prepare.PrepareError;
 
 pub fn compile(
@@ -168,6 +169,12 @@ fn compileParsedMode(
     errdefer analysis_allocator.free(node_types);
     @memset(node_types, environment.types.builtins.dyn_type);
 
+    var names: std.ArrayListUnmanaged(Name) = .empty;
+    errdefer names.deinit(analysis_allocator);
+    const name_of = try analysis_allocator.alloc(u32, tree.nodes.items.len);
+    errdefer analysis_allocator.free(name_of);
+    @memset(name_of, 0);
+
     var result_denotes: ?types.Denoted = null;
     const derived_type = switch (mode) {
         .checked => blk: {
@@ -179,6 +186,8 @@ fn compileParsedMode(
                 .operator_resolutions = operator_resolutions.items,
                 .node_types = node_types,
                 .type_arguments = &type_arguments,
+                .names = &names,
+                .name_of = name_of,
             };
             defer {
                 typed_checker.scope.deinit(analysis_allocator);
@@ -201,6 +210,8 @@ fn compileParsedMode(
                 .operator_resolutions = operator_resolutions.items,
                 .node_types = node_types,
                 .type_arguments = &type_arguments,
+                .names = &names,
+                .name_of = name_of,
             } };
             defer {
                 untyped.checker.scope.deinit(analysis_allocator);
@@ -219,7 +230,21 @@ fn compileParsedMode(
     const keeps_overlay = for (node_types) |ty| {
         if (@backingInt(ty) >= overlay.parent_len) break true;
     } else false;
+    // The program outlives the container of the environment, which a host
+    // can change.
+    const container = try analysis_allocator.dupe(u8, environment.container orelse "");
+    // Nothing fails from here on.
     if (!keeps_overlay) overlay.deinit();
+    for (names.items) |*name| {
+        if (mode == .checked) name.tries = 0;
+        if (name.tries == 0) {
+            name.open = .{ .at = null };
+        } else if (name.open.at) |at| {
+            if (environment.container) |held| {
+                if (at.ptr == held.ptr) name.open.at = container[0..at.len];
+            }
+        }
+    }
     return .{
         .env = environment,
         .ast = tree,
@@ -231,6 +256,9 @@ fn compileParsedMode(
         .type_arguments = type_arguments,
         .node_types = node_types,
         .type_overlay = if (keeps_overlay) overlay else null,
+        .names = names,
+        .name_of = name_of,
+        .container = container,
     };
 }
 
@@ -281,7 +309,7 @@ const UncheckedCompiler = struct {
             .literal_bytes => builtins.bytes_type,
             .literal_bool => builtins.bool_type,
             .literal_null => builtins.null_type,
-            .ident => |name_ref| self.walkIdent(name_ref),
+            .ident => |name_ref| self.walkIdent(index, name_ref),
             .unary => |unary| blk: {
                 const operand = try self.walk(unary.expr);
                 _ = c.unaryType(index, unary.op, operand) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -324,13 +352,33 @@ const UncheckedCompiler = struct {
                 break :blk builtins.dyn_type;
             },
             .select => |select| blk: {
+                if (!select.optional and !c.qualifiedExprShadowedByLocal(index)) {
+                    if (try resolve.joinQualifiedExpr(parser.Error, c, index)) |name| {
+                        defer c.allocator.free(name.text);
+                        _ = try self.walkName(index, name.text, name.absolute);
+                    }
+                }
                 _ = try self.walk(select.target);
                 break :blk builtins.dyn_type;
             },
             .call => |call| self.walkCall(index, call),
             .receiver_call => |call| self.walkReceiverCall(index, call),
-            .message => |msg| self.walkMessage(msg),
+            .message => |msg| self.walkMessage(index, msg),
         };
+    }
+
+    /// Records what a name that no macro binds can mean: its declaration, when
+    /// there is one, and the names before it that the activation is asked for.
+    /// Returns the type of a declared variable, else `dyn`.
+    fn walkName(self: *UncheckedCompiler, index: ast.Index, name: []const u8, absolute: bool) parser.Error!types.TypeRef {
+        const c = &self.checker;
+        const named = resolve.lookupName(parser.Error, c, name, absolute) catch |err| return @errorCast(err);
+        if (named) |found| {
+            try c.record(index, found.entry);
+            return if (found.entry.found == .variable) found.type else c.env.types.builtins.dyn_type;
+        }
+        try c.record(index, .{ .tries = std.math.maxInt(u32), .open = c.env.prefixes(name, absolute), .found = .none });
+        return c.env.types.builtins.dyn_type;
     }
 
     /// The result type of the overload that the operator rule recorded, else
@@ -340,20 +388,19 @@ const UncheckedCompiler = struct {
         return check_overload.overloadResult(&self.checker, ref);
     }
 
-    fn walkMessage(self: *UncheckedCompiler, msg: ast.MessageInit) parser.Error!types.TypeRef {
+    fn walkMessage(self: *UncheckedCompiler, index: ast.Index, msg: ast.MessageInit) parser.Error!types.TypeRef {
         const c = &self.checker;
         for (0..msg.fields.len) |i| _ = try self.walk(c.ast.field_inits.items[msg.fields.start + i].value);
         var storage: std.ArrayListUnmanaged(u8) = .empty;
         defer storage.deinit(c.allocator);
         var small: [256]u8 = undefined;
         const name = try resolve.joinNameRefInto(parser.Error, c, msg.name, &storage, small[0..]);
-        if (try c.env.lookupMessageScoped(c.allocator, name, msg.name.absolute)) |resolved| {
-            return c.env.types.messageOf(resolved.name);
-        }
-        return c.env.types.builtins.dyn_type;
+        const desc = try c.env.lookupMessageScoped(c.allocator, name, msg.name.absolute) orelse return c.env.types.builtins.dyn_type;
+        try c.record(index, .{ .found = .{ .type_name = desc.name } });
+        return c.env.types.messageOf(desc.name);
     }
 
-    fn walkIdent(self: *UncheckedCompiler, name_ref: ast.NameRef) parser.Error!types.TypeRef {
+    fn walkIdent(self: *UncheckedCompiler, index: ast.Index, name_ref: ast.NameRef) parser.Error!types.TypeRef {
         const c = &self.checker;
         if (!name_ref.absolute and name_ref.segments.len == 1) {
             if (c.scope.lookupName(.{ .ident = c.ast.name_segments.items[name_ref.segments.start] })) |ty| return ty;
@@ -362,8 +409,7 @@ const UncheckedCompiler = struct {
         defer storage.deinit(c.allocator);
         var small: [256]u8 = undefined;
         const name = try resolve.joinNameRefInto(parser.Error, c, name_ref, &storage, small[0..]);
-        const found = try c.env.findVarScoped(c.allocator, name, name_ref.absolute) orelse return c.env.types.builtins.dyn_type;
-        return c.env.types.import(found.types, found.decl);
+        return self.walkName(index, name, name_ref.absolute);
     }
 
     /// Records the macro of the node and walks its arguments, each in the
@@ -600,6 +646,9 @@ const Checker = struct {
     /// What the type value that a call returns denotes, when its declaration
     /// says it.
     call_denotes: std.AutoHashMapUnmanaged(ast.Index, types.Denoted) = .empty,
+    /// What the program keeps of each name, and where each node's is.
+    names: *std.ArrayListUnmanaged(Name),
+    name_of: []u32,
 
     pub const TypeMapping = typing.TypeMapping;
 
@@ -617,7 +666,7 @@ const Checker = struct {
             .literal_bytes => self.env.types.builtins.bytes_type,
             .literal_bool => self.env.types.builtins.bool_type,
             .literal_null => self.env.types.builtins.null_type,
-            .ident => |name_ref| self.checkIdent(name_ref),
+            .ident => |name_ref| self.checkIdent(index, name_ref),
             .unary => |u| self.checkUnary(index, u),
             .binary => |b| self.checkBinary(index, b),
             .conditional => |c| self.checkConditional(c),
@@ -627,7 +676,7 @@ const Checker = struct {
             .select => |select| self.checkSelect(index, select),
             .call => |call| self.checkCall(index, call),
             .receiver_call => |call| self.checkReceiverCall(index, call),
-            .message => |msg| self.checkMessage(msg),
+            .message => |msg| self.checkMessage(index, msg),
         };
         self.node_types[@backingInt(index)] = ty;
         return ty;
@@ -649,12 +698,18 @@ const Checker = struct {
         }
     }
 
-    fn checkIdent(self: *Checker, name_ref: ast.NameRef) Error!types.TypeRef {
+    fn record(self: *Checker, index: ast.Index, name: Name) std.mem.Allocator.Error!void {
+        try self.names.append(self.allocator, name);
+        self.name_of[@backingInt(index)] = @intCast(self.names.items.len);
+    }
+
+    fn checkIdent(self: *Checker, index: ast.Index, name_ref: ast.NameRef) Error!types.TypeRef {
         if (!name_ref.absolute and name_ref.segments.len == 1) {
             const id = self.ast.name_segments.items[name_ref.segments.start];
             if (self.scope.lookupName(.{ .ident = id })) |ty| return ty;
         }
         const named = try self.lookupIdent(name_ref) orelse return Error.UndefinedIdentifier;
+        try self.record(index, named.entry);
         return named.type;
     }
 
@@ -680,8 +735,7 @@ const Checker = struct {
                 return named.denotes;
             },
             .select => |select| {
-                if (select.optional or self.qualifiedExprShadowedByLocal(index)) return null;
-                const named = try resolve.lookupQualifiedExpr(Error, self, index) orelse return null;
+                const named = try self.lookupSelect(index, select) orelse return null;
                 return named.denotes;
             },
             .call, .receiver_call => {
@@ -949,15 +1003,17 @@ const Checker = struct {
     }
 
     fn checkSelect(self: *Checker, index: ast.Index, select: ast.Select) Error!types.TypeRef {
-        if (try self.qualifiedSelectType(index, select)) |resolved| return resolved;
+        if (try self.lookupSelect(index, select)) |named| {
+            try self.record(index, named.entry);
+            return named.type;
+        }
         return self.selectType(try self.check(select.target), select);
     }
 
-    /// The type of a select that names a declaration as a whole.
-    pub fn qualifiedSelectType(self: *Checker, index: ast.Index, select: ast.Select) Error!?types.TypeRef {
+    /// The declaration or type that a select names as a whole.
+    pub fn lookupSelect(self: *Checker, index: ast.Index, select: ast.Select) Error!?resolve.Named {
         if (select.optional or self.qualifiedExprShadowedByLocal(index)) return null;
-        const named = try resolve.lookupQualifiedExpr(Error, self, index) orelse return null;
-        return named.type;
+        return resolve.lookupQualifiedExpr(Error, self, index);
     }
 
     pub fn selectType(self: *Checker, target_ty: types.TypeRef, select: ast.Select) Error!types.TypeRef {
@@ -1215,13 +1271,14 @@ const Checker = struct {
         return check_overload.resolveBinaryOperator(self, index, op, lhs, rhs);
     }
 
-    fn checkMessage(self: *Checker, msg: ast.MessageInit) Error!types.TypeRef {
+    fn checkMessage(self: *Checker, index: ast.Index, msg: ast.MessageInit) Error!types.TypeRef {
         var name_storage: std.ArrayListUnmanaged(u8) = .empty;
         defer name_storage.deinit(self.allocator);
         var name_small: [256]u8 = undefined;
         const name = try self.joinNameRefInto(msg.name, &name_storage, name_small[0..]);
         const found = try self.env.findMessageScoped(self.allocator, name, msg.name.absolute) orelse return Error.UnknownMessageType;
         const desc = found.decl;
+        try self.record(index, .{ .found = .{ .type_name = desc.name } });
 
         for (0..msg.fields.len) |i| {
             const field_init = self.ast.field_inits.items[msg.fields.start + i];

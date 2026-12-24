@@ -12,6 +12,7 @@ const limits = @import("limits.zig");
 const mergeSort = @import("../util/sort.zig").mergeSort;
 const partial = @import("partial.zig");
 const protobuf = @import("../library/protobuf.zig");
+const resolve = @import("../checker/resolve.zig");
 const scope_mod = @import("../compiler/scope.zig");
 const scratch_mod = @import("scratch.zig");
 const static_bool = @import("../compiler/static_bool.zig");
@@ -37,7 +38,7 @@ pub const TrackedResult = scratch_mod.TrackedResult;
 pub const EvalOptions = struct {
     budget: ?u64 = null,
     deadline_ns: ?u64 = null,
-    /// Receives the units that the evaluation spent, rounded up, when it ends,
+    /// Receives the units that the evaluation spent, rounded down, when it ends,
     /// also in an error. It needs no budget.
     cost: ?*u64 = null,
     /// Another thread stores true, and the evaluation ends with
@@ -220,10 +221,10 @@ const Evaluator = struct {
     exhaustive: bool = false,
 
     const CapturedAttribute = struct {
-        absolute: bool,
         root_name: []u8,
         root_expr_id: i64,
         qualifiers: std.ArrayListUnmanaged(partial.Qualifier) = .empty,
+        /// The node of the link of each qualifier.
         qualifier_expr_ids: std.ArrayListUnmanaged(i64) = .empty,
         /// How many of the first qualifiers are plain selects, which can be
         /// part of a dotted variable name.
@@ -242,6 +243,12 @@ const Evaluator = struct {
             try self.qualifier_expr_ids.ensureUnusedCapacity(allocator, 1);
             self.qualifiers.appendAssumeCapacity(owned);
             self.qualifier_expr_ids.appendAssumeCapacity(@backingInt(index));
+        }
+
+        /// The node that spells the root and the first `count` qualifiers.
+        fn nodeAt(self: *const CapturedAttribute, count: usize) ast.Index {
+            const id = if (count == 0) self.root_expr_id else self.qualifier_expr_ids.items[count - 1];
+            return @fromBackingInt(@intCast(id));
         }
 
         fn deinit(self: *CapturedAttribute, allocator: std.mem.Allocator) void {
@@ -351,7 +358,7 @@ const Evaluator = struct {
             .index, .select => self.evalAccess(index, false),
             .call => |call| self.evalCall(index, call.args, null),
             .receiver_call => |call| self.evalCall(index, call.args, call.target),
-            .message => |msg| self.evalMessage(msg),
+            .message => |msg| self.evalMessage(index, msg),
         };
         try self.leaveNode(index, &out);
         return out;
@@ -408,11 +415,7 @@ const Evaluator = struct {
             defer attribute.deinit(self.allocator);
             if (try self.matchUnknown(&attribute, 0)) |unknown| return unknown;
         }
-        var joined_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer joined_storage.deinit(self.allocator);
-        var joined_small: [256]u8 = undefined;
-        const joined = try self.joinNameRefInto(name_ref, &joined_storage, joined_small[0..]);
-        return try self.lookupName(joined, name_ref.absolute) orelse error.UndefinedVariable;
+        return try self.namedValue(index) orelse error.UndefinedVariable;
     }
 
     fn evalUnary(self: *Evaluator, index: ast.Index, unary: ast.Unary) env.EvalError!value.Value {
@@ -637,7 +640,7 @@ const Evaluator = struct {
         };
         // `has` asks about its argument's field, not about a name.
         if (!presence and data == .select) {
-            if (try self.lookupQualifiedValue(node)) |resolved| return resolved;
+            if (try self.namedValue(node)) |resolved| return resolved;
         }
         var link: Link = .{ .node = node };
         defer if (link.operand) |*operand| operand.deinit(self.allocator);
@@ -743,12 +746,24 @@ const Evaluator = struct {
 
     /// Matches the unknown patterns against the attribute of the whole chain,
     /// before the root is evaluated. True when `out` holds the chain's value.
+    /// The index expressions are evaluated here, before the root, only when a
+    /// pattern applies to a name at the root.
     fn matchChain(self: *Evaluator, chain: *Chain, presence: bool, out: *value.Value) env.EvalError!bool {
         const name_ref = self.rootName(chain) orelse return false;
         chain.attribute = try self.rootAttribute(chain.root, name_ref);
-        chain.attribute.?.fields = self.leadingFields(chain, presence);
+        const attribute = &chain.attribute.?;
+        attribute.fields = self.leadingFields(chain, presence);
         const links = chain.links.itemsMut();
         var i = links.len;
+        while (i > links.len - attribute.fields) {
+            i -= 1;
+            _ = try self.addLink(attribute, &links[i]);
+        }
+        if (!self.patternApplies(attribute)) {
+            attribute.deinit(self.allocator);
+            chain.attribute = null;
+            return false;
+        }
         while (i > 0) {
             i -= 1;
             const link = &links[i];
@@ -759,9 +774,34 @@ const Evaluator = struct {
                     return true;
                 }
             }
-            if (!try self.addLink(&chain.attribute.?, link)) return false;
+            if (!try self.addLink(attribute, link)) return false;
         }
-        return self.matchInto(&chain.attribute.?, links.len, out);
+        return self.matchInto(attribute, links.len, out);
+    }
+
+    fn patternApplies(self: *const Evaluator, attribute: *const CapturedAttribute) bool {
+        for (self.activation.unknown_patterns.items) |pattern| {
+            if (self.fieldsUsedBy(attribute, pattern.variable, attribute.fields) != null) return true;
+        }
+        return false;
+    }
+
+    /// How many of the first `count` plain selects belong to `variable`, when
+    /// it is a name that one of their nodes, or the root, can stand for.
+    fn fieldsUsedBy(self: *const Evaluator, attribute: *const CapturedAttribute, variable: []const u8, count: usize) ?usize {
+        for (0..count + 1) |used| {
+            const name = self.program.nameAt(attribute.nodeAt(used)) orelse continue;
+            if (name.found == .variable and std.mem.eql(u8, name.found.variable.name, variable)) return used;
+            if (name.tries == 0) continue;
+            // An unchecked program asks the activation for these names too.
+            if (self.activation.get(variable) == null and self.program.env.findVar(variable) == null) continue;
+            var prefixes = name.open;
+            for (0..name.tries) |_| {
+                const prefix = prefixes.next() orelse break;
+                if (fieldsOfVariable(variable, prefix, attribute.root_name, attribute.qualifiers.items[0..used]) == used) return used;
+            }
+        }
+        return null;
     }
 
     /// Qualifies `attribute` by `link`. False when its index value is no
@@ -806,7 +846,7 @@ const Evaluator = struct {
             }
             // `has` asks about its argument's field, not about a name.
             if (presence and start.* == 0) continue;
-            if (try self.lookupQualifiedValue(node)) |resolved| {
+            if (try self.namedValue(node)) |resolved| {
                 out.* = resolved;
                 if (start.* != 0) try self.leaveNode(node, out);
                 return true;
@@ -1317,12 +1357,9 @@ const Evaluator = struct {
         return .{ .list = out };
     }
 
-    fn evalMessage(self: *Evaluator, msg: ast.MessageInit) env.EvalError!value.Value {
-        var joined_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer joined_storage.deinit(self.allocator);
-        var joined_small: [256]u8 = undefined;
-        const joined = try self.joinNameRefInto(msg.name, &joined_storage, joined_small[0..]);
-        const found = try self.program.env.findMessageScoped(self.allocator, joined, msg.name.absolute) orelse return value.RuntimeError.NoSuchField;
+    fn evalMessage(self: *Evaluator, index: ast.Index, msg: ast.MessageInit) env.EvalError!value.Value {
+        const name = self.program.nameAt(index) orelse return value.RuntimeError.NoSuchField;
+        const found = self.program.env.findMessage(name.found.type_name) orelse return value.RuntimeError.NoSuchField;
         const desc = found.decl;
         var inits: std.ArrayListUnmanaged(protobuf.MessageFieldInit) = .empty;
         var unknowns: ?partial.UnknownCollector = null;
@@ -1352,13 +1389,10 @@ const Evaluator = struct {
                 .value = out_value,
             });
         }
-        var out = try protobuf.buildMessageLiteral(self.allocator, self.program.env, desc, inits.items);
-        errdefer out.deinit(self.allocator);
-        if (try finishUnknown(self.allocator, &unknowns)) |unknown| {
-            out.deinit(self.allocator);
-            return unknown;
-        }
-        return out;
+        // Before the message is built: what is left of the fields need not
+        // make one.
+        if (try finishUnknown(self.allocator, &unknowns)) |unknown| return unknown;
+        return protobuf.buildMessageLiteral(self.allocator, self.program.env, desc, inits.items);
     }
 
     /// Evaluates a list, map or message element. Null is an absent optional
@@ -1507,59 +1541,40 @@ const Evaluator = struct {
         return self.cloneValue(bound orelse return value.RuntimeError.NoMatchingOverload);
     }
 
-    /// The value of the dotted name that `node` spells with its plain selects.
-    /// Null when it is no such name, a macro binds its root, or nothing has
-    /// the name.
-    fn lookupQualifiedValue(self: *Evaluator, node: ast.Index) env.EvalError!?value.Value {
-        var root = node;
-        while (self.program.ast.node(root).data == .select) {
-            const select = self.program.ast.node(root).data.select;
-            if (select.optional) return null;
-            root = select.target;
+    /// The value of what the node names: null when it names nothing, or only
+    /// what the activation does not hold.
+    inline fn namedValue(self: *Evaluator, node: ast.Index) env.EvalError!?value.Value {
+        const name = self.program.nameAt(node) orelse return null;
+        if (name.tries != 0) {
+            if (try self.openValue(node, name)) |found| return found;
         }
-        switch (self.program.ast.node(root).data) {
-            .ident => |name_ref| if (self.isLocalName(name_ref)) return null,
-            else => return null,
-        }
+        return switch (name.found) {
+            .none => null,
+            .variable => |variable| blk: {
+                const held = self.activation.get(variable.name) orelse return error.UndefinedVariable;
+                // The rewrites of `&&` and `||` rely on it.
+                if (variable.bool and held != .bool and held != .unknown) return value.RuntimeError.TypeMismatch;
+                break :blk try self.cloneValue(held);
+            },
+            .constant => |ref| try self.cloneValue(self.program.env.constantAt(ref).value),
+            .type_name => |type_name| try value.typeNameValue(self.allocator, type_name),
+        };
+    }
+
+    /// The activation's value for the names that an unchecked program asks
+    /// for before what it found.
+    fn openValue(self: *Evaluator, node: ast.Index, name: *const compiler_program.Name) env.EvalError!?value.Value {
         var buffer: std.ArrayListUnmanaged(u8) = .empty;
         defer buffer.deinit(self.allocator);
         var absolute = false;
         _ = try static_bool.appendQualifiedName(self.allocator, &self.program.ast, node, &buffer, &absolute);
-        return self.lookupName(buffer.items, absolute);
-    }
-
-    /// The value of a name that no macro binds: a variable, a constant or a
-    /// type. A message type has the full name of the message that `name`
-    /// finds, so that the value does not depend on the container.
-    inline fn lookupName(self: *Evaluator, name: []const u8, absolute: bool) env.EvalError!?value.Value {
-        if (try self.lookupActivationScoped(name, absolute)) |found| {
-            return try self.cloneValue(found);
+        var names: env.Candidates = .{ .prefixes = name.open, .name = buffer.items };
+        defer names.deinit(self.allocator);
+        for (0..name.tries) |_| {
+            const full = try names.next(self.allocator) orelse break;
+            if (self.activation.get(full)) |held| return try self.cloneValue(held);
         }
-        if (try self.program.env.lookupConstScoped(self.allocator, name, absolute)) |constant| {
-            return try self.cloneValue(constant.value);
-        }
-        if (types.isBuiltinTypeDenotation(name) and self.program.env.standsForItself(name, absolute)) {
-            return try value.typeNameValue(self.allocator, name);
-        }
-        const message = try self.program.env.lookupMessageScoped(self.allocator, name, absolute) orelse return null;
-        return try value.typeNameValue(self.allocator, message.name);
-    }
-
-    fn joinNameRefInto(
-        self: *Evaluator,
-        name_ref: ast.NameRef,
-        dynamic: *std.ArrayListUnmanaged(u8),
-        fixed: []u8,
-    ) env.EvalError![]const u8 {
-        const needed = joinedNameRefLen(&self.program.ast, name_ref);
-        const out = if (needed <= fixed.len)
-            fixed[0..needed]
-        else blk: {
-            try dynamic.resize(self.allocator, needed);
-            break :blk dynamic.items[0..needed];
-        };
-        writeJoinedNameRef(&self.program.ast, name_ref, out);
-        return out;
+        return null;
     }
 
     /// Whether an enclosing macro binds the name.
@@ -1568,75 +1583,44 @@ const Evaluator = struct {
         return self.scope.binds(self.program.ast.name_segments.items[name_ref.segments.start]);
     }
 
-    fn lookupActivationScoped(self: *Evaluator, name: []const u8, absolute: bool) env.EvalError!?value.Value {
-        var names = self.program.env.candidates(name, absolute);
-        defer names.deinit(self.allocator);
-        while (try names.next(self.allocator)) |candidate| {
-            if (self.activation.get(candidate)) |resolved| return resolved;
-        }
-        return null;
-    }
-
     /// The attribute of a root name, before any qualifier.
     fn rootAttribute(self: *Evaluator, index: ast.Index, name_ref: ast.NameRef) env.EvalError!CapturedAttribute {
-        const root_name = try self.allocator.alloc(u8, joinedNameRefLen(&self.program.ast, name_ref));
-        writeJoinedNameRef(&self.program.ast, name_ref, root_name);
+        const root_name = try self.allocator.alloc(u8, resolve.joinedNameRefLen(&self.program.ast, name_ref));
+        resolve.writeJoinedNameRef(&self.program.ast, name_ref, root_name);
         return .{
-            .absolute = name_ref.absolute,
             .root_name = root_name,
             .root_expr_id = @backingInt(index),
         };
     }
 
     /// The unknown that the patterns make of the first `len` qualifiers of
-    /// `attribute`, if any. The variable of a pattern is the root name, under
-    /// one of its prefixes, and the fields of leading selects.
+    /// `attribute`, if any. The variable of a pattern is a name that the root
+    /// and the fields of leading selects stand for.
     fn matchUnknown(self: *Evaluator, attribute: *const CapturedAttribute, len: usize) env.EvalError!?value.Value {
         var unknowns: partial.UnknownSet = .{};
         errdefer unknowns.deinit(self.allocator);
+        const fields = attribute.qualifiers.items[0..@min(attribute.fields, len)];
         var matched = false;
         // The set keeps the order of the causes: those of the name as it is
         // written come first.
         for ([_]bool{ true, false }) |as_written| {
-            var prefixes = self.program.env.prefixes(attribute.root_name, attribute.absolute);
-            while (prefixes.next()) |prefix| {
-                if ((prefix.len == 0) != as_written) continue;
-                if (try self.collectUnknownMatches(&unknowns, attribute, len, prefix)) matched = true;
+            for (self.activation.unknown_patterns.items) |pattern| {
+                if ((fieldsOfVariable(pattern.variable, "", attribute.root_name, fields) != null) != as_written) continue;
+                const used = self.fieldsUsedBy(attribute, pattern.variable, fields.len) orelse continue;
+                const rest = attribute.qualifiers.items[used..len];
+                const shared = sharedQualifierCount(rest, pattern.qualifiers.items) orelse continue;
+
+                var trail = try partial.AttributeTrail.init(self.allocator, pattern.variable);
+                errdefer trail.deinit(self.allocator);
+                for (rest[0..shared]) |qualifier| {
+                    try trail.append(self.allocator, qualifier);
+                }
+                try unknowns.add(self.allocator, @backingInt(attribute.nodeAt(used + shared)), trail);
+                matched = true;
             }
         }
         // Without a match the set holds nothing.
         return if (matched) value.unknownFromSet(unknowns) else null;
-    }
-
-    fn collectUnknownMatches(
-        self: *Evaluator,
-        unknowns: *partial.UnknownSet,
-        attribute: *const CapturedAttribute,
-        len: usize,
-        prefix: []const u8,
-    ) env.EvalError!bool {
-        var matched = false;
-        for (self.activation.unknown_patterns.items) |pattern| {
-            const fields = attribute.qualifiers.items[0..@min(attribute.fields, len)];
-            const used = fieldsOfVariable(pattern.variable, prefix, attribute.root_name, fields) orelse continue;
-            const rest = attribute.qualifiers.items[used..len];
-            const shared = sharedQualifierCount(rest, pattern.qualifiers.items) orelse continue;
-            if (self.activation.get(pattern.variable) == null and self.program.env.findVar(pattern.variable) == null) continue;
-
-            var trail = try partial.AttributeTrail.init(self.allocator, pattern.variable);
-            errdefer trail.deinit(self.allocator);
-            for (rest[0..shared]) |qualifier| {
-                try trail.append(self.allocator, qualifier);
-            }
-
-            const expr_id = if (used + shared == 0)
-                attribute.root_expr_id
-            else
-                attribute.qualifier_expr_ids.items[used + shared - 1];
-            try unknowns.add(self.allocator, expr_id, trail);
-            matched = true;
-        }
-        return matched;
     }
 
     /// What an operand of `&&`, `||` or a predicate gives. CEL lets these
@@ -1823,31 +1807,6 @@ fn finishUnknown(allocator: std.mem.Allocator, unknowns: *?partial.UnknownCollec
 fn takeValue(slot: *?value.Value) ?value.Value {
     defer slot.* = null;
     return slot.*;
-}
-
-fn joinedNameRefLen(tree: *const ast.Ast, name_ref: ast.NameRef) usize {
-    var total: usize = 0;
-    for (0..name_ref.segments.len) |i| {
-        if (i > 0) total += 1;
-        const id = tree.name_segments.items[name_ref.segments.start + i];
-        total += tree.strings.get(id).len;
-    }
-    return total;
-}
-
-fn writeJoinedNameRef(tree: *const ast.Ast, name_ref: ast.NameRef, out: []u8) void {
-    var cursor: usize = 0;
-    for (0..name_ref.segments.len) |i| {
-        if (i > 0) {
-            out[cursor] = '.';
-            cursor += 1;
-        }
-        const id = tree.name_segments.items[name_ref.segments.start + i];
-        const segment = tree.strings.get(id);
-        @memcpy(out[cursor .. cursor + segment.len], segment);
-        cursor += segment.len;
-    }
-    std.debug.assert(cursor == out.len);
 }
 
 fn compareValues(lhs: value.Value, rhs: value.Value, op: std.math.CompareOperator) value.RuntimeError!bool {
@@ -3657,11 +3616,10 @@ test "each link of an index chain is a node of the evaluation" {
         hooks = .{ .replaced = replacing.ast.node(replacing.ast.root.?).data.index.target };
         result = try evalWithOptions(allocator, &replacing, &activation, .{ .decorators = &decorators });
         try std.testing.expectEqual(9, result.int);
-        // The outer node, the replaced link and the index of the outer one. To
-        // match patterns, the index of the replaced link is evaluated as well.
-        const nodes: usize = if (patterns) 4 else 3;
-        try std.testing.expectEqual(nodes, hooks.entered);
-        try std.testing.expectEqual(nodes, hooks.left);
+        // The outer node, the replaced link and the index of the outer one. No
+        // pattern is about `m`, so nothing else is read before the root.
+        try std.testing.expectEqual(3, hooks.entered);
+        try std.testing.expectEqual(3, hooks.left);
     }
 
     // The evaluation stops at the first unknown, also when a later index
@@ -3716,8 +3674,6 @@ test "a chain over an unknown root gives an error of its indexes before the root
         .{ .source = "m[i][1/0]", .err = null },
         // The indexes of a named root are evaluated to match the patterns.
         .{ .source = "m['a'][1/0]", .err = value.RuntimeError.DivisionByZero },
-        // The select is matched as `a` with a field before it is a name.
-        .{ .source = "a.b", .err = null },
     }) |case| {
         errdefer std.debug.print("expression: {s}\n", .{case.source});
         var program = try checker.compile(allocator, &environment, case.source);
@@ -3730,6 +3686,12 @@ test "a chain over an unknown root gives an error of its indexes before the root
         defer result.deinit(allocator);
         try std.testing.expect(result == .unknown);
     }
+
+    // `a.b` is the variable of that name, so a pattern on `a` is not about it.
+    var program = try checker.compile(allocator, &environment, "a.b");
+    defer program.deinit();
+    const result = try eval(allocator, &program, &activation);
+    try std.testing.expectEqual(1, result.int);
 }
 
 test "partial evaluation frees an index target on every exit" {
@@ -3740,6 +3702,8 @@ test "partial evaluation frees an index target on every exit" {
     try environment.addVarTyped("x", b.dyn_type);
     var activation = try testActivation();
     defer activation.deinit();
+    var items = [_]value.Value{.{ .int = 1 }};
+    try activation.put("l", .{ .list = .fromOwnedSlice(&items) });
 
     const Want = union(enum) { unknown, err: env.EvalError };
     const cases = [_]struct { expr: []const u8, want: Want }{
@@ -3756,12 +3720,7 @@ test "partial evaluation frees an index target on every exit" {
                 defer result.deinit(std.testing.allocator);
                 try std.testing.expect(result == .unknown);
             },
-            // `l` has no value, so the access itself fails first without one.
-            .err => |err| {
-                var items = [_]value.Value{.{ .int = 1 }};
-                try activation.put("l", .{ .list = .fromOwnedSlice(&items) });
-                try std.testing.expectError(err, eval(std.testing.allocator, &program, &activation));
-            },
+            .err => |err| try std.testing.expectError(err, eval(std.testing.allocator, &program, &activation)),
         }
     }
 }
@@ -4805,4 +4764,8 @@ test "an unknown pattern applies to a dotted variable" {
             }
         }
     }
+}
+
+test {
+    _ = @import("../meaning_test.zig");
 }

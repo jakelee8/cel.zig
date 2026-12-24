@@ -16,6 +16,9 @@ pub const Bindings = struct {
     /// Identifiers that an enclosing macro binds, and the arguments that
     /// name a binding.
     bound: std.DynamicBitSetUnmanaged = .{},
+    /// Identifiers that a comprehension binds: it gives them values only,
+    /// where `cel.bind` can give an error.
+    values: std.DynamicBitSetUnmanaged = .{},
     /// Nodes that read a name from outside their own subtree: a binding of
     /// an enclosing macro or, with `variables`, a declared variable.
     open: std.DynamicBitSetUnmanaged = .{},
@@ -27,9 +30,9 @@ pub const Bindings = struct {
         errdefer self.deinit(allocator);
         self.bound = try .initEmpty(allocator, program.ast.nodes.items.len);
         self.open = try .initEmpty(allocator, program.ast.nodes.items.len);
+        self.values = try .initEmpty(allocator, program.ast.nodes.items.len);
         var walk: Walk = .{ .allocator = allocator, .program = program, .out = &self, .variables = variables };
         defer walk.scope.deinit(allocator);
-        defer walk.qualified.deinit(allocator);
         if (program.ast.root) |root| _ = try walk.node(root);
         return self;
     }
@@ -37,6 +40,7 @@ pub const Bindings = struct {
     pub fn deinit(self: *Bindings, allocator: std.mem.Allocator) void {
         self.bound.deinit(allocator);
         self.open.deinit(allocator);
+        self.values.deinit(allocator);
     }
 
     pub fn binds(self: *const Bindings, index: ast.Index) bool {
@@ -52,6 +56,7 @@ pub const Bindings = struct {
     pub fn copy(self: *Bindings, index: ast.Index, source: ast.Index) void {
         self.bound.setValue(@backingInt(index), self.binds(source));
         self.open.setValue(@backingInt(index), !self.isClosed(source));
+        self.values.setValue(@backingInt(index), self.values.isSet(@backingInt(source)));
     }
 };
 
@@ -65,9 +70,10 @@ const Walk = struct {
     program: *const Program,
     out: *Bindings,
     variables: bool,
-    /// The position of each binding.
-    scope: scope_mod.Scope(usize) = .{},
-    qualified: std.ArrayListUnmanaged(u8) = .empty,
+    /// Each binding.
+    scope: scope_mod.Scope(Binding) = .{},
+
+    const Binding = struct { at: usize, value: bool };
 
     fn position(self: *const Walk) usize {
         return self.scope.names.items.len + self.scope.frames.items.len;
@@ -113,7 +119,7 @@ const Walk = struct {
             },
             .call => |call| try self.invocation(index, null, call.args),
             .receiver_call => |call| try self.invocation(index, call.target, call.args),
-            .select => |select| @min(try self.qualifiedName(index), try self.node(select.target)),
+            .select => |select| @min(self.variable(index), try self.node(select.target)),
             .index => |access| @min(try self.node(access.target), try self.node(access.index)),
         };
         if (lowest <= depth) self.out.open.set(@backingInt(index));
@@ -122,26 +128,22 @@ const Walk = struct {
 
     fn ident(self: *Walk, index: ast.Index, name_ref: ast.NameRef) std.mem.Allocator.Error!usize {
         const tree = &self.program.ast;
-        if (name_ref.segments.len != 1) return none;
-        const id = tree.name_segments.items[name_ref.segments.start];
-        if (!name_ref.absolute) {
-            if (self.scope.lookupName(.{ .ident = id })) |at| {
+        if (name_ref.segments.len == 1 and !name_ref.absolute) {
+            const id = tree.name_segments.items[name_ref.segments.start];
+            if (self.scope.lookupName(.{ .ident = id })) |binding| {
                 self.out.bound.set(@backingInt(index));
-                return at + 1;
+                if (binding.value) self.out.values.set(@backingInt(index));
+                return binding.at + 1;
             }
         }
-        if (self.variables and try self.program.env.findVarScoped(self.allocator, tree.strings.get(id), name_ref.absolute) != null) return 0;
-        return none;
+        return self.variable(index);
     }
 
-    /// A chain of selects can name one variable, such as `a.b`.
-    fn qualifiedName(self: *Walk, index: ast.Index) std.mem.Allocator.Error!usize {
+    /// 0 when the node reads a declared variable, such as `a.b`.
+    fn variable(self: *const Walk, index: ast.Index) usize {
         if (!self.variables) return none;
-        self.qualified.clearRetainingCapacity();
-        var absolute = false;
-        if (!try appendQualifiedName(self.allocator, &self.program.ast, index, &self.qualified, &absolute)) return none;
-        if (try self.program.env.findVarScoped(self.allocator, self.qualified.items, absolute) != null) return 0;
-        return none;
+        const name = self.program.nameAt(index) orelse return none;
+        return if (name.found == .variable) 0 else none;
     }
 
     fn invocation(self: *Walk, index: ast.Index, target: ?ast.Index, range: ast.Range) std.mem.Allocator.Error!usize {
@@ -168,7 +170,7 @@ const Walk = struct {
         for (args[0..shape.binders]) |arg| {
             self.out.bound.set(@backingInt(arg));
             const ref = scope_mod.bindingRefOf(tree, arg) orelse continue;
-            try self.scope.pushName(self.allocator, ref, self.position());
+            try self.scope.pushName(self.allocator, ref, .{ .at = self.position(), .value = macro != .bind });
             bound += 1;
         }
         return @min(low, try self.each(args[shape.body..]));
@@ -176,8 +178,8 @@ const Walk = struct {
 
     /// The lowest position that a read of a binding at `at` reaches. A read
     /// that finds nothing fails wherever it is evaluated.
-    fn readAt(at: ?usize) usize {
-        return if (at) |found| found + 1 else none;
+    fn readAt(binding: ?Binding) usize {
+        return if (binding) |found| found.at + 1 else none;
     }
 
     fn each(self: *Walk, args: []const ast.Index) std.mem.Allocator.Error!usize {
@@ -200,7 +202,7 @@ const Walk = struct {
         var low: usize = none;
         for (tree.list_items.items[slots.start..][0..slots.len]) |item| {
             low = @min(low, try self.node(item.value));
-            try self.scope.appendSlot(self.allocator, at);
+            try self.scope.appendSlot(self.allocator, .{ .at = at, .value = false });
         }
         return @min(low, try self.node(args[1]));
     }
@@ -284,11 +286,10 @@ pub fn literalHasType(spec: types.TypeSpec, known: value.Value) bool {
 /// Whether evaluating the node gives no error, so that a rewrite may leave it
 /// out. False when the tree does not show it.
 pub fn cannotFail(
-    allocator: std.mem.Allocator,
     program: *const Program,
     bindings: *const Bindings,
     index: ast.Index,
-) std.mem.Allocator.Error!bool {
+) bool {
     return switch (program.ast.node(index).data) {
         .literal_int,
         .literal_uint,
@@ -298,12 +299,7 @@ pub fn cannotFail(
         .literal_bool,
         .literal_null,
         => true,
-        .ident => |name_ref| {
-            if (bindings.binds(index)) return true;
-            if (name_ref.segments.len != 1) return false;
-            const id = program.ast.name_segments.items[name_ref.segments.start];
-            return try program.env.findVarScoped(allocator, program.ast.strings.get(id), name_ref.absolute) != null;
-        },
+        .ident => bindings.values.isSet(@backingInt(index)),
         else => false,
     };
 }
@@ -316,12 +312,7 @@ pub fn cannotFail(
 /// it: a generic result such as
 /// `optional.ofNonZeroValue(false).orValue(claim)` has the type bool and can
 /// give the string that a `dyn` claim holds.
-pub fn isStaticBool(
-    allocator: std.mem.Allocator,
-    program: *const Program,
-    bindings: *const Bindings,
-    index: ast.Index,
-) std.mem.Allocator.Error!bool {
+pub fn isStaticBool(program: *const Program, index: ast.Index) bool {
     const environment = program.env;
     const bool_type = environment.types.builtins.bool_type;
     const node = program.ast.node(index);
@@ -338,8 +329,7 @@ pub fn isStaticBool(
                 .add, .subtract, .multiply, .divide, .remainder => false,
             };
         },
-        .conditional => |c| return try isStaticBool(allocator, program, bindings, c.then_expr) and
-            try isStaticBool(allocator, program, bindings, c.else_expr),
+        .conditional => |c| return isStaticBool(program, c.then_expr) and isStaticBool(program, c.else_expr),
         .call, .receiver_call => return switch (program.call_resolution.items[@backingInt(index)]) {
             .macro => |macro| switch (macro) {
                 .has, .all, .exists, .exists_one => true,
@@ -348,12 +338,10 @@ pub fn isStaticBool(
             .custom => |resolved| environment.overloadAt(resolved.ref).result == bool_type,
             else => false,
         },
-        .ident => |name_ref| {
-            if (name_ref.segments.len != 1 or bindings.binds(index)) return false;
-            const id = program.ast.name_segments.items[name_ref.segments.start];
-            const found = try environment.findVarScoped(allocator, program.ast.strings.get(id), name_ref.absolute);
-            // A built-in type has one number in every table.
-            return found != null and found.?.decl == bool_type;
+        .ident => {
+            const name = program.nameAt(index) orelse return false;
+            // An evaluation gives a declared bool nothing else.
+            return name.tries == 0 and name.found == .variable and name.found.variable.bool;
         },
         else => return false,
     }

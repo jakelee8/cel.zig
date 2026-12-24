@@ -175,7 +175,7 @@ fn overrideNode(
                 }
             },
             .in_set => if (ctx.program.operator_resolution.items[@backingInt(index)] == null and knownEmptyList(ctx.state, binary.right) and
-                try static_bool.cannotFail(writer.allocator, ctx.program, ctx.bindings, binary.left))
+                static_bool.cannotFail(ctx.program, ctx.bindings, binary.left))
             {
                 try writer.buffer.appendSlice(writer.allocator, "false");
                 return true;
@@ -214,7 +214,7 @@ fn writeAlone(
     pos: unparse_mod.Position,
 ) std.mem.Allocator.Error!bool {
     if (pos == .target and static_bool.isName(writer.tree, operand)) return false;
-    if (!try static_bool.isStaticBool(writer.allocator, ctx.program, ctx.bindings, operand)) return false;
+    if (!static_bool.isStaticBool(ctx.program, operand)) return false;
     try writer.writeNode(operand, parent_prec, pos);
     return true;
 }

@@ -54,6 +54,34 @@ pub const BindingRef = union(enum) {
     iter_var: IterVar,
 };
 
+/// What the compile found that a name means: of an identifier, of a chain of
+/// selects that spells a name, or of a message literal. Nothing looks a name up
+/// again, so no later declaration changes it.
+pub const Name = struct {
+    /// How many full names the activation is asked for before `found`: each
+    /// that comes before the declaration in the order of the prefixes, or each
+    /// when nothing declares the name. A checked program asks for none.
+    tries: u32 = 0,
+    /// The prefixes of those names.
+    open: env.Prefixes = .{ .at = null },
+    found: union(enum) {
+        none,
+        variable: Variable,
+        /// Read with `Env.constantAt`.
+        constant: env.ResolutionRef,
+        /// A built-in type or a message, by its full name.
+        type_name: []const u8,
+    },
+
+    pub const Variable = struct {
+        /// The full name, which the environment holds.
+        name: []const u8,
+        /// Declared `bool`: the activation must give it a bool.
+        bool: bool,
+        uint: bool,
+    };
+};
+
 pub const CallResolution = union(enum) {
     none,
     macro: MacroCall,
@@ -80,6 +108,12 @@ pub const Program = struct {
     call_resolution: std.ArrayListUnmanaged(CallResolution) = .empty,
     operator_resolution: std.ArrayListUnmanaged(?env.ResolutionRef) = .empty,
     result_type: types.TypeRef,
+    /// The entries of `names`, one for each node that names something.
+    names: std.ArrayListUnmanaged(Name) = .empty,
+    /// For each node one more than its place in `names`, 0 for none.
+    name_of: []u32 = &.{},
+    /// The container of the compile.
+    container: []u8 = &.{},
     /// Read through `resultDenotes`.
     result_denotes: ?types.Denoted = null,
     /// The nodes whose denotation a match with a `type(T)` parameter read. No
@@ -115,12 +149,21 @@ pub const Program = struct {
     }
 
     /// The text of a type of a node, which the caller owns.
+    /// What the name at `index` means, when the node is one.
+    pub fn nameAt(self: *const Program, index: ast.Index) ?*const Name {
+        const at = self.name_of[@backingInt(index)];
+        return if (at == 0) null else &self.names.items[at - 1];
+    }
+
     pub fn formatType(self: *const Program, allocator: std.mem.Allocator, ref: types.TypeRef) std.mem.Allocator.Error![]u8 {
         return formatTypeRef(allocator, if (self.type_overlay) |*overlay| overlay else self.env.types, ref);
     }
 
     pub fn deinit(self: *Program) void {
         self.analysis_allocator.free(self.node_types);
+        self.analysis_allocator.free(self.name_of);
+        self.analysis_allocator.free(self.container);
+        self.names.deinit(self.analysis_allocator);
         self.type_arguments.deinit(self.analysis_allocator);
         if (self.type_overlay) |*overlay| overlay.deinit();
         for (self.prepared.items) |maybe| {
@@ -187,22 +230,61 @@ pub const Program = struct {
             var activation = activation_mod.Activation.init(allocator);
             defer activation.deinit();
             inline for (struct_info.field_names, struct_info.field_types) |name, FType| {
-                const val = @field(context, name);
-                try self.putFieldValue(&activation, name, FType, val);
+                try self.putField(&activation, name, FType, @field(context, name));
             }
             return eval_mod.evalWithOptions(allocator, self, &activation, options);
         }
     }
 
-    fn putFieldValue(
+    /// Gives a field of a struct context to each variable that the program
+    /// reads and that the name of the field can mean, under the prefixes of the
+    /// compile, and to the name as it is written.
+    fn putField(
         self: *const Program,
         activation: *activation_mod.Activation,
+        field: []const u8,
+        comptime T: type,
+        val: T,
+    ) !void {
+        var given = false;
+        var as_written = false;
+        for (self.names.items) |*name| {
+            const variable = switch (name.found) {
+                .variable => |variable| variable,
+                else => continue,
+            };
+            if (!self.canMean(field, variable.name)) continue;
+            try putFieldValue(activation, variable.name, variable.uint, T, val);
+            given = true;
+            as_written = as_written or variable.name.len == field.len;
+        }
+        if (as_written) return;
+        putFieldValue(activation, field, false, T, val) catch |err| {
+            // A value that only a `uint` variable holds is nothing to the plain name.
+            if (err != error.Overflow or !given) return err;
+        };
+    }
+
+    /// Whether `full` is `name` under a prefix of the compile's container.
+    fn canMean(self: *const Program, name: []const u8, full: []const u8) bool {
+        if (!std.mem.endsWith(u8, full, name)) return false;
+        if (full.len == name.len) return true;
+        const head = full[0 .. full.len - name.len];
+        if (head[head.len - 1] != '.') return false;
+        const prefix = head[0 .. head.len - 1];
+        return std.mem.startsWith(u8, self.container, prefix) and
+            (self.container.len == prefix.len or self.container[prefix.len] == '.');
+    }
+
+    fn putFieldValue(
+        activation: *activation_mod.Activation,
         name: []const u8,
+        uint: bool,
         comptime T: type,
         val: T,
     ) !void {
         switch (@typeInfo(T)) {
-            .int, .comptime_int => try activation.put(name, try self.integerValue(name, val)),
+            .int, .comptime_int => try activation.put(name, try integerValue(uint, val)),
             .float, .comptime_float => try activation.put(name, .{ .double = @floatCast(val) }),
             .bool => try activation.put(name, .{ .bool = val }),
             .pointer => |ptr_info| {
@@ -219,10 +301,10 @@ pub const Program = struct {
                     @compileError("unsupported field type for CEL context: " ++ @typeName(T));
                 }
             },
-            .@"enum" => try activation.put(name, try self.integerValue(name, @backingInt(val))),
+            .@"enum" => try activation.put(name, try integerValue(uint, @backingInt(val))),
             .optional => {
                 if (val) |v| {
-                    try self.putFieldValue(activation, name, @TypeOf(v), v);
+                    try putFieldValue(activation, name, uint, @TypeOf(v), v);
                 } else {
                     try activation.put(name, .null);
                 }
@@ -233,21 +315,12 @@ pub const Program = struct {
 
     /// An unsigned host integer is a `uint` when the variable is declared as
     /// one, and an `int` otherwise. A value that does not fit is an error.
-    fn integerValue(self: *const Program, name: []const u8, val: anytype) value.RuntimeError!value.Value {
+    fn integerValue(uint: bool, val: anytype) value.RuntimeError!value.Value {
         const info = @typeInfo(@TypeOf(val));
-        if (info == .int and info.int.signedness == .unsigned and self.declaresUint(name)) {
+        if (info == .int and info.int.signedness == .unsigned and uint) {
             return .{ .uint = std.math.cast(u64, val) orelse return value.RuntimeError.Overflow };
         }
         return .{ .int = std.math.cast(i64, val) orelse return value.RuntimeError.Overflow };
-    }
-
-    fn declaresUint(self: *const Program, name: []const u8) bool {
-        const found = self.env.findVar(name) orelse return false;
-        const uint_type = self.env.types.builtins.uint_type;
-        return switch (found.types.spec(found.decl)) {
-            .wrapper => |inner| inner == uint_type,
-            else => found.decl == uint_type,
-        };
     }
 };
 

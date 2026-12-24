@@ -77,6 +77,7 @@ fn replaceWithLiteral(program: *Program, index: ast.Index, data: ast.Data) void 
     program.ast.nodes.items[i].data = data;
     program.call_resolution.items[i] = .none;
     program.operator_resolution.items[i] = null;
+    program.name_of[i] = 0;
     destroyPrepared(program, i);
 }
 
@@ -90,6 +91,7 @@ fn replaceWithNode(program: *Program, bindings: *static_bool.Bindings, index: as
     program.call_resolution.items[i] = program.call_resolution.items[from];
     program.operator_resolution.items[i] = program.operator_resolution.items[from];
     program.node_types[i] = program.node_types[from];
+    program.name_of[i] = program.name_of[from];
     destroyPrepared(program, i);
     if (from < program.prepared.items.len) {
         // Owned, so it moves.
@@ -154,7 +156,6 @@ fn foldNode(
     place: Place,
     changed: *bool,
 ) anyerror!bool {
-    const allocator = meter.child;
     const node = program.ast.node(index);
     switch (node.data) {
         .literal_int,
@@ -166,18 +167,12 @@ fn foldNode(
         .literal_null,
         => return true,
 
-        .ident => |name_ref| {
-            // Inline environment constants: if the ident resolves to a
-            // compile-time constant in the Env, replace it with the value.
-            // The checker takes a macro binding first, then a variable of any
-            // container scope, and then a constant.
-            if (name_ref.segments.len == 1 and !name_ref.absolute and !bindings.binds(index) and
-                !program.type_arguments.contains(index))
-            {
-                const id = program.ast.name_segments.items[name_ref.segments.start];
-                const name = program.ast.strings.get(id);
-                if (try program.env.findVarScoped(allocator, name, false) != null) return false;
-                if (try program.env.lookupConstScoped(allocator, name, false)) |constant| {
+        .ident => {
+            // Inline environment constants. A name that the activation is
+            // asked for first is none.
+            if (program.nameAt(index)) |name| {
+                if (name.tries == 0 and name.found == .constant and !program.type_arguments.contains(index)) {
+                    const constant = program.env.constantAt(name.found.constant);
                     if (!static_bool.literalHasType(program.typeSpec(program.nodeType(index)), constant.value)) return false;
                     if (try valueToData(&program.ast, constant.value)) |data| {
                         replaceWithLiteral(program, index, data);
@@ -209,7 +204,7 @@ fn foldNode(
             // `x in []` is false for every x, so only an x that can fail
             // keeps the operator.
             if (b.op == .in_set and program.operator_resolution.items[@backingInt(index)] == null and
-                isEmptyAggregate(program, b.right) and try static_bool.cannotFail(allocator, program, bindings, b.left))
+                isEmptyAggregate(program, b.right) and static_bool.cannotFail(program, bindings, b.left))
             {
                 replaceWithLiteral(program, index, .{ .literal_bool = false });
                 changed.* = true;
@@ -218,7 +213,7 @@ fn foldNode(
 
             // Partial folding for logical operators.
             if (b.op == .logical_and or b.op == .logical_or) {
-                return tryFoldLogical(allocator, program, bindings, index, b, place, changed);
+                return tryFoldLogical(program, bindings, index, b, place, changed);
             }
 
             return false;
@@ -299,7 +294,9 @@ fn foldNode(
 
         .select => |sel| {
             // `a.b` can be one declared name; its `a` is then no expression.
-            if (!sel.optional and try namesDeclaration(allocator, program, bindings, index)) return false;
+            if (program.nameAt(index)) |name| {
+                if (name.found != .none) return false;
+            }
             const target_is_lit = try foldNode(meter, program, bindings, sel.target, .target, changed);
             if (target_is_lit) {
                 return tryEvalAndReplace(meter, program, index, changed);
@@ -360,25 +357,6 @@ fn targetIsValue(program: *const Program, index: ast.Index) bool {
         .enum_ctor, .iter_var, .block_index => false,
         .none => true,
     };
-}
-
-/// Whether the select chain at `index` spells a declared variable or constant.
-fn namesDeclaration(
-    allocator: std.mem.Allocator,
-    program: *const Program,
-    bindings: *const static_bool.Bindings,
-    index: ast.Index,
-) std.mem.Allocator.Error!bool {
-    var root = index;
-    while (program.ast.node(root).data == .select) root = program.ast.node(root).data.select.target;
-    if (bindings.binds(root)) return false;
-
-    var buffer: std.ArrayListUnmanaged(u8) = .empty;
-    defer buffer.deinit(allocator);
-    var absolute = false;
-    if (!try static_bool.appendQualifiedName(allocator, &program.ast, index, &buffer, &absolute)) return false;
-    return try program.env.findVarScoped(allocator, buffer.items, absolute) != null or
-        try program.env.lookupConstScoped(allocator, buffer.items, absolute) != null;
 }
 
 /// Compile-time argument preparation pass.
@@ -541,7 +519,6 @@ fn tryEvalAndReplace(
 /// elimination drops the bool check of the operator, so it applies only to an
 /// `x` that is statically bool.
 fn tryFoldLogical(
-    allocator: std.mem.Allocator,
     program: *Program,
     bindings: *static_bool.Bindings,
     index: ast.Index,
@@ -562,7 +539,7 @@ fn tryFoldLogical(
     for (sides) |side| {
         if (literalBool(program, side[0]) == !deciding and
             !(place == .target and static_bool.isName(&program.ast, side[1])) and
-            try static_bool.isStaticBool(allocator, program, bindings, side[1]))
+            static_bool.isStaticBool(program, side[1]))
         {
             replaceWithNode(program, bindings, index, side[1]);
             changed.* = true;
@@ -855,14 +832,20 @@ test "in on empty list folds to false" {
     const b = environment.types.builtins;
     try environment.addVarTyped("x", b.int_type);
 
-    var prog = try compile_mod.compile(testing.allocator, &environment, "x in []");
-    defer prog.deinit();
-    optimize(testing.allocator, &prog, &environment, &.{constantFolding}) catch {};
-
-    // The root should now be a literal false regardless of x.
-    const root = prog.ast.node(prog.ast.root.?);
-    try testing.expectEqual(ast.Tag.literal_bool, root.tag());
-    try testing.expectEqual(false, root.data.literal_bool);
+    // Evaluating a variable or a binding of `cel.bind` can fail, so only the
+    // variable of a comprehension is left out.
+    for ([_]struct { source: []const u8, folds: bool }{
+        .{ .source = "x in []", .folds = false },
+        .{ .source = "cel.bind(y, 1 / 0, y in [])", .folds = false },
+        .{ .source = "[x].all(y, y in [])", .folds = true },
+    }) |case| {
+        var prog = try compile_mod.compile(testing.allocator, &environment, case.source);
+        defer prog.deinit();
+        try optimize(testing.allocator, &prog, &environment, &.{constantFolding});
+        try testing.expectEqual(case.folds, for (prog.ast.nodes.items) |node| {
+            if (node.tag() == .literal_bool and !node.data.literal_bool) break true;
+        } else false);
+    }
 }
 
 test "multi-pass catches cascading opportunities" {

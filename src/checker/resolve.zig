@@ -1,5 +1,6 @@
 const std = @import("std");
 const ast = @import("../parse/ast.zig");
+const program = @import("../compiler/program.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
 
@@ -14,6 +15,8 @@ pub const Named = struct {
     /// What the value of a type name or of a message name denotes. A variable
     /// or constant of type `type` says nothing of its value.
     denotes: ?types.Denoted = null,
+    /// What the program keeps of the name.
+    entry: program.Name,
 };
 
 pub fn lookupQualifiedExpr(comptime ErrorType: type, self: anytype, index: ast.Index) ErrorType!?Named {
@@ -24,22 +27,41 @@ pub fn lookupQualifiedExpr(comptime ErrorType: type, self: anytype, index: ast.I
 }
 
 /// A name that no macro binds: a variable, a constant, a type or a message.
+/// One walk over the prefixes asks at each for all four, so the nearest scope
+/// wins.
 pub fn lookupName(comptime ErrorType: type, self: anytype, name: []const u8, absolute: bool) ErrorType!?Named {
-    const provider = self.env.types;
-    if (try self.env.findVarScoped(self.allocator, name, absolute)) |found| {
-        return .{ .type = try provider.import(found.types, found.decl) };
+    const environment = self.env;
+    const provider = environment.types;
+    var names = environment.candidates(name, absolute);
+    defer names.deinit(self.allocator);
+    var entry: program.Name = .{ .open = names.prefixes, .found = .none };
+    while (try names.next(self.allocator)) |full| : (entry.tries += 1) {
+        if (environment.findVarEntry(full)) |found| {
+            const spec = found.types.spec(found.type);
+            const inner = if (spec == .wrapper) found.types.spec(spec.wrapper) else spec;
+            entry.found = .{ .variable = .{ .name = found.name, .bool = spec == .bool, .uint = inner == .uint } };
+            return .{ .type = try provider.import(found.types, found.type), .entry = entry };
+        }
+        if (environment.findConstRef(full)) |ref| {
+            const constant = environment.findConst(full).?;
+            entry.found = .{ .constant = ref };
+            return .{ .type = try provider.import(constant.types, constant.decl.ty), .entry = entry };
+        }
+        // A built-in type is only the name as it is written.
+        const builtin_name = if (full.len == name.len and environment.standsForItself(name, absolute))
+            std.meta.stringToEnum(types.BuiltinTypeName, name)
+        else
+            null;
+        const denoted = if (builtin_name) |builtin_type| blk: {
+            entry.found = .{ .type_name = @tagName(builtin_type) };
+            break :blk try builtinType(provider, builtin_type);
+        } else if (environment.findMessage(full)) |found| blk: {
+            entry.found = .{ .type_name = found.decl.name };
+            break :blk try provider.messageOf(found.decl.name);
+        } else continue;
+        return .{ .type = provider.builtins.type_type, .denotes = .{ .type = denoted }, .entry = entry };
     }
-    if (try self.env.findConstScoped(self.allocator, name, absolute)) |found| {
-        return .{ .type = try provider.import(found.types, found.decl.ty) };
-    }
-    const builtin_name = if (self.env.standsForItself(name, absolute)) std.meta.stringToEnum(types.BuiltinTypeName, name) else null;
-    const denoted = if (builtin_name) |builtin_type|
-        try builtinType(provider, builtin_type)
-    else if (try self.env.findMessageScoped(self.allocator, name, absolute)) |found|
-        try provider.messageOf(found.decl.name)
-    else
-        return null;
-    return .{ .type = provider.builtins.type_type, .denotes = .{ .type = denoted } };
+    return null;
 }
 
 /// The type that a built-in type name stands for.

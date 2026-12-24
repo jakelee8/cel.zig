@@ -22,7 +22,8 @@ pub fn checkHasMacro(comptime ErrorType: type, self: anytype, index: ast.Index, 
             }
             // The argument's own type rules, without a second check of its
             // target: that doubles the work at each level of nested has().
-            if (try self.qualifiedSelectType(arg_index, select) == null) {
+            // Nothing is recorded: `has` asks about a field, not about a name.
+            if (try self.lookupSelect(arg_index, select) == null) {
                 _ = try self.selectType(target_ty, select);
             }
         },

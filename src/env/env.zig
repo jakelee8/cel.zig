@@ -214,7 +214,11 @@ pub const Env = struct {
     enum_mode: EnumMode = .legacy,
     container: ?[]u8 = null,
     variables: std.StringHashMapUnmanaged(types.TypeRef) = .empty,
-    constants: std.StringHashMapUnmanaged(Constant) = .empty,
+    /// Every constant that `addConst` added, in order. A program refers to one
+    /// by its place, so a constant that replaces another does not change it.
+    constants: std.ArrayListUnmanaged(Constant) = .empty,
+    /// The place in `constants` of the constant of each name.
+    constant_names: std.StringHashMapUnmanaged(u32) = .empty,
     overloads: std.ArrayListUnmanaged(Overload) = .empty,
     dynamic_functions: std.ArrayListUnmanaged(DynamicFunction) = .empty,
     libraries: std.StringHashMapUnmanaged(void) = .empty,
@@ -329,11 +333,10 @@ pub const Env = struct {
             self.allocator.free(entry.key_ptr.*);
         }
         self.variables.deinit(self.allocator);
-        var consts_it = self.constants.iterator();
-        while (consts_it.next()) |entry| {
-            self.allocator.free(entry.key_ptr.*);
-            entry.value_ptr.value.deinit(self.allocator);
-        }
+        var const_names = self.constant_names.keyIterator();
+        while (const_names.next()) |name| self.allocator.free(name.*);
+        self.constant_names.deinit(self.allocator);
+        for (self.constants.items) |*constant| constant.value.deinit(self.allocator);
         self.constants.deinit(self.allocator);
 
         for (self.overloads.items) |overload| {
@@ -560,22 +563,22 @@ pub const Env = struct {
         return if (self.parent) |parent| parent.findVar(name) else null;
     }
 
-    /// Takes ownership of `constant`, also when it fails. It replaces a
-    /// constant that this environment holds under `name`.
+    /// Takes ownership of `constant`, also when it fails. It replaces what
+    /// `name` means; a program that was compiled before keeps its value.
     pub fn addConst(self: *Env, name: []const u8, ty: types.TypeRef, constant: value.Value) !void {
         errdefer {
             var temp = constant;
             temp.deinit(self.allocator);
         }
-        const gop = try self.constants.getOrPut(self.allocator, name);
-        if (gop.found_existing) {
-            gop.value_ptr.value.deinit(self.allocator);
-        } else {
+        try self.constants.ensureUnusedCapacity(self.allocator, 1);
+        const gop = try self.constant_names.getOrPut(self.allocator, name);
+        if (!gop.found_existing) {
             // Until it has its own key, the entry borrows `name`.
-            errdefer self.constants.removeByPtr(gop.key_ptr);
+            errdefer self.constant_names.removeByPtr(gop.key_ptr);
             gop.key_ptr.* = try self.allocator.dupe(u8, name);
         }
-        gop.value_ptr.* = .{ .ty = ty, .value = constant };
+        gop.value_ptr.* = @intCast(self.constants.items.len);
+        self.constants.appendAssumeCapacity(.{ .ty = ty, .value = constant });
     }
 
     /// The constant with its type as a type of this environment, as
@@ -588,8 +591,33 @@ pub const Env = struct {
     }
 
     pub fn findConst(self: *const Env, name: []const u8) ?Declared(Constant) {
-        if (self.constants.get(name)) |constant| return .{ .types = self.types, .decl = constant };
-        return if (self.parent) |parent| parent.findConst(name) else null;
+        const ref = self.findConstRef(name) orelse return null;
+        const scope = self.envAtDepth(ref.depth);
+        return .{ .types = scope.types, .decl = scope.constants.items[ref.index] };
+    }
+
+    /// Where the constant of the name is, for `constantAt`.
+    pub fn findConstRef(self: *const Env, name: []const u8) ?ResolutionRef {
+        var scope: ?*const Env = self;
+        var depth: u32 = 0;
+        while (scope) |current| : ({
+            scope = current.parent;
+            depth += 1;
+        }) {
+            if (current.constant_names.get(name)) |index| return .{ .depth = depth, .index = index };
+        }
+        return null;
+    }
+
+    pub fn constantAt(self: *const Env, ref: ResolutionRef) Constant {
+        return self.envAtDepth(ref.depth).constants.items[ref.index];
+    }
+
+    /// `findVar` with the name as the environment holds it, which lives as
+    /// long as the environment.
+    pub fn findVarEntry(self: *const Env, name: []const u8) ?struct { name: []const u8, types: *const types.TypeProvider, type: types.TypeRef } {
+        if (self.variables.getEntry(name)) |entry| return .{ .name = entry.key_ptr.*, .types = self.types, .type = entry.value_ptr.* };
+        return if (self.parent) |parent| parent.findVarEntry(name) else null;
     }
 
     /// The type of the enum is a number of the environment that holds it.
