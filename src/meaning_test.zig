@@ -249,9 +249,6 @@ test "an argument that is not needed is not read" {
         "cel.bind(x, 1 / 0, true)",
         "cel.bind(x, u, true)",
         "cel.block([1 / 0, u, cel.index(0) + 1], true)",
-        "!has(dyn(s).a)",
-        "!has(m.a)",
-        "!has(dyn(null).a)",
     }) |source| try expectBool(&environment, &activation, source, true);
 
     for ([_][]const u8{ "cel.bind(x, 1 / 0, x == 1)", "cel.block([1 / 0], cel.index(0) == 1)", "optional.none().orValue(1 / 0) == 1" }) |source| {
@@ -259,10 +256,11 @@ test "an argument that is not needed is not read" {
         defer program.deinit();
         try std.testing.expectError(error.DivisionByZero, cel.evaluate(gpa, &program, &activation, .{}));
     }
-    // A list is indexed, so it is no value without fields.
-    var listed = try cel.compile(gpa, &environment, "has(dyn([1]).a)");
-    defer listed.deinit();
-    try std.testing.expectError(error.NoSuchField, cel.evaluate(gpa, &listed, &activation, .{}));
+    for ([_][]const u8{ "has(dyn([1]).a)", "has(dyn(s).a)", "has(m.a)", "has(dyn(null).a)" }) |source| {
+        var tested = try cel.compile(gpa, &environment, source);
+        defer tested.deinit();
+        try std.testing.expectError(error.NoSuchField, cel.evaluate(gpa, &tested, &activation, .{}));
+    }
     var program = try cel.compile(gpa, &environment, "cel.bind(x, u, x || false)");
     defer program.deinit();
     var result = try cel.evaluate(gpa, &program, &activation, .{});

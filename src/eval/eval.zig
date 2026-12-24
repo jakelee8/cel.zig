@@ -1567,12 +1567,10 @@ const Evaluator = struct {
                         .normal => value.RuntimeError.NoSuchField,
                     };
                 }
-                return if (mode == .presence) null else value.RuntimeError.NoSuchField;
+                return value.RuntimeError.NoSuchField;
             },
-            // `has` on a value without fields is false, but an error on a
-            // list, which is indexed, as in cel-go.
-            .list => value.RuntimeError.NoSuchField,
-            else => if (mode == .presence) null else value.RuntimeError.NoSuchField,
+            // A value without fields has none to test either, as cel-spec says.
+            else => value.RuntimeError.NoSuchField,
         };
     }
 
