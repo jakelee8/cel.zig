@@ -17,6 +17,7 @@ const scope_mod = @import("../compiler/scope.zig");
 const scratch_mod = @import("scratch.zig");
 const static_bool = @import("../compiler/static_bool.zig");
 const stdlib = @import("../library/stdlib.zig");
+const stdlib_ext = @import("../library/stdlib_ext.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
@@ -963,18 +964,7 @@ const Evaluator = struct {
             .enum_ctor => |enum_name| try self.evalEnumConstructor(enum_name, args.items()),
             .custom => |resolved| self.runStatic(resolved.ref, args.items()),
             .several => |several| self.runSeveral(several, args.items()),
-            .dynamic => |resolved| blk: {
-                const func = self.program.env.dynamicFunctionAt(resolved.ref);
-                if (func.precompile) |pc| {
-                    const idx = @backingInt(node_index);
-                    if (idx < self.program.prepared.items.len) {
-                        if (self.program.prepared.items[idx]) |ctx| {
-                            break :blk pc.eval(self.allocator, ctx.ptr, args.items());
-                        }
-                    }
-                }
-                break :blk func.implementation(self.allocator, args.items());
-            },
+            .dynamic => |resolved| self.runDynamic(resolved.ref, node_index, args.items()),
             .optional_or => |resolved| self.chooseOptional(resolved.unwrap, args.itemsMut()),
             .macro => unreachable,
             .iter_var => unreachable,
@@ -1040,7 +1030,51 @@ const Evaluator = struct {
             if (try self.runOverload(ref, args)) |result| return result;
         }
         const ref = several.dynamic orelse return value.RuntimeError.NoMatchingOverload;
-        return self.program.env.dynamicFunctionAt(ref).implementation(self.allocator, args);
+        return self.runDynamic(ref, null, args);
+    }
+
+    /// The dynamic function at `ref`, with what was prepared for the call at
+    /// `node`. It is a function of its own for the frame, as `runStatic` is.
+    noinline fn runDynamic(
+        self: *Evaluator,
+        ref: env.ResolutionRef,
+        node: ?ast.Index,
+        args: []const value.Value,
+    ) env.EvalError!value.Value {
+        const func = self.program.env.dynamicFunctionAt(ref);
+        // What a message says of a field is a matter of its declaration, which
+        // a library function does not see: of a declared field `proto.hasExt`
+        // and `proto.getExt` are the select with and without presence.
+        if (args.len == 2 and args[0] == .message and args[1] == .string) {
+            const tests = func.implementation == &stdlib_ext.evalProtoHasExt;
+            if ((tests or func.implementation == &stdlib_ext.evalProtoGetExt) and
+                self.declaresField(args[0].message, args[1].string))
+            {
+                return self.selectDeclared(args[0], args[1].string, tests);
+            }
+        }
+        if (func.precompile) |pc| {
+            if (node) |index| {
+                const idx = @backingInt(index);
+                if (idx < self.program.prepared.items.len) {
+                    if (self.program.prepared.items[idx]) |ctx| return pc.eval(self.allocator, ctx.ptr, args);
+                }
+            }
+        }
+        return func.implementation(self.allocator, args);
+    }
+
+    /// The select of a field that the declaration of `target` has, or with
+    /// `tests` whether it is present. It is a function of its own so that the
+    /// frame of `runDynamic`, which every dynamic function takes, stays small.
+    noinline fn selectDeclared(self: *Evaluator, target: value.Value, name: []const u8, tests: bool) env.EvalError!value.Value {
+        const found = try self.lookupSelectValue(target, name, if (tests) .presence else .normal);
+        return if (tests) .{ .bool = found != null } else found.?;
+    }
+
+    fn declaresField(self: *const Evaluator, message: value.DynamicMessage, name: []const u8) bool {
+        const desc = self.program.env.lookupMessage(message.name) orelse return false;
+        return desc.lookupField(name) != null;
     }
 
     /// Runs the static overload at `ref` when its parameters fit the values,
@@ -3303,7 +3337,7 @@ const library_calls = [_][]const u8{
     "[math.isNaN(1.5), math.isInf(1.5), math.isFinite(1.5), math.bitAnd(3, 5), math.bitOr(3, 5), math.bitXor(3, 5)]",
     "[math.bitNot(3), math.bitShiftLeft(1, 2), math.bitShiftRight(4, 1)]",
     // protos
-    "[proto.hasExt(Account{name: 'a'}, 'name'), proto.getExt(Account{name: 'a'}, 'name') == 'a']",
+    "[proto.hasExt(Account{name: 'a'}, 'name'), proto.getExt(Account{name: 'a'}, 'name') == 'a', proto.getExt(Account{}, 'name') == '']",
     // lists
     "[['b', 'a'].sort(), [['a'], [['b']]].flatten(), [[1], [[2]]].flatten(2), ['a', 'b'].slice(0, 1)]",
     "[['a', 'b', 'a'].distinct(), ['a', 'b'].reverse(), ['a'].first(), ['a'].last()]",

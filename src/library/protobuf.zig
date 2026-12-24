@@ -1779,6 +1779,7 @@ fn installEqualityTypes(environment: *env.Env) !void {
     try environment.addVarTyped("m", t.dyn_type);
     try environment.addLibrary(@import("set_ext.zig").set_library);
     try environment.addLibrary(@import("json_ext.zig").json_library);
+    try environment.addLibrary(@import("stdlib_ext.zig").proto_library);
 }
 
 test "messages are equal by the fields that are present" {
@@ -1841,6 +1842,65 @@ test "messages are equal by the fields that are present" {
         "json.encode(dyn(" ++ packed_m ++ "b'\\x08\\x01\\x78\\x01'})) == '{\"n\":1}'",
         "json.encode(dyn(" ++ packed_m ++ "b'\\x78\\x01'})) == '{}'",
     });
+}
+
+test "proto.hasExt and proto.getExt read a declared field as has and a select do" {
+    const gpa = std.testing.allocator;
+    var environment = try env.Env.initDefault(gpa);
+    defer environment.deinit();
+    try installEqualityTypes(&environment);
+    const t = environment.types.builtins;
+    // A host overload beside them, which makes a call one of several.
+    const Host = struct {
+        fn hasExt(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return .{ .bool = true };
+        }
+    };
+    _ = try environment.addFunction("proto.hasExt", false, &.{ t.int_type, t.string_type }, t.bool_type, Host.hasExt);
+
+    const compiler = @import("../compiler/compile.zig");
+    var activation = @import("../eval/activation.zig").Activation.init(gpa);
+    defer activation.deinit();
+    const check = struct {
+        fn all(in: *env.Env, with: *const @TypeOf(activation), source: []const u8) !void {
+            errdefer std.debug.print("expression: {s}\n", .{source});
+            for ([_]bool{ false, true }) |unchecked| {
+                var program = if (unchecked) try compiler.compileUnchecked(gpa, in, source) else try compiler.compile(gpa, in, source);
+                defer program.deinit();
+                var result = try program.evaluate(gpa, with, .{});
+                defer result.deinit(gpa);
+                try std.testing.expect(result.bool);
+            }
+        }
+    };
+    // Each field kind, left out, set to its default and set to another value.
+    inline for (.{ "n", "e", "xs", "m", "inner", "w", "d", "s", "any", "z" }) |name| {
+        inline for (.{
+            "t.M{}",
+            "t.M{n: 0, e: 0, xs: [], m: {}, inner: t.M{}, w: 0, d: 0.0, s: '', z: 0}",
+            "t.M{n: 1, e: 1, xs: [1], m: {'a': 1}, inner: t.M{n: 1}, w: 1, d: -0.0, s: 'a', any: t.M{}, z: 1}",
+        }) |message| {
+            try check.all(&environment, &activation, "proto.hasExt(" ++ message ++ ", '" ++ name ++ "') == has(" ++ message ++ "." ++ name ++ ")");
+            try check.all(&environment, &activation, "proto.getExt(" ++ message ++ ", '" ++ name ++ "') == " ++ message ++ "." ++ name);
+        }
+    }
+    for ([_][]const u8{
+        "!proto.hasExt(t.M{n: 0}, 'n') && proto.getExt(t.M{}, 'n') == 0 && proto.hasExt(t.M{e: 0}, 'e')",
+        // A field that no declaration has.
+        "!proto.hasExt(t.M{}, 'nope') && !proto.hasExt(t.M{}, '')",
+        "proto.hasExt(1, 'n') && !proto.hasExt(dyn(t.M{n: 0}), 'n')",
+    }) |source| try check.all(&environment, &activation, source);
+
+    // An extension that nothing declares, on a message that a host built.
+    var held = [_]value.MessageField{.{ .name = @constCast("x.ext"), .value = .{ .int = 0 } }};
+    try activation.put("m", .{ .message = .{ .name = @constCast("t.M"), .fields = .fromOwnedSlice(&held) } });
+    try check.all(&environment, &activation, "proto.hasExt(m, 'x.ext') && proto.getExt(m, 'x.ext') == 0 && !proto.hasExt(m, 'n')");
+
+    for ([_][]const u8{ "proto.getExt(t.M{}, '')", "proto.getExt(t.M{}, 'nope')" }) |source| {
+        var program = try compiler.compile(gpa, &environment, source);
+        defer program.deinit();
+        try std.testing.expectError(value.RuntimeError.NoSuchField, program.evaluate(gpa, &activation, .{}));
+    }
 }
 
 test "a message that a host builds is compared by the fields that it holds" {

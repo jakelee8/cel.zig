@@ -222,21 +222,29 @@ fn isMessageLike(environment: *const cel_env.Env, actual: types.TypeRef) bool {
     };
 }
 
-fn evalProtoHasExt(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+/// The evaluator knows these two by their address and answers itself for a
+/// field that the message's declaration has. These answer for any other one,
+/// such as an extension that nothing declares, by what the message holds.
+pub fn evalProtoHasExt(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     _ = allocator;
     if (args.len != 2 or args[0] != .message or args[1] != .string) return value.RuntimeError.TypeMismatch;
-    for (args[0].message.fields.items) |field| {
-        if (std.mem.eql(u8, field.name, args[1].string)) return .{ .bool = true };
-    }
-    return .{ .bool = false };
+    return .{ .bool = extensionOf(args[0].message, args[1].string) != null };
 }
 
-fn evalProtoGetExt(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+pub fn evalProtoGetExt(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 2 or args[0] != .message or args[1] != .string) return value.RuntimeError.TypeMismatch;
-    for (args[0].message.fields.items) |field| {
-        if (std.mem.eql(u8, field.name, args[1].string)) return field.value.clone(allocator);
+    const found = extensionOf(args[0].message, args[1].string) orelse return value.RuntimeError.NoSuchField;
+    return found.clone(allocator);
+}
+
+/// The value of the field `name` that the message holds. The entry of the
+/// unknown fields, whose name is empty, is none.
+fn extensionOf(message: value.DynamicMessage, name: []const u8) ?value.Value {
+    if (name.len == value.unknown_fields_name.len) return null;
+    for (message.fields.items) |field| {
+        if (std.mem.eql(u8, field.name, name)) return field.value;
     }
-    return value.RuntimeError.NoSuchField;
+    return null;
 }
 
 fn evalCharAt(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
