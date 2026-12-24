@@ -234,13 +234,13 @@ const JsonReader = struct {
                     if (!try isNumber(self.allocator, text)) return null;
                 }
                 // A JSON number is a number of Go, and one beyond the range is none.
-                return .{ .double = go_number.parseFloat(text) orelse return null };
+                return .{ .double = try go_number.parseFloat(self.allocator, text) orelse return null };
             },
             .bytes => {
                 if (!quoted) return null;
                 return .{ .bytes = try decodeBase64(self.allocator, std.base64.standard, text) orelse return null };
             },
-            .timestamp => return if (quoted) .{ .timestamp = timestampOf(text) orelse return null } else null,
+            .timestamp => return if (quoted) .{ .timestamp = try timestampOf(self.allocator, text) orelse return null } else null,
             .duration => return if (quoted) .{ .duration = cel_time.parseDuration(text) catch return null } else null,
         }
     }
@@ -383,13 +383,13 @@ fn decimalInteger(text: []const u8) ?i128 {
 
 /// A timestamp as cel-go reads it from a string: RFC 3339, or seconds since
 /// the epoch.
-fn timestampOf(text: []const u8) ?cel_time.Timestamp {
+fn timestampOf(gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!?cel_time.Timestamp {
     const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
     if (cel_time.parseTimestamp(trimmed)) |parsed| return parsed else |_| {}
     if (go_number.parseInt(i64, trimmed)) |seconds| {
         return cel_time.Timestamp.fromComponents(seconds, 0) catch null;
     } else |_| {}
-    const number = go_number.parseFloat(trimmed) orelse return null;
+    const number = try go_number.parseFloat(gpa, trimmed) orelse return null;
     const limit: f64 = @floatFromInt(cel_time.timestamp_max_seconds);
     if (!(@abs(number) <= limit)) return null;
     const seconds: i64 = @intFromFloat(number);

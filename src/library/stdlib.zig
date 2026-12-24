@@ -528,13 +528,12 @@ fn evalUint(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Eva
 }
 
 fn evalDouble(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
     if (args.len != 1) return value.RuntimeError.TypeMismatch;
     return switch (args[0]) {
         .double => args[0],
         .int => .{ .double = @floatFromInt(args[0].int) },
         .uint => .{ .double = @floatFromInt(args[0].uint) },
-        .string => .{ .double = go_number.parseFloat(args[0].string) orelse return value.RuntimeError.TypeMismatch },
+        .string => .{ .double = try go_number.parseFloat(allocator, args[0].string) orelse return value.RuntimeError.TypeMismatch },
         else => value.RuntimeError.TypeMismatch,
     };
 }

@@ -1,8 +1,8 @@
 //! Numbers as Go's `strconv` reads them in text, which cel-go uses. The
 //! grammar is written here. `std.fmt`, whose grammar is wider, converts only
-//! decimal text that it accepted. A hexadecimal number is converted here,
-//! because `std.fmt.parseFloat` rounds a long one down and takes no
-//! underscore after `0x`.
+//! decimal text that it accepted, without its underscores, with which
+//! `std.fmt.parseFloat` can round a long number down. A hexadecimal number is
+//! converted here, because it rounds a long one of those down as well.
 
 const std = @import("std");
 
@@ -19,12 +19,18 @@ pub fn parseInt(comptime T: type, text: []const u8) std.fmt.ParseIntError!T {
 }
 
 /// A double, as `ParseFloat` reads it. Null when the text is none, and when
-/// it is a number beyond the range of a double.
-pub fn parseFloat(text: []const u8) ?f64 {
+/// it is a number beyond the range of a double. `gpa` holds no memory after
+/// the call.
+pub fn parseFloat(gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!?f64 {
     switch (scanFloat(text) orelse return null) {
         .word => return std.fmt.parseFloat(f64, text) catch null,
         .decimal => {
-            const value = std.fmt.parseFloat(f64, text) catch return null;
+            const joined: ?[]u8 = if (std.mem.findScalar(u8, text, '_') != null)
+                try std.mem.replaceOwned(u8, gpa, text, "_", "")
+            else
+                null;
+            defer if (joined) |bytes| gpa.free(bytes);
+            const value = std.fmt.parseFloat(f64, joined orelse text) catch return null;
             return if (std.math.isFinite(value)) value else null;
         },
         .hex => |hex| return hex.value(),
@@ -171,6 +177,8 @@ const go_results = [_]struct { []const u8, ?u64, ?i64, ?u64 }{
     .{ "-0", 0x8000000000000000, 0, null },
     .{ "+0", 0x0000000000000000, 0, null },
     .{ "08", 0x4020000000000000, 8, 8 },
+    .{ "9_007199254740993.0001", 0x4340000000000001, null, null },
+    .{ "3_0087093772191810.005", 0x435ab9035a276211, null, null },
     .{ "1_0", 0x4024000000000000, null, null },
     .{ "_1", null, null, null },
     .{ "1_", null, null, null },
@@ -257,7 +265,7 @@ test "numbers are read as Go reads them" {
     for (go_results) |result| {
         const text, const double, const int, const uint = result;
         errdefer std.debug.print("text: '{s}'\n", .{text});
-        const got: ?u64 = if (parseFloat(text)) |number|
+        const got: ?u64 = if (try parseFloat(std.testing.allocator, text)) |number|
             @bitCast(if (std.math.isNan(number)) std.math.nan(f64) else number)
         else
             null;
