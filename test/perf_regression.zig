@@ -157,14 +157,14 @@ test "long logical chains compile and evaluate correctly" {
     try std.testing.expect(result.bool);
 }
 
-/// The time of the fastest of three runs of `work`.
-fn fastest(context: anytype, comptime work: fn (@TypeOf(context)) anyerror!void) !i96 {
+fn now() i96 {
+    return std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+}
+
+/// The shortest of the times that three runs of `run` return.
+fn fastest(context: anytype, comptime run: fn (@TypeOf(context)) anyerror!i96) !i96 {
     var best: i96 = std.math.maxInt(i96);
-    for (0..3) |_| {
-        const start = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
-        try work(context);
-        best = @min(best, std.Io.Clock.awake.now(std.testing.io).nanoseconds - start);
-    }
+    for (0..3) |_| best = @min(best, try run(context));
     return best;
 }
 
@@ -194,9 +194,11 @@ fn bytesLiterals(allocator: std.mem.Allocator, count: usize, colliding: bool) ![
     return out.toOwnedSlice(allocator);
 }
 
-fn parse(source: []const u8) !void {
+fn parse(source: []const u8) !i96 {
+    const start = now();
     var tree = try cel.parseExpr(std.testing.allocator, source);
     tree.deinit();
+    return now() - start;
 }
 
 test "literals that collide under a hash parse as fast as random ones" {
@@ -210,13 +212,16 @@ test "literals that collide under a hash parse as fast as random ones" {
     }
 }
 
-fn internMaps(pairs: []const [2]cel.TypeRef) !void {
+/// The time to intern the map types, without that of their children.
+fn internMaps(pairs: []const [2]cel.TypeRef) !i96 {
     var types = try cel.TypeProvider.init(std.testing.allocator);
     defer types.deinit();
     // The children of each pair, in the order that gave their references.
     var child = types.builtins.int_type;
     for (0..map_children) |_| child = try types.listOf(child);
+    const start = now();
     for (pairs) |pair| _ = try types.mapOf(pair[0], pair[1]);
+    return now() - start;
 }
 
 const map_children = 2000;

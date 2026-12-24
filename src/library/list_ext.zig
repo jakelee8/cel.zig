@@ -46,15 +46,24 @@ fn matchSort(environment: *const cel_env.Env, params: []const types.TypeRef) ?ty
     if (params.len != 1) return null;
     const t = environment.types.builtins;
     return switch (environment.types.spec(params[0])) {
-        .list => |elem_ty| if (environment.types.isSimpleComparable(elem_ty) or
-            environment.types.spec(elem_ty) == .dyn or
-            environment.types.spec(elem_ty) == .type_param)
-            params[0]
-        else
-            null,
+        .list => |elem_ty| if (elementsHaveOrder(environment, elem_ty)) params[0] else null,
         .dyn => t.dyn_type,
         else => null,
     };
+}
+
+/// A type parameter is the element type of `[]`.
+fn elementsHaveOrder(environment: *const cel_env.Env, elem_ty: types.TypeRef) bool {
+    return environment.types.isSimpleComparable(elem_ty) or switch (environment.types.spec(elem_ty)) {
+        .dyn, .type_param => true,
+        else => false,
+    };
+}
+
+/// The result type of a function that returns an element of its list: dyn for
+/// `[]`, which has no element type.
+fn elementResult(environment: *const cel_env.Env, elem_ty: types.TypeRef) types.TypeRef {
+    return if (environment.types.spec(elem_ty) == .type_param) environment.types.builtins.dyn_type else elem_ty;
 }
 
 fn matchFlatten(environment: *const cel_env.Env, params: []const types.TypeRef) ?types.TypeRef {
@@ -81,16 +90,13 @@ fn matchFirstLast(environment: *const cel_env.Env, params: []const types.TypeRef
     };
 }
 
-/// The element type of the one list parameter when its elements have an order,
-/// and dyn for a dyn parameter. It is the result type of `min` and `max`.
+/// The result type of `min` and `max`: the element of the one list parameter
+/// when its elements have an order, and dyn for a dyn parameter.
 fn matchComparableElement(environment: *const cel_env.Env, params: []const types.TypeRef) ?types.TypeRef {
     if (params.len != 1) return null;
     const t = environment.types.builtins;
     return switch (environment.types.spec(params[0])) {
-        .list => |elem_ty| if (environment.types.isSimpleComparable(elem_ty) or environment.types.spec(elem_ty) == .dyn)
-            elem_ty
-        else
-            null,
+        .list => |elem_ty| if (elementsHaveOrder(environment, elem_ty)) elementResult(environment, elem_ty) else null,
         .dyn => t.dyn_type,
         else => null,
     };
@@ -104,10 +110,10 @@ fn matchListSumUnary(environment: *const cel_env.Env, params: []const types.Type
     if (params.len != 1) return null;
     const t = environment.types.builtins;
     return switch (environment.types.spec(params[0])) {
-        .list => |elem_ty| if (environment.types.isNumeric(elem_ty) or environment.types.isDurationType(elem_ty) or environment.types.spec(elem_ty) == .dyn)
-            elem_ty
-        else
-            null,
+        .list => |elem_ty| switch (environment.types.spec(elem_ty)) {
+            .int, .uint, .double, .dyn, .type_param => elementResult(environment, elem_ty),
+            else => if (environment.types.isDurationType(elem_ty)) elem_ty else null,
+        },
         .dyn => t.dyn_type,
         else => null,
     };
@@ -117,7 +123,8 @@ fn matchListIndexOf(environment: *const cel_env.Env, params: []const types.TypeR
     if (params.len != 2) return null;
     const t = environment.types.builtins;
     return switch (environment.types.spec(params[0])) {
-        .list => |elem_ty| if (elem_ty == params[1] or environment.types.spec(elem_ty) == .dyn or environment.types.spec(params[1]) == .dyn)
+        .list => |elem_ty| if (elem_ty == params[1] or environment.types.spec(elem_ty) == .dyn or
+            environment.types.spec(elem_ty) == .type_param or environment.types.spec(params[1]) == .dyn)
             t.int_type
         else
             null,
@@ -786,6 +793,19 @@ test "isSorted is a bool, and min and max are an element" {
         "![2, 1].isSorted()",
         "[1, 3].min() + 1 == 2",
         "[1.5, 3.0].max() * 2.0 == 6.0",
+    });
+}
+
+test "each list function takes the empty literal" {
+    try @import("../util/eval_check.zig").expectAllTrue(list_library, &.{
+        "[].isSorted()",
+        "[].sort().isSorted()",
+        "[].sum() == 0",
+        "[].sum() + 1 == 1",
+        "[].indexOf(1) == -1",
+        "[].lastIndexOf('a') == -1",
+        "true || [].min() + 1 == 0",
+        "true || [].max() == 'a'",
     });
 }
 
