@@ -18,6 +18,7 @@ const format_vtable = value.HostValueVTable{
     .clone = cloneFormatValue,
     .deinit = deinitFormatValue,
     .eql = eqlFormatValue,
+    .size = sizeFormatValue,
 };
 
 const FormatKind = enum(u8) {
@@ -122,6 +123,10 @@ fn eqlFormatValue(lhs: *const anyopaque, rhs: *const anyopaque) bool {
     const left: *const FormatValue = @ptrCast(@alignCast(lhs));
     const right: *const FormatValue = @ptrCast(@alignCast(rhs));
     return left.kind == right.kind;
+}
+
+fn sizeFormatValue(_: *const anyopaque) usize {
+    return @sizeOf(FormatValue);
 }
 
 fn formatKindByName(name: []const u8) ?FormatKind {

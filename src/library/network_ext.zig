@@ -63,6 +63,7 @@ const ip_vtable = value.HostValueVTable{
     .clone = cloneIPValue,
     .deinit = deinitIPValue,
     .eql = eqlIPValue,
+    .size = sizeOfValue(IPValue),
 };
 
 const cidr_vtable = value.HostValueVTable{
@@ -70,7 +71,17 @@ const cidr_vtable = value.HostValueVTable{
     .clone = cloneCIDRValue,
     .deinit = deinitCIDRValue,
     .eql = eqlCIDRValue,
+    .size = sizeOfValue(CIDRValue),
 };
+
+/// The `size` of a host type whose values are one `T`.
+fn sizeOfValue(comptime T: type) *const fn (*const anyopaque) usize {
+    return &struct {
+        fn size(_: *const anyopaque) usize {
+            return @sizeOf(T);
+        }
+    }.size;
+}
 
 pub fn installNetworkLibrary(environment: *cel_env.Env) !void {
     const t = environment.types.builtins;
