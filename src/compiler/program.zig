@@ -79,6 +79,9 @@ pub const Name = struct {
         /// Declared `bool`: the activation must give it a bool.
         bool: bool,
         uint: bool,
+        /// The length of the name as it is written when an abbreviation gave
+        /// the rest, else 0.
+        abbreviated: u32 = 0,
     };
 };
 
@@ -272,22 +275,25 @@ pub const Program = struct {
                 .variable => |variable| variable,
                 else => continue,
             };
-            if (!self.canMean(field, variable.name)) continue;
+            if (!self.canMean(field, variable)) continue;
             try putFieldValue(activation, variable.name, variable.uint, T, val);
             as_written = as_written or variable.name.len == field.len;
         }
         if (as_written) return;
-        // No variable that the program reads has the plain name, so a value
-        // that does not fit an `int` is left out and is no error.
+        // No variable that the program reads has the plain name: only an
+        // unchecked program can ask for it, under a name that nothing
+        // declares. So a value that does not fit an `int` is left out.
         putFieldValue(activation, field, false, T, val) catch |err| {
             if (err != error.Overflow) return err;
         };
     }
 
-    /// Whether `full` is `name` under a prefix of the compile's container.
-    fn canMean(self: *const Program, name: []const u8, full: []const u8) bool {
+    /// Whether `name` stands for the variable: as it is, after an
+    /// abbreviation, or under a prefix of the compile's container.
+    fn canMean(self: *const Program, name: []const u8, variable: Name.Variable) bool {
+        const full = variable.name;
         if (!std.mem.endsWith(u8, full, name)) return false;
-        if (full.len == name.len) return true;
+        if (full.len == name.len or variable.abbreviated == name.len) return true;
         const head = full[0 .. full.len - name.len];
         if (head[head.len - 1] != '.') return false;
         const prefix = head[0 .. head.len - 1];

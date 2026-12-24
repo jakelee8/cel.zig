@@ -39,7 +39,12 @@ pub fn lookupName(comptime ErrorType: type, self: anytype, name: []const u8, abs
         if (environment.findVarEntry(full)) |found| {
             const spec = found.types.spec(found.type);
             const inner = if (spec == .wrapper) found.types.spec(spec.wrapper) else spec;
-            entry.found = .{ .variable = .{ .name = found.name, .bool = spec == .bool, .uint = inner == .uint } };
+            entry.found = .{ .variable = .{
+                .name = found.name,
+                .bool = spec == .bool,
+                .uint = inner == .uint,
+                .abbreviated = if (environment.standsForItself(name, absolute)) 0 else @intCast(name.len),
+            } };
             return .{ .type = try provider.import(found.types, found.type), .entry = entry };
         }
         if (environment.findConstRef(full)) |ref| {

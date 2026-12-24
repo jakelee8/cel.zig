@@ -689,7 +689,9 @@ pub const Env = struct {
         return self.findScoped(allocator, name, absolute, findEnum);
     }
 
-    /// The first of the full names of `name` that `find` knows.
+    /// The first of the full names of `name` that `find` knows. It asks for one
+    /// kind of declaration. What a name in an expression means is
+    /// `resolve.lookupName`, which asks for every kind at each prefix.
     fn findScoped(
         self: *const Env,
         allocator: std.mem.Allocator,

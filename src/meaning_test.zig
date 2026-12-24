@@ -162,6 +162,19 @@ test "a struct field goes to each variable that its name can mean" {
     try std.testing.expect(unread.bool);
 }
 
+test "a struct field reaches a variable through its abbreviation" {
+    var environment = try cel.Env.init(gpa, &.{
+        cel.abbreviation("a.x"),
+        cel.variable("a.x", cel.UintType),
+    });
+    defer environment.deinit();
+    var program = try cel.compile(gpa, &environment, "x == 3u");
+    defer program.deinit();
+    var result = try program.evaluate(gpa, .{ .x = @as(u32, 3) }, .{});
+    defer result.deinit(gpa);
+    try std.testing.expect(result.bool);
+}
+
 test "a pattern that is about no name of an expression changes nothing" {
     var environment = try cel.Env.init(gpa, &.{
         cel.variable("x", cel.MapType(cel.StringType, cel.DynType)),
