@@ -6,7 +6,6 @@ const std = @import("std");
 const ast = @import("../parse/ast.zig");
 const program_mod = @import("program.zig");
 const scope_mod = @import("scope.zig");
-const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
 

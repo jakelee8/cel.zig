@@ -1,11 +1,9 @@
 const std = @import("std");
 const ast = @import("../parse/ast.zig");
-const compiler_program = @import("../compiler/program.zig");
 const scope_mod = @import("../compiler/scope.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
 
-const MacroCall = compiler_program.MacroCall;
 
 pub fn checkHasMacro(comptime ErrorType: type, self: anytype, index: ast.Index, call: ast.Call) ErrorType!types.TypeRef {
     if (call.args.len != 1) return ErrorType.InvalidMacro;
