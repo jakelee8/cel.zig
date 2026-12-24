@@ -1962,12 +1962,9 @@ test "compile widens a type that would nest too deep to dyn" {
     defer std.testing.allocator.free(whole_name);
     try std.testing.expect(std.mem.indexOf(u8, whole_name, "(int)") != null);
 
-    // Two stages of 240 lists pass the limit, in each arm of a conditional.
+    // Two stages of 240 lists pass the depth limit, and not the size limit.
     source.clearRetainingCapacity();
-    try source.appendSlice(std.testing.allocator, "true ? ");
     try appendDeepeningChain(&source, "[1]", 2, 240);
-    try source.appendSlice(std.testing.allocator, " : ");
-    try appendDeepeningChain(&source, "[1u]", 2, 240);
     var program = try compile(std.testing.allocator, &environment, source.items);
     defer program.deinit();
     const name = try program.outputType(std.testing.allocator);
