@@ -436,6 +436,53 @@ test "regexValidator accepts what the engine of the call accepts" {
     }
 }
 
+/// A precompile of a host `matches` with flags, which fails on the flag `?`.
+fn prepareFlags(allocator: std.mem.Allocator, args: []const ?cel.Value) anyerror!*anyopaque {
+    if (args.len != 3) return error.TestUnexpectedResult;
+    const flags = args[2] orelse return error.Skip;
+    if (std.mem.eql(u8, flags.string, "?")) return error.InvalidFlags;
+    return @ptrCast(try allocator.create(u8));
+}
+
+fn evalFlags(_: std.mem.Allocator, _: *anyopaque, _: []const cel.Value) cel.env.EvalError!cel.Value {
+    return .{ .bool = true };
+}
+
+fn destroyFlags(allocator: std.mem.Allocator, ctx: *anyopaque) void {
+    allocator.destroy(@as(*u8, @ptrCast(ctx)));
+}
+
+fn boolOfThree(environment: *const cel.Env, params: []const cel.TypeRef) ?cel.TypeRef {
+    return if (params.len == 3) environment.types.builtins.bool_type else null;
+}
+
+fn trueOfThree(_: std.mem.Allocator, _: []const cel.Value) cel.env.EvalError!cel.Value {
+    return .{ .bool = true };
+}
+
+test "regexValidator hands a host matches every argument of its call" {
+    var environment = try environmentWith(&.{});
+    defer environment.deinit();
+    _ = try environment.addDynamicFunctionEx("matches", true, boolOfThree, trueOfThree, .{
+        .prepare = prepareFlags,
+        .eval = evalFlags,
+        .destroy = destroyFlags,
+    });
+    for ([_]struct { source: []const u8, issues: usize }{
+        // The pattern is the second argument of `prepare`, not the last.
+        .{ .source = "s.matches('(', 'i')", .issues = 0 },
+        .{ .source = "s.matches('b', '?')", .issues = 1 },
+        .{ .source = "s.matches(p, '?')", .issues = 0 },
+    }) |case| {
+        errdefer std.debug.print("expression {s}\n", .{case.source});
+        var program = try cel.compile(gpa, &environment, case.source);
+        defer program.deinit();
+        var issues = try cel.checker.validate.validate(gpa, &program, &.{cel.checker.validate.regexValidator});
+        defer issues.deinit();
+        try std.testing.expectEqual(case.issues, issues.issues.items.len);
+    }
+}
+
 fn evaluateMatches(allocator: std.mem.Allocator, program: *const cel.Program, activation: *const cel.Activation) !void {
     var result = try cel.evaluate(allocator, program, activation, .{});
     result.deinit(allocator);

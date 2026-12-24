@@ -435,7 +435,7 @@ pub fn precompileArguments(
 /// false only if the call has more arguments than the buffer can hold,
 /// or if the node is not a call kind. Literal string/bytes Values
 /// point into the AST string table -- the caller must not deinit them.
-fn gatherArgs(
+pub fn gatherArgs(
     program: *const Program,
     node: ast.Node,
     buffer: []?value_mod.Value,

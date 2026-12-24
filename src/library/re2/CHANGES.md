@@ -8,7 +8,7 @@ A search charges the meter of the allocator of its `Scratch`, so a budget, a dea
 
 - The forms that wrap a caller's allocator are gone: `match`, `matchString`, `find`, `findIndex`, `findSubmatch`, `findSubmatchIndex`, `findAll`, `findAllIndex`, `findAllSubmatch`, `findAllSubmatchIndex`, `matches`, `split`, `splitIterator` and the package-level `match`. `replaceAll` and its variants and `expand`, which only they used, are gone too.
 - `matchesScratchN` is public.
-- Each step of the Pike VM, the one-pass engine and the bitstate backtracker charges one regex step. Each copy or clear of capture slots and of visit marks charges its bytes.
+- Each step of the Pike VM, the one-pass engine and the bitstate backtracker charges one regex step. Each copy or clear of capture slots and of visit marks charges its bytes. A plain literal pattern is found by a substring search, which charges nothing and is linear in the text.
 - A search can return `CostBudgetExceeded`, `DeadlineExceeded` and `Cancelled`.
 
 ## Limits of a pattern

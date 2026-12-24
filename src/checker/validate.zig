@@ -2,6 +2,8 @@ const std = @import("std");
 const ast = @import("../parse/ast.zig");
 const cel_env = @import("../env/env.zig");
 const cel_time = @import("../library/cel_time.zig");
+const value_mod = @import("../env/value.zig");
+const optimize = @import("../compiler/optimize.zig");
 const program_mod = @import("../compiler/program.zig");
 const strings = @import("../parse/string_table.zig");
 
@@ -249,20 +251,17 @@ pub fn regexValidator(
         if (!std.mem.eql(u8, function.name, "matches")) continue;
         const precompile = function.precompile orelse continue;
 
-        // `s.matches(p)` or `matches(s, p)`.
-        const args = switch (node.data) {
-            .receiver_call => |call| call.args,
-            .call => |call| call.args,
-            else => continue,
-        };
-        if (args.len == 0) continue;
-        const pattern_arg = program.ast.expr_ranges.items[args.start + args.len - 1];
-        const pattern = switch (program.ast.node(pattern_arg).data) {
-            .literal_string => |id| program.ast.strings.get(id),
+        // The arguments as `precompileArguments` hands them to `prepare`. The
+        // pattern is the second one of `s.matches(p)` and `matches(s, p)`.
+        var buffer: [16]?value_mod.Value = undefined;
+        var count: usize = 0;
+        if (!optimize.gatherArgs(program, node, &buffer, &count) or count < 2) continue;
+        const pattern = switch (buffer[1] orelse continue) {
+            .string => |text| text,
             else => continue,
         };
 
-        const prepared = precompile.prepare(allocator, &.{ null, .{ .string = @constCast(pattern) } }) catch |err| {
+        const prepared = precompile.prepare(allocator, buffer[0..count]) catch |err| {
             if (err == error.Skip) continue;
             if (cel_env.isResourceError(err)) return err;
             const message = try std.fmt.allocPrint(allocator, "invalid regex pattern: \"{s}\"", .{pattern});

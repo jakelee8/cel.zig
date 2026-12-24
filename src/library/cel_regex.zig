@@ -298,9 +298,10 @@ fn replace(
     var copied: usize = 0;
     while (try found.next()) |match| {
         try out.appendSlice(allocator, text[copied..@intCast(match[0])]);
-        // Each match reads the replacement again, also where it writes
-        // nothing.
-        if (limits.Meter.of(allocator)) |meter| try meter.spend(replacement.len);
+        // A match costs a step, and reads the replacement again, also where it
+        // writes nothing. A literal pattern is found without the engine, which
+        // charges nothing then.
+        if (limits.Meter.of(allocator)) |meter| try meter.spend(limits.step + replacement.len);
         try appendReplacement(allocator, &out, replacement, text, match);
         copied = @intCast(match[1]);
     }
@@ -726,6 +727,15 @@ test "regex.replace charges the replacement that it reads for each match" {
     var program = try cel.compile(gpa, &environment, source);
     defer program.deinit();
     try std.testing.expectError(error.CostBudgetExceeded, cel.evaluate(gpa, &program, &activation, .{ .budget = 1000 }));
+}
+
+test "regex.replace charges a step for each match of a literal pattern" {
+    var meter = limits.Meter.init(std.testing.allocator, .{ .budget = 1 << 20 }).?;
+    const gpa = meter.allocator();
+    var result = try replace(gpa, repeated("a", 1000), "a", "", -1);
+    defer result.deinit(gpa);
+    try std.testing.expectEqual(0, result.string.len);
+    try std.testing.expect(meter.spent >= 1000 * limits.step);
 }
 
 fn prepareAndEval(allocator: std.mem.Allocator, pattern: []const u8) !void {

@@ -288,8 +288,8 @@ A program without `cel.regex` and `cel.re2` holds nothing of the second engine. 
 | Build | x86_64-linux | wasm32-freestanding |
 |-------|-------------:|--------------------:|
 | Small engine | 373,016 B | 308,855 B |
-| With `cel.re2` | 570,616 B | 497,235 B |
-| With `cel.re2`, without Unicode tables | 452,888 B | 386,453 B |
+| With `cel.re2` | 571,400 B | 497,623 B |
+| With `cel.re2`, without Unicode tables | 453,400 B | 386,841 B |
 
 To leave out the tables, declare this in the root file of the program:
 

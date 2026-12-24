@@ -4,8 +4,7 @@
 //! Pipeline: parse → simplify → compile (→ one-pass program when the regexp
 //! qualifies), then match with one of three engines dispatched like Go's
 //! (one-pass, bitstate backtracker, Pike VM), with Go's leftmost-first (and
-//! optional POSIX leftmost-longest) semantics. See README.md for the
-//! supported feature set.
+//! optional POSIX leftmost-longest) semantics.
 
 const regexp = @import("regexp.zig");
 
