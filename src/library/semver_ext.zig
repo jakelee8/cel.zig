@@ -297,14 +297,6 @@ fn sizeSemverValue(ptr: *const anyopaque) usize {
     return typed.size();
 }
 
-test "semver library supports validation and comparison" {
-    try expectAllTrue(semver_library, &.{
-        "isSemver('v1.0', true)",
-        "semver('v01.01', true) == semver('1.1.0')",
-        "semver('1.2.3').compareTo(semver('2.0.0')) == -1",
-    });
-}
-
 test "string of a version writes it as cel-go does" {
     try expectAllTrue(semver_library, &.{
         "string(semver('1.2.3')) == '1.2.3'",
@@ -314,24 +306,6 @@ test "string of a version writes it as cel-go does" {
         "string(semver('v00.001.00-alpha.1+007', true)) == '0.1.0-alpha.1+007'",
         "string(semver('1.2.00-1', true)) == '1.2.0-1'",
     });
-}
-
-test "semver helpers reject invalid versions and compare prereleases" {
-    try std.testing.expectError(value.RuntimeError.TypeMismatch, parseSemver(std.testing.allocator, "not-a-semver", false));
-
-    var raw = try value.string(std.testing.allocator, "v1.0");
-    defer raw.deinit(std.testing.allocator);
-    const loose = try evalIsSemver(std.testing.allocator, &.{raw});
-    try std.testing.expect(!loose.bool);
-    const normalized = try evalIsSemverNormalized(std.testing.allocator, &.{ raw, .{ .bool = true } });
-    try std.testing.expect(normalized.bool);
-
-    var alpha = try wrapSemver(std.testing.allocator, try parseSemver(std.testing.allocator, "1.0.0-alpha", false));
-    defer alpha.deinit(std.testing.allocator);
-    var release = try wrapSemver(std.testing.allocator, try parseSemver(std.testing.allocator, "1.0.0", false));
-    defer release.deinit(std.testing.allocator);
-    const comparison = try evalSemverCompareTo(std.testing.allocator, &.{ alpha, release });
-    try std.testing.expectEqual(@as(i64, -1), comparison.int);
 }
 
 test "semver-component-cast: a component above the int range is an overflow" {
@@ -369,6 +343,10 @@ test "allocation-failure-double-free: semver values report OutOfMemory" {
 test "versions are read and compared as Go reads and compares them" {
     try expectAllTrue(semver_library, &go_semver.trues);
     try expectAllFail(semver_library, &go_semver.errors);
+    try expectAllTrue(semver_library, &.{
+        "!isSemver('v1.0') && isSemver('v1.0', true) && semver('v01.01', true) == semver('1.1.0')",
+    });
+    try expectAllFail(semver_library, &.{ "semver('not-a-semver')", "semver('v1.0')" });
 }
 
 test "host-equality-escapes-limits: a version is charged by its size" {

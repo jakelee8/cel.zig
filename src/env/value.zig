@@ -695,282 +695,41 @@ pub fn unknownFromSet(set: partial.UnknownSet) Value {
     return .{ .unknown = set };
 }
 
-test "value clone and equality work recursively" {
-    var list: std.ArrayListUnmanaged(Value) = .empty;
-    defer {
-        var v: Value = .{ .list = list };
-        v.deinit(std.testing.allocator);
+test "a clone is equal, has the same type name and owns its memory" {
+    const allocator = std.testing.allocator;
+    var text = "text".*;
+    var items = [_]Value{ .{ .int = 1 }, .{ .string = &text } };
+    var entries = [_]MapEntry{.{ .key = .{ .string = &text }, .value = .{ .int = 1 } }};
+    var fields = [_]MessageField{.{ .name = &text, .value = .{ .string = &text } }};
+    var seven: Value = .{ .int = 7 };
+
+    // What a clone shares with these is memory of the stack, which `deinit`
+    // cannot free.
+    for ([_]struct { Value, []const u8 }{
+        .{ .{ .int = 42 }, "int" },
+        .{ .{ .uint = 100 }, "uint" },
+        .{ .{ .double = 3.14 }, "double" },
+        .{ .{ .bool = true }, "bool" },
+        .{ .null, "null_type" },
+        .{ .{ .string = &text }, "string" },
+        .{ .{ .bytes = &text }, "bytes" },
+        .{ .{ .timestamp = .{ .seconds = 1000, .nanos = 500 } }, "google.protobuf.Timestamp" },
+        .{ .{ .duration = .{ .seconds = 60, .nanos = 0 } }, "google.protobuf.Duration" },
+        .{ .{ .enum_value = .{ .type_name = &text, .value = 1 } }, "text" },
+        .{ optionalNone(), "optional_type" },
+        .{ .{ .optional = .{ .value = &seven } }, "optional_type" },
+        .{ .{ .type_name = &text }, "type" },
+        .{ .{ .list = .fromOwnedSlice(&items) }, "list" },
+        .{ .{ .map = .fromOwnedSlice(&entries) }, "map" },
+        .{ .{ .message = .{ .name = &text, .fields = .fromOwnedSlice(&fields) } }, "text" },
+    }) |case| {
+        const original, const type_name = case;
+        errdefer std.debug.print("{any}\n", .{original});
+        var copy = try original.clone(allocator);
+        defer copy.deinit(allocator);
+        try std.testing.expect(original.eql(copy));
+        try std.testing.expectEqualStrings(type_name, copy.typeName());
     }
-
-    try list.append(std.testing.allocator, .{ .int = 1 });
-    try list.append(std.testing.allocator, try string(std.testing.allocator, "x"));
-
-    const original: Value = .{ .list = list };
-    var cloned = try original.clone(std.testing.allocator);
-    defer cloned.deinit(std.testing.allocator);
-
-    try std.testing.expect(original.eql(cloned));
-}
-
-test "int value creation and clone" {
-    var v: Value = .{ .int = 42 };
-    var c = try v.clone(std.testing.allocator);
-    defer c.deinit(std.testing.allocator);
-
-    try std.testing.expect(v.eql(c));
-    try std.testing.expectEqual(@as(i64, 42), c.int);
-}
-
-test "uint value creation and clone" {
-    var v: Value = .{ .uint = 100 };
-    var c = try v.clone(std.testing.allocator);
-    defer c.deinit(std.testing.allocator);
-
-    try std.testing.expect(v.eql(c));
-    try std.testing.expectEqual(@as(u64, 100), c.uint);
-}
-
-test "double value creation and clone" {
-    var v: Value = .{ .double = 3.14 };
-    var c = try v.clone(std.testing.allocator);
-    defer c.deinit(std.testing.allocator);
-
-    try std.testing.expect(v.eql(c));
-    try std.testing.expectEqual(@as(f64, 3.14), c.double);
-}
-
-test "bool value creation and clone" {
-    var t: Value = .{ .bool = true };
-    const f: Value = .{ .bool = false };
-    try std.testing.expect(t.eql(.{ .bool = true }));
-    try std.testing.expect(!t.eql(f));
-
-    var tc = try t.clone(std.testing.allocator);
-    defer tc.deinit(std.testing.allocator);
-    try std.testing.expect(tc.bool);
-}
-
-test "null value creation" {
-    const v: Value = .null;
-    try std.testing.expect(v.eql(.null));
-    try std.testing.expectEqualStrings("null_type", v.typeName());
-}
-
-test "string value creation, clone, and deinit frees" {
-    var v = try string(std.testing.allocator, "hello");
-    defer v.deinit(std.testing.allocator);
-
-    try std.testing.expectEqualStrings("hello", v.string);
-
-    var c = try v.clone(std.testing.allocator);
-    defer c.deinit(std.testing.allocator);
-
-    try std.testing.expect(v.eql(c));
-    // Ensure they are separate allocations.
-    try std.testing.expect(v.string.ptr != c.string.ptr);
-}
-
-test "bytes value creation, clone, and deinit frees" {
-    var v = try bytesValue(std.testing.allocator, &.{ 0xDE, 0xAD });
-    defer v.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(@as(usize, 2), v.bytes.len);
-
-    var c = try v.clone(std.testing.allocator);
-    defer c.deinit(std.testing.allocator);
-
-    try std.testing.expect(v.eql(c));
-    try std.testing.expect(v.bytes.ptr != c.bytes.ptr);
-}
-
-test "timestamp value creation and clone" {
-    var v: Value = .{ .timestamp = .{ .seconds = 1000, .nanos = 500 } };
-    var c = try v.clone(std.testing.allocator);
-    defer c.deinit(std.testing.allocator);
-
-    try std.testing.expect(v.eql(c));
-    try std.testing.expectEqual(@as(i64, 1000), c.timestamp.seconds);
-    try std.testing.expectEqual(@as(u32, 500), c.timestamp.nanos);
-    try std.testing.expectEqualStrings("google.protobuf.Timestamp", v.typeName());
-}
-
-test "duration value creation and clone" {
-    var v: Value = .{ .duration = .{ .seconds = 60, .nanos = 0 } };
-    var c = try v.clone(std.testing.allocator);
-    defer c.deinit(std.testing.allocator);
-
-    try std.testing.expect(v.eql(c));
-    try std.testing.expectEqual(@as(i64, 60), c.duration.seconds);
-    try std.testing.expectEqualStrings("google.protobuf.Duration", v.typeName());
-}
-
-test "enum value creation and clone" {
-    var v = try enumValue(std.testing.allocator, "my.Status", 1);
-    defer v.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(@as(i32, 1), v.enum_value.value);
-    try std.testing.expectEqualStrings("my.Status", v.enum_value.type_name);
-
-    var c = try v.clone(std.testing.allocator);
-    defer c.deinit(std.testing.allocator);
-
-    try std.testing.expect(v.eql(c));
-    // Separate allocation for type_name.
-    try std.testing.expect(v.enum_value.type_name.ptr != c.enum_value.type_name.ptr);
-}
-
-test "optional value: some and none" {
-    // None.
-    const none = optionalNone();
-    try std.testing.expect(none.optional.value == null);
-    try std.testing.expectEqualStrings("optional_type", none.typeName());
-
-    // Some.
-    var some = try optionalSome(std.testing.allocator, .{ .int = 7 });
-    defer some.deinit(std.testing.allocator);
-    try std.testing.expect(some.optional.value != null);
-    try std.testing.expectEqual(@as(i64, 7), some.optional.value.?.int);
-
-    // Clone some.
-    var cloned = try some.clone(std.testing.allocator);
-    defer cloned.deinit(std.testing.allocator);
-    try std.testing.expect(some.eql(cloned));
-
-    // Clone none.
-    var cloned_none = try none.clone(std.testing.allocator);
-    defer cloned_none.deinit(std.testing.allocator);
-    try std.testing.expect(none.eql(cloned_none));
-
-    // None != Some.
-    try std.testing.expect(!none.eql(some));
-}
-
-test "type_name value creation and clone" {
-    var v = try typeNameValue(std.testing.allocator, "int");
-    defer v.deinit(std.testing.allocator);
-
-    try std.testing.expectEqualStrings("int", v.type_name);
-    try std.testing.expectEqualStrings("type", v.typeName());
-
-    var c = try v.clone(std.testing.allocator);
-    defer c.deinit(std.testing.allocator);
-    try std.testing.expect(v.eql(c));
-}
-
-test "list value creation and clone" {
-    var items: std.ArrayListUnmanaged(Value) = .empty;
-    try items.append(std.testing.allocator, .{ .int = 1 });
-    try items.append(std.testing.allocator, .{ .int = 2 });
-    try items.append(std.testing.allocator, .{ .int = 3 });
-
-    var v: Value = .{ .list = items };
-    defer v.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(@as(usize, 3), v.list.items.len);
-    try std.testing.expectEqual(@as(i64, 2), v.list.items[1].int);
-
-    var c = try v.clone(std.testing.allocator);
-    defer c.deinit(std.testing.allocator);
-    try std.testing.expect(v.eql(c));
-    try std.testing.expectEqual(@as(usize, 3), c.list.items.len);
-}
-
-test "map value creation and clone" {
-    var entries: std.ArrayListUnmanaged(MapEntry) = .empty;
-    defer {
-        for (entries.items) |*e| {
-            e.key.deinit(std.testing.allocator);
-            e.value.deinit(std.testing.allocator);
-        }
-        entries.deinit(std.testing.allocator);
-    }
-
-    try entries.append(std.testing.allocator, .{
-        .key = try string(std.testing.allocator, "a"),
-        .value = .{ .int = 1 },
-    });
-    try entries.append(std.testing.allocator, .{
-        .key = try string(std.testing.allocator, "b"),
-        .value = .{ .int = 2 },
-    });
-
-    const original: Value = .{ .map = entries };
-
-    var c = try original.clone(std.testing.allocator);
-    defer c.deinit(std.testing.allocator);
-    try std.testing.expect(original.eql(c));
-    try std.testing.expectEqual(@as(usize, 2), c.map.items.len);
-}
-
-test "message value creation and clone" {
-    var fields: std.ArrayListUnmanaged(MessageField) = .empty;
-    try fields.append(std.testing.allocator, .{
-        .name = try std.testing.allocator.dupe(u8, "x"),
-        .value = .{ .int = 10 },
-    });
-
-    const msg_name = try std.testing.allocator.dupe(u8, "example.Point");
-
-    var v: Value = .{ .message = .{
-        .name = msg_name,
-        .fields = fields,
-    } };
-    defer v.deinit(std.testing.allocator);
-
-    try std.testing.expectEqualStrings("example.Point", v.message.name);
-    try std.testing.expectEqual(@as(usize, 1), v.message.fields.items.len);
-
-    var c = try v.clone(std.testing.allocator);
-    defer c.deinit(std.testing.allocator);
-    try std.testing.expect(v.eql(c));
-    // Separate allocations.
-    try std.testing.expect(v.message.name.ptr != c.message.name.ptr);
-}
-
-test "clone of clone (deep copy verification)" {
-    var v = try string(std.testing.allocator, "deep");
-    defer v.deinit(std.testing.allocator);
-
-    var c1 = try v.clone(std.testing.allocator);
-    defer c1.deinit(std.testing.allocator);
-
-    var c2 = try c1.clone(std.testing.allocator);
-    defer c2.deinit(std.testing.allocator);
-
-    try std.testing.expect(v.eql(c1));
-    try std.testing.expect(c1.eql(c2));
-    try std.testing.expect(v.eql(c2));
-
-    // All three are separate allocations.
-    try std.testing.expect(v.string.ptr != c1.string.ptr);
-    try std.testing.expect(c1.string.ptr != c2.string.ptr);
-}
-
-test "list with nested string values clone is deep" {
-    var items: std.ArrayListUnmanaged(Value) = .empty;
-    try items.append(std.testing.allocator, try string(std.testing.allocator, "hello"));
-    try items.append(std.testing.allocator, try string(std.testing.allocator, "world"));
-
-    var v: Value = .{ .list = items };
-    defer v.deinit(std.testing.allocator);
-
-    var c = try v.clone(std.testing.allocator);
-    defer c.deinit(std.testing.allocator);
-
-    try std.testing.expect(v.eql(c));
-    // Inner strings should be separate allocations.
-    try std.testing.expect(v.list.items[0].string.ptr != c.list.items[0].string.ptr);
-}
-
-test "eql implements CEL cross-type numeric equality" {
-    // int / uint / double promote per CEL == semantics.
-    try std.testing.expect((Value{ .int = 1 }).eql(.{ .uint = 1 }));
-    try std.testing.expect((Value{ .int = 1 }).eql(.{ .double = 1.0 }));
-    try std.testing.expect((Value{ .uint = 1 }).eql(.{ .double = 1.0 }));
-    try std.testing.expect(!(Value{ .int = -1 }).eql(.{ .uint = 1 }));
-    try std.testing.expect(!(Value{ .int = 2 }).eql(.{ .double = 1.0 }));
-    // Different non-numeric types remain unequal.
-    try std.testing.expect(!(Value{ .int = 1 }).eql(.{ .bool = true }));
 }
 
 test "numbers have one exact equality" {
@@ -979,7 +738,24 @@ test "numbers have one exact equality" {
     const max_int = std.math.maxInt(i64);
     const min_int = std.math.minInt(i64);
     const max_uint = std.math.maxInt(u64);
+    var seven: Value = .{ .int = 7 };
+    var ab = [_]MapEntry{
+        .{ .key = .{ .string = @constCast("a") }, .value = .{ .int = 1 } },
+        .{ .key = .{ .string = @constCast("b") }, .value = .{ .int = 2 } },
+    };
+    var ba = [_]MapEntry{ ab[1], ab[0] };
     const cases = [_]struct { Value, Value, bool }{
+        .{ .{ .int = 1 }, .{ .uint = 1 }, true },
+        .{ .{ .int = 1 }, .{ .double = 1.0 }, true },
+        .{ .{ .uint = 1 }, .{ .double = 1.0 }, true },
+        .{ .{ .int = -1 }, .{ .uint = 1 }, false },
+        .{ .{ .int = 2 }, .{ .double = 1.0 }, false },
+        .{ .{ .int = 1 }, .{ .bool = true }, false },
+        .{ .{ .bool = true }, .{ .bool = false }, false },
+        .{ optionalNone(), .{ .optional = .{ .value = &seven } }, false },
+        // The order of a map's entries says nothing.
+        .{ .{ .map = .fromOwnedSlice(&ab) }, .{ .map = .fromOwnedSlice(&ba) }, true },
+        .{ .{ .double = nan }, .{ .double = 1.0 }, false },
         .{ .{ .int = (1 << 53) + 1 }, .{ .double = 0x1p53 }, false },
         .{ .{ .uint = (1 << 53) + 1 }, .{ .double = 0x1p53 }, false },
         .{ .{ .int = 1 << 53 }, .{ .double = 0x1p53 }, true },
@@ -1044,42 +820,6 @@ test "an integer orders against a double as the nearest double" {
         try std.testing.expectEqual(expected, a.orderNumbers(b));
         try std.testing.expectEqual(if (expected) |o| o.invert() else null, b.orderNumbers(a));
     }
-}
-
-test "eql treats NaN as never equal" {
-    const nan: Value = .{ .double = std.math.nan(f64) };
-    try std.testing.expect(!nan.eql(nan));
-    try std.testing.expect(!nan.eql(.{ .double = 1.0 }));
-    try std.testing.expect(!nan.eql(.{ .int = 0 }));
-}
-
-test "eql is order-independent for maps" {
-    const allocator = std.testing.allocator;
-
-    var lhs_entries: std.ArrayListUnmanaged(MapEntry) = .empty;
-    try lhs_entries.append(allocator, .{ .key = try string(allocator, "a"), .value = .{ .int = 1 } });
-    try lhs_entries.append(allocator, .{ .key = try string(allocator, "b"), .value = .{ .int = 2 } });
-    var lhs: Value = .{ .map = lhs_entries };
-    defer lhs.deinit(allocator);
-
-    var rhs_entries: std.ArrayListUnmanaged(MapEntry) = .empty;
-    try rhs_entries.append(allocator, .{ .key = try string(allocator, "b"), .value = .{ .int = 2 } });
-    try rhs_entries.append(allocator, .{ .key = try string(allocator, "a"), .value = .{ .int = 1 } });
-    var rhs: Value = .{ .map = rhs_entries };
-    defer rhs.deinit(allocator);
-
-    try std.testing.expect(lhs.eql(rhs));
-}
-
-test "typeName returns correct names" {
-    try std.testing.expectEqualStrings("int", (Value{ .int = 0 }).typeName());
-    try std.testing.expectEqualStrings("uint", (Value{ .uint = 0 }).typeName());
-    try std.testing.expectEqualStrings("double", (Value{ .double = 0 }).typeName());
-    try std.testing.expectEqualStrings("bool", (Value{ .bool = false }).typeName());
-    const null_val: Value = .null;
-    try std.testing.expectEqualStrings("null_type", null_val.typeName());
-    try std.testing.expectEqualStrings("list", (Value{ .list = .empty }).typeName());
-    try std.testing.expectEqualStrings("map", (Value{ .map = .empty }).typeName());
 }
 
 test "a failed clone of a map or message leaves nothing behind" {

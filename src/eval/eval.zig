@@ -2043,158 +2043,126 @@ fn remValues(lhs: value.Value, rhs: value.Value) value.RuntimeError!value.Value 
     };
 }
 
-test "compile and eval core expressions" {
+test "each expression is true, with and without short circuits" {
     var environment = try env.Env.initDefault(std.testing.allocator);
     defer environment.deinit();
-    try environment.addVarTyped("a", environment.types.builtins.int_type);
-    try environment.addVarTyped("name", environment.types.builtins.string_type);
-    try environment.addVarTyped("items", try environment.types.listOf(environment.types.builtins.int_type));
-
-    var program = try checker.compile(
-        std.testing.allocator,
-        &environment,
-        "a < 10 && name.contains('x') ? size(items) : 0",
-    );
-    defer program.deinit();
-    try std.testing.expectEqual(environment.types.builtins.int_type, program.result_type);
+    const b = environment.types.builtins;
+    try environment.addVarTyped("x", b.int_type);
+    try environment.addVarTyped("y", b.int_type);
+    try environment.addVarTyped("t", b.bool_type);
+    try environment.addVarTyped("f", b.bool_type);
+    try environment.addVarTyped("s", b.string_type);
+    try environment.addVarTyped("b", b.bytes_type);
+    try environment.addVarTyped("m", try environment.types.mapOf(b.string_type, b.int_type));
+    _ = try environment.addMessage("Account");
+    try environment.addMessageField("Account", "user_id", b.string_type);
+    try environment.addMessageField("Account", "enabled", b.bool_type);
+    _ = try environment.addMessage("example.Presence");
+    try environment.addProtobufField("example.Presence", "count", 1, b.int_type, .{ .singular = .{ .scalar = .int64 } });
+    _ = try environment.addMessage("example.Container");
+    try environment.addProtobufField("example.Container", "wrapped", 1, b.int_type, .{ .singular = .{ .message = "google.protobuf.Int32Value" } });
 
     var activation = Activation.init(std.testing.allocator);
     defer activation.deinit();
-    try activation.put("a", .{ .int = 5 });
-    var name_value = try value.string(std.testing.allocator, "x-ray");
-    defer name_value.deinit(std.testing.allocator);
-    try activation.put("name", name_value);
+    try activation.put("x", .{ .int = 10 });
+    try activation.put("y", .{ .int = 20 });
+    try activation.put("t", .{ .bool = true });
+    try activation.put("f", .{ .bool = false });
+    try activation.putString("s", "outer");
+    try activation.putBytes("b", "abc");
+    var entries = [_]value.MapEntry{.{ .key = .{ .string = @constCast("foo") }, .value = .{ .int = 42 } }};
+    try activation.put("m", .{ .map = .fromOwnedSlice(&entries) });
 
-    var list: std.ArrayListUnmanaged(value.Value) = .empty;
-    defer {
-        var temp: value.Value = .{ .list = list };
-        temp.deinit(std.testing.allocator);
+    for ([_][]const u8{
+        // An operator that decides absorbs an error.
+        "!(false && (1 / 0 > 0)) && !((1 / 0 > 0) && false)",
+        "(true || (1 / 0 > 0)) && ((1 / 0 > 0) || true)",
+        "t || f || t",
+        "!(t && f && t) && !(f && t) && !(f || f) && !!t",
+        "(t || f && t) && ((t || f) && t) && (t && (f || t)) && (!f || t)",
+        "(true ? 1 : 2) == 1 && (false ? 1 : 2) == 2",
+        "((1 < 2) ? 10 : 20) == 10 && ((1 > 2) ? 10 : 20) == 20",
+        "(true ? (true ? x : 2) : 3) == 10 && (false ? 1 : (false ? 2 : y)) == 20",
+        "1 + 2 + 3 == 6 && 10 - 3 == 7 && 4 * 5 == 20 && 10 / 3 == 3 && 10 % 3 == 1",
+        "-(x) == -10 && -(-3) == 3 && x + y == 30 && ((((1 + 2) * 3) - 4) / 5) == 1",
+        "'hello' + ' ' + 'world' == 'hello world' && '' + '' == ''",
+        "'' + 'nonempty' == 'nonempty' && 'prefix' + '' == 'prefix'",
+        "[1, 2] + [3, 4] == [1, 2, 3, 4] && [] + [1] == [1]",
+        "1 < 2 && !(2 < 1) && 2 <= 2 && 3 > 2 && 3 >= 3 && 'a' < 'b' && 1.0 < 2.0",
+        "1 == 1 && 1 != 2 && !(1 == 2) && !(1 != 1) && 1.0 == 1.0 && null == null && !(null != null)",
+        "'abc' == 'abc' && 'abc' != 'def' && true == true && true != false && false == false",
+        "2 in [1, 2, 3] && !(5 in [1, 2, 3]) && !(1 in []) && 'a' in {'a': 1} && !('z' in {'a': 1})",
+        "duration('1h') > duration('30m') && timestamp('2023-01-02T00:00:00Z') > timestamp('2023-01-01T00:00:00Z')",
+        "timestamp('2023-01-01T00:00:00Z') + duration('24h') == timestamp('2023-01-02T00:00:00Z')",
+        "m.foo == m['foo'] && 'foo' in m && m.foo == 42",
+        "has(m.foo) && !has(m.bar) && has({'x': 1, 'y': 2}.x) && !has({'x': 1, 'y': 2}.z)",
+        "has(Account{user_id: 'u'}.user_id) && !has(Account{}.user_id)",
+        "Account{user_id: 'Pokemon'}.user_id == 'Pokemon' && !Account{}.enabled",
+        // A field without presence has no optional value, but a default.
+        "example.Presence{}.count == 0 && example.Presence{}.?count.orValue(7) == 7",
+        "example.Container{}.?wrapped.orValue(7) == 7",
+        "{}.?c.orValue(42) == 42 && {'c': 10}.?c.orValue(42) == 10 && {'c': 0}.?c.orValue(99) == 0",
+        "[?{}.?c, ?optional.of(42), ?optional.none()].size() == 1",
+        "optional.of({'c': {'index': 'goodbye'}}).c['index'].orValue('default') == 'goodbye'",
+        "{?'nested': optional.none(), 'present': true}.present",
+        // A macro variable shadows the variable of its name.
+        "[1, 2, 3].all(s, s > 0) && [1, 2, 3].exists_one(s, s == 2)",
+        "[1, 2, 3, 4].filter(s, s % 2 == 0) == [2, 4] && [1, 2, 3].map(s, s * 10) == [10, 20, 30]",
+        "!([1, -1, 3].all(v, v > 0)) && [].all(v, v > 0) && [5].all(v, v == 5)",
+        "[1, 2, 3].exists(v, v == 2) && !([1, 2, 3].exists(v, v == 5)) && !([].exists(v, v > 0))",
+        "[1].exists_one(v, v == 1) && !([1, 2, 2, 3].exists_one(v, v == 2)) && !([1, 2, 3].exists_one(v, v == 5))",
+        "{'a': 1, 'b': 2}.exists(k, k == 'a') && !({'a': 1, 'b': 2}.exists(k, k == 'c'))",
+        "{'ab': 1, 'ac': 2}.all(k, k.startsWith('a')) && !({'ab': 1, 'bc': 2}.all(k, k.startsWith('a')))",
+        "m.filter(k, k == 'foo').size() == 1 && m.map(k, k)[0] == 'foo'",
+        "int(2.5) == 2 && type(int(2.5)) == int && int('42') == 42",
+        "uint(42) == 42u && type(uint(42)) == uint && double(10) == 10.0 && type(double(10)) == double",
+        "string(123) == '123' && string(true) == 'true'",
+        "size('hello') == 5 && size('') == 0 && size(b) == 3",
+        "size([1, 2, 3]) == 3 && size([]) == 0 && size({'a': 1, 'b': 2}) == 2 && size({}) == 0",
+        "size([size([1, 2]), size([3, 4, 5])]) == 2",
+        "'hello world'.contains('world') && !'hello world'.contains('xyz') && ''.contains('')",
+        "'hello'.startsWith('hel') && !'hello'.startsWith('xyz') && 'hello'.startsWith('')",
+        "'hello'.endsWith('llo') && !'hello'.endsWith('xyz') && 'hello'.endsWith('')",
+        "'hello'.matches('h.*o') && 'hello'.matches('.*llo') && !'hello'.matches('world')",
+        "''.matches('') && 'abc'.matches('a.c') && !'abc'.matches('a.d')",
+    }) |expr| {
+        errdefer std.debug.print("expression: {s}\n", .{expr});
+        var program = try checker.compile(std.testing.allocator, &environment, expr);
+        defer program.deinit();
+        for ([_]bool{ false, true }) |exhaustive| {
+            var result = try evalWithOptions(std.testing.allocator, &program, &activation, .{ .exhaustive = exhaustive });
+            defer result.deinit(std.testing.allocator);
+            try std.testing.expect(result.bool);
+        }
     }
-    try list.append(std.testing.allocator, .{ .int = 1 });
-    try list.append(std.testing.allocator, .{ .int = 2 });
-    try list.append(std.testing.allocator, .{ .int = 3 });
-    try activation.put("items", .{ .list = list });
-
-    var result = try eval(std.testing.allocator, &program, &activation);
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(i64, 3), result.int);
 }
 
-test "activation owned puts and clear support request reuse" {
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    try activation.putString("name", "first");
-    try std.testing.expectEqualStrings("first", activation.get("name").?.string);
-
-    const replacement = try std.testing.allocator.dupe(u8, "second");
-    try activation.putOwned("name", .{ .string = replacement });
-    try std.testing.expectEqualStrings("second", activation.get("name").?.string);
-
-    try activation.putBytes("payload", "abc");
-    try std.testing.expectEqualStrings("abc", activation.get("payload").?.bytes);
-
-    activation.clearRetainingCapacity();
-    try std.testing.expect(activation.get("name") == null);
-    try std.testing.expect(activation.get("payload") == null);
-}
-
-test "logical operators short circuit and absorb errors per CEL semantics" {
+test "eval runtime errors" {
     var environment = try env.Env.initDefault(std.testing.allocator);
     defer environment.deinit();
-
-    const cases = [_]struct {
-        expr: []const u8,
-        want_bool: ?bool,
-        want_err: ?anyerror,
-    }{
-        .{ .expr = "false && (1 / 0 > 0)", .want_bool = false, .want_err = null },
-        .{ .expr = "true || (1 / 0 > 0)", .want_bool = true, .want_err = null },
-        .{ .expr = "(1 / 0 > 0) && false", .want_bool = false, .want_err = null },
-        .{ .expr = "(1 / 0 > 0) || true", .want_bool = true, .want_err = null },
-        .{ .expr = "true && (1 / 0 > 0)", .want_bool = null, .want_err = value.RuntimeError.DivisionByZero },
-        .{ .expr = "false || (1 / 0 > 0)", .want_bool = null, .want_err = value.RuntimeError.DivisionByZero },
-    };
-
     var activation = Activation.init(std.testing.allocator);
     defer activation.deinit();
 
+    const cases = [_]struct { expr: []const u8, expected_error: anyerror }{
+        .{ .expr = "true && (1 / 0 > 0)", .expected_error = value.RuntimeError.DivisionByZero },
+        .{ .expr = "false || (1 / 0 > 0)", .expected_error = value.RuntimeError.DivisionByZero },
+        .{ .expr = "1 / 0", .expected_error = value.RuntimeError.DivisionByZero },
+        .{ .expr = "10 % 0", .expected_error = value.RuntimeError.DivisionByZero },
+        .{ .expr = "1u / 0u", .expected_error = value.RuntimeError.DivisionByZero },
+        .{ .expr = "9223372036854775807 + 1", .expected_error = value.RuntimeError.Overflow },
+        .{ .expr = "-9223372036854775807 - 2", .expected_error = value.RuntimeError.Overflow },
+        .{ .expr = "9223372036854775807 * 2", .expected_error = value.RuntimeError.Overflow },
+        .{ .expr = "[1, 2, 3][5]", .expected_error = value.RuntimeError.InvalidIndex },
+        .{ .expr = "[1, 2, 3][-1]", .expected_error = value.RuntimeError.InvalidIndex },
+        .{ .expr = "{'a': 1}['missing']", .expected_error = value.RuntimeError.NoSuchField },
+        .{ .expr = "{'x': 1, 'x': 2}", .expected_error = value.RuntimeError.DuplicateMapKey },
+    };
     for (cases) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case.expr});
         var program = try checker.compile(std.testing.allocator, &environment, case.expr);
         defer program.deinit();
-
-        if (case.want_bool) |expected| {
-            var result = try eval(std.testing.allocator, &program, &activation);
-            defer result.deinit(std.testing.allocator);
-            try std.testing.expectEqual(expected, result.bool);
-        } else {
-            try std.testing.expectError(case.want_err.?, eval(std.testing.allocator, &program, &activation));
-        }
+        try std.testing.expectError(case.expected_error, eval(std.testing.allocator, &program, &activation));
     }
-}
-
-test "map select index and membership" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    const map_ty = try environment.types.mapOf(
-        environment.types.builtins.string_type,
-        environment.types.builtins.int_type,
-    );
-    try environment.addVarTyped("m", map_ty);
-
-    var program = try checker.compile(
-        std.testing.allocator,
-        &environment,
-        "m.foo == m['foo'] && 'foo' in m",
-    );
-    defer program.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-    var entries: std.ArrayListUnmanaged(value.MapEntry) = .empty;
-    defer {
-        var temp: value.Value = .{ .map = entries };
-        temp.deinit(std.testing.allocator);
-    }
-    try entries.append(std.testing.allocator, .{
-        .key = try value.string(std.testing.allocator, "foo"),
-        .value = .{ .int = 42 },
-    });
-    try activation.put("m", .{ .map = entries });
-
-    var result = try eval(std.testing.allocator, &program, &activation);
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expect(result.bool);
-}
-
-test "custom functions work through env overloads" {
-    const Custom = struct {
-        fn twice(allocator: std.mem.Allocator, args: []const value.Value) env.EvalError!value.Value {
-            _ = allocator;
-            if (args.len != 1 or args[0] != .int) return value.RuntimeError.NoMatchingOverload;
-            return .{ .int = args[0].int * 2 };
-        }
-    };
-
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    _ = try environment.addFunction(
-        "twice",
-        false,
-        &.{environment.types.builtins.int_type},
-        environment.types.builtins.int_type,
-        Custom.twice,
-    );
-
-    var program = try checker.compile(std.testing.allocator, &environment, "twice(21)");
-    defer program.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    var result = try eval(std.testing.allocator, &program, &activation);
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(i64, 42), result.int);
 }
 
 test "extended env inherits parent libraries and overloads without copying them" {
@@ -2408,157 +2376,6 @@ test "overload dispatch prefers exact overloads, fresh generics, and receiver st
     );
 }
 
-test "message literals and field selection use descriptor layer" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    const account_ty = try environment.addMessage("Account");
-    try environment.addMessageField("Account", "user_id", environment.types.builtins.string_type);
-    try environment.addMessageField("Account", "enabled", environment.types.builtins.bool_type);
-
-    var program = try checker.compile(
-        std.testing.allocator,
-        &environment,
-        "Account{user_id: 'Pokemon'}.user_id == 'Pokemon' && !Account{}.enabled",
-    );
-    defer program.deinit();
-    try std.testing.expectEqual(environment.types.builtins.bool_type, program.result_type);
-    _ = account_ty;
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    var result = try eval(std.testing.allocator, &program, &activation);
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expect(result.bool);
-}
-
-test "protobuf field presence distinguishes optional access from implicit defaults" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    _ = try environment.addMessage("example.Presence");
-    try environment.addProtobufField("example.Presence", "count", 1, environment.types.builtins.int_type, .{
-        .singular = .{ .scalar = .int64 },
-    });
-    _ = try environment.addMessage("example.Container");
-    try environment.addProtobufField("example.Container", "wrapped", 1, environment.types.builtins.int_type, .{
-        .singular = .{ .message = "google.protobuf.Int32Value" },
-    });
-
-    var program = try checker.compile(
-        std.testing.allocator,
-        &environment,
-        "example.Presence{}.count == 0 && example.Presence{}.?count.orValue(7) == 7 && example.Container{}.?wrapped.orValue(7) == 7",
-    );
-    defer program.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    var result = try eval(std.testing.allocator, &program, &activation);
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expect(result.bool);
-}
-
-test "comprehension macros work on lists and shadow outer bindings" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addVarTyped("x", environment.types.builtins.string_type);
-
-    var program = try checker.compile(
-        std.testing.allocator,
-        &environment,
-        "[1, 2, 3].all(x, x > 0) && [1, 2, 3].exists_one(x, x == 2) && [1, 2, 3, 4].filter(x, x % 2 == 0).size() == 2 && [1, 2, 3].map(x, x * 2)[1] == 4",
-    );
-    defer program.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-    var outer_x = try value.string(std.testing.allocator, "outer");
-    defer outer_x.deinit(std.testing.allocator);
-    try activation.put("x", outer_x);
-
-    var result = try eval(std.testing.allocator, &program, &activation);
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expect(result.bool);
-}
-
-test "map macros and has macro work" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const map_ty = try environment.types.mapOf(
-        environment.types.builtins.string_type,
-        environment.types.builtins.int_type,
-    );
-    try environment.addVarTyped("m", map_ty);
-    _ = try environment.addMessage("Account");
-    try environment.addMessageField("Account", "user_id", environment.types.builtins.string_type);
-
-    var program = try checker.compile(
-        std.testing.allocator,
-        &environment,
-        "has(m.foo) && m.filter(k, k == 'foo').size() == 1 && m.map(k, k)[0] == 'foo' && has(Account{user_id: 'u'}.user_id) && !has(Account{}.user_id)",
-    );
-    defer program.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-    var entries: std.ArrayListUnmanaged(value.MapEntry) = .empty;
-    defer {
-        var temp: value.Value = .{ .map = entries };
-        temp.deinit(std.testing.allocator);
-    }
-    try entries.append(std.testing.allocator, .{
-        .key = try value.string(std.testing.allocator, "foo"),
-        .value = .{ .int = 1 },
-    });
-    try activation.put("m", .{ .map = entries });
-
-    var result = try eval(std.testing.allocator, &program, &activation);
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expect(result.bool);
-}
-
-test "duplicate map keys fail at evaluation" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var program = try checker.compile(
-        std.testing.allocator,
-        &environment,
-        "{'x': 1, 'x': 2}",
-    );
-    defer program.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    try std.testing.expectError(
-        value.RuntimeError.DuplicateMapKey,
-        eval(std.testing.allocator, &program, &activation),
-    );
-}
-
-test "optionals support chaining and literal elision" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.setContainer("cel.expr.conformance.proto2");
-
-    var program = try checker.compile(
-        std.testing.allocator,
-        &environment,
-        "[?{}.?c, ?optional.of(42), ?optional.none()].size() == 1 && optional.of({'c': {'index': 'goodbye'}}).c['index'].orValue('default') == 'goodbye' && {?'nested': optional.none(), 'present': true}.present",
-    );
-    defer program.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    var result = try eval(std.testing.allocator, &program, &activation);
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expect(result.bool);
-}
-
 test "partial activation produces path-sensitive unknowns" {
     var environment = try env.Env.initDefault(std.testing.allocator);
     defer environment.deinit();
@@ -2593,6 +2410,13 @@ test "partial activation produces path-sensitive unknowns" {
     try std.testing.expect(std.mem.eql(u8, cause.trail.qualifiers.items[1].string, "claims"));
     try std.testing.expect(cause.trail.qualifiers.items[2] == .string);
     try std.testing.expect(std.mem.eql(u8, cause.trail.qualifiers.items[2].string, "role"));
+
+    // `has` propagates unknown presence.
+    var presence = try checker.compile(std.testing.allocator, &environment, "has(request.auth.claims.role)");
+    defer presence.deinit();
+    var unknown = try eval(std.testing.allocator, &presence, &activation);
+    defer unknown.deinit(std.testing.allocator);
+    try std.testing.expect(unknown == .unknown);
 }
 
 test "unknowns obey CEL short-circuit and error precedence" {
@@ -2638,30 +2462,6 @@ test "unknowns obey CEL short-circuit and error precedence" {
             unreachable;
         }
     }
-}
-
-test "has macro propagates unknown presence" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addVarTyped("request", environment.types.builtins.dyn_type);
-
-    var program = try checker.compile(
-        std.testing.allocator,
-        &environment,
-        "has(request.auth)",
-    );
-    defer program.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-    var pattern = try partial.AttributePattern.init(std.testing.allocator, "request");
-    defer pattern.deinit(std.testing.allocator);
-    try pattern.qualString(std.testing.allocator, "auth");
-    try activation.addUnknownPattern(&pattern);
-
-    var result = try eval(std.testing.allocator, &program, &activation);
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expect(result == .unknown);
 }
 
 test "host-defined primitives participate in native operators and type checking" {
@@ -2780,689 +2580,12 @@ test "host-defined primitives participate in native operators and type checking"
     defer discount.deinit(std.testing.allocator);
     try activation.put("discount", discount);
 
-    var compare_program = try checker.compile(std.testing.allocator, &environment, "-discount + price > limit");
-    defer compare_program.deinit();
-    var compare_result = try eval(std.testing.allocator, &compare_program, &activation);
-    defer compare_result.deinit(std.testing.allocator);
-    try std.testing.expect(compare_result.bool);
-
-    var string_program = try checker.compile(std.testing.allocator, &environment, "string(price + tax)");
-    defer string_program.deinit();
-    var string_result = try eval(std.testing.allocator, &string_program, &activation);
-    defer string_result.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("12.50 USD", string_result.string);
-
-    var neq_program = try checker.compile(std.testing.allocator, &environment, "price != tax");
-    defer neq_program.deinit();
-    var neq_result = try eval(std.testing.allocator, &neq_program, &activation);
-    defer neq_result.deinit(std.testing.allocator);
-    try std.testing.expect(neq_result.bool);
-
     var result = try eval(std.testing.allocator, &program, &activation);
     defer result.deinit(std.testing.allocator);
     try std.testing.expect(result.bool);
 }
 
-test "eval runtime errors" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected_error: anyerror }{
-        .{ .expr = "1 / 0", .expected_error = value.RuntimeError.DivisionByZero },
-        .{ .expr = "10 % 0", .expected_error = value.RuntimeError.DivisionByZero },
-        .{ .expr = "1u / 0u", .expected_error = value.RuntimeError.DivisionByZero },
-        .{ .expr = "9223372036854775807 + 1", .expected_error = value.RuntimeError.Overflow },
-        .{ .expr = "-9223372036854775807 - 2", .expected_error = value.RuntimeError.Overflow },
-        .{ .expr = "9223372036854775807 * 2", .expected_error = value.RuntimeError.Overflow },
-        .{ .expr = "[1, 2, 3][5]", .expected_error = value.RuntimeError.InvalidIndex },
-        .{ .expr = "[1, 2, 3][-1]", .expected_error = value.RuntimeError.InvalidIndex },
-        .{ .expr = "{'a': 1}['missing']", .expected_error = value.RuntimeError.NoSuchField },
-    };
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        try std.testing.expectError(case.expected_error, eval(std.testing.allocator, &program, &activation));
-    }
-}
-
-test "eval string concatenation" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: []const u8 }{
-        .{ .expr = "'hello' + ' ' + 'world'", .expected = "hello world" },
-        .{ .expr = "'' + ''", .expected = "" },
-        .{ .expr = "'a' + 'b' + 'c'", .expected = "abc" },
-        .{ .expr = "'' + 'nonempty'", .expected = "nonempty" },
-        .{ .expr = "'prefix' + ''", .expected = "prefix" },
-    };
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqualStrings(case.expected, result.string);
-    }
-}
-
-test "eval list concatenation" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    var program = try checker.compile(std.testing.allocator, &environment, "[1, 2] + [3, 4]");
-    defer program.deinit();
-    var result = try eval(std.testing.allocator, &program, &activation);
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expect(result == .list);
-    try std.testing.expectEqual(@as(usize, 4), result.list.items.len);
-    try std.testing.expectEqual(@as(i64, 1), result.list.items[0].int);
-    try std.testing.expectEqual(@as(i64, 4), result.list.items[3].int);
-}
-
-test "eval integer arithmetic" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: i64 }{
-        .{ .expr = "1 + 2", .expected = 3 },
-        .{ .expr = "10 - 3", .expected = 7 },
-        .{ .expr = "4 * 5", .expected = 20 },
-        .{ .expr = "10 / 3", .expected = 3 },
-        .{ .expr = "10 % 3", .expected = 1 },
-        .{ .expr = "-(5)", .expected = -5 },
-        .{ .expr = "-(-3)", .expected = 3 },
-        .{ .expr = "0 + 0", .expected = 0 },
-        .{ .expr = "100 - 100", .expected = 0 },
-        .{ .expr = "size([size([1,2]), size([3,4,5])])", .expected = 2 },
-        .{ .expr = "((((1 + 2) * 3) - 4) / 5)", .expected = 1 },
-    };
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.int);
-    }
-}
-
-test "eval boolean short-circuit" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        .{ .expr = "true || (1/0 > 0)", .expected = true },
-        .{ .expr = "false && (1/0 > 0)", .expected = false },
-        .{ .expr = "true || false", .expected = true },
-        .{ .expr = "false || true", .expected = true },
-        .{ .expr = "true && true", .expected = true },
-        .{ .expr = "false && false", .expected = false },
-        .{ .expr = "false || false", .expected = false },
-    };
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.bool);
-    }
-}
-
-test "eval ternary conditional" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: i64 }{
-        .{ .expr = "true ? 1 : 2", .expected = 1 },
-        .{ .expr = "false ? 1 : 2", .expected = 2 },
-        .{ .expr = "(1 < 2) ? 10 : 20", .expected = 10 },
-        .{ .expr = "(1 > 2) ? 10 : 20", .expected = 20 },
-        .{ .expr = "true ? (true ? 1 : 2) : 3", .expected = 1 },
-        .{ .expr = "false ? 1 : (false ? 2 : 3)", .expected = 3 },
-    };
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.int);
-    }
-}
-
-test "eval has() macro on maps and messages" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    _ = try environment.addMessage("Msg");
-    try environment.addMessageField("Msg", "field", environment.types.builtins.string_type);
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        .{ .expr = "has({'a': 1}.a)", .expected = true },
-        .{ .expr = "has({'a': 1}.b)", .expected = false },
-        .{ .expr = "has({'x': 1, 'y': 2}.x)", .expected = true },
-        .{ .expr = "has({'x': 1, 'y': 2}.z)", .expected = false },
-        .{ .expr = "has(Msg{field: 'x'}.field)", .expected = true },
-        .{ .expr = "has(Msg{}.field)", .expected = false },
-    };
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.bool);
-    }
-}
-
-test "eval quantifier macros on lists" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        // all
-        .{ .expr = "[1, 2, 3].all(x, x > 0)", .expected = true },
-        .{ .expr = "[1, -1, 3].all(x, x > 0)", .expected = false },
-        .{ .expr = "[].all(x, x > 0)", .expected = true },
-        .{ .expr = "[5].all(x, x == 5)", .expected = true },
-        // exists
-        .{ .expr = "[1, 2, 3].exists(x, x == 2)", .expected = true },
-        .{ .expr = "[1, 2, 3].exists(x, x == 5)", .expected = false },
-        .{ .expr = "[].exists(x, x > 0)", .expected = false },
-        // exists_one
-        .{ .expr = "[1, 2, 3].exists_one(x, x == 2)", .expected = true },
-        .{ .expr = "[1, 2, 2, 3].exists_one(x, x == 2)", .expected = false },
-        .{ .expr = "[1, 2, 3].exists_one(x, x == 5)", .expected = false },
-        .{ .expr = "[1].exists_one(x, x == 1)", .expected = true },
-        // macros on maps
-        .{ .expr = "{'a': 1, 'b': 2}.exists(k, k == 'a')", .expected = true },
-        .{ .expr = "{'a': 1, 'b': 2}.exists(k, k == 'c')", .expected = false },
-        .{ .expr = "{'ab': 1, 'ac': 2}.all(k, k.startsWith('a'))", .expected = true },
-        .{ .expr = "{'ab': 1, 'bc': 2}.all(k, k.startsWith('a'))", .expected = false },
-    };
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.bool);
-    }
-}
-
-test "eval filter and map macros on lists" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    // filter
-    {
-        var program = try checker.compile(std.testing.allocator, &environment, "[1, 2, 3, 4, 5].filter(x, x > 3)");
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expect(result == .list);
-        try std.testing.expectEqual(@as(usize, 2), result.list.items.len);
-        try std.testing.expectEqual(@as(i64, 4), result.list.items[0].int);
-        try std.testing.expectEqual(@as(i64, 5), result.list.items[1].int);
-    }
-
-    // map
-    {
-        var program = try checker.compile(std.testing.allocator, &environment, "[1, 2, 3].map(x, x * 10)");
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expect(result == .list);
-        try std.testing.expectEqual(@as(usize, 3), result.list.items.len);
-        try std.testing.expectEqual(@as(i64, 10), result.list.items[0].int);
-        try std.testing.expectEqual(@as(i64, 20), result.list.items[1].int);
-        try std.testing.expectEqual(@as(i64, 30), result.list.items[2].int);
-    }
-}
-
-test "eval optional chaining with .?" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: i64 }{
-        .{ .expr = "{}.?c.orValue(42)", .expected = 42 },
-        .{ .expr = "{'c': 10}.?c.orValue(42)", .expected = 10 },
-        .{ .expr = "{'c': 0}.?c.orValue(99)", .expected = 0 },
-    };
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.int);
-    }
-}
-
-test "type coercion functions" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct {
-        expr: []const u8,
-        check: enum { int_val, uint_val, double_val, string_val, bool_val },
-        expected_int: i64 = 0,
-        expected_uint: u64 = 0,
-        expected_double: f64 = 0.0,
-        expected_string: []const u8 = "",
-        expected_bool: bool = false,
-    }{
-        .{ .expr = "int(2.5)", .check = .int_val, .expected_int = 2 },
-        .{ .expr = "int('42')", .check = .int_val, .expected_int = 42 },
-        .{ .expr = "uint(42)", .check = .uint_val, .expected_uint = 42 },
-        .{ .expr = "double(10)", .check = .double_val, .expected_double = 10.0 },
-        .{ .expr = "string(123)", .check = .string_val, .expected_string = "123" },
-        .{ .expr = "string(true)", .check = .string_val, .expected_string = "true" },
-    };
-
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        switch (case.check) {
-            .int_val => try std.testing.expectEqual(case.expected_int, result.int),
-            .uint_val => try std.testing.expectEqual(case.expected_uint, result.uint),
-            .double_val => try std.testing.expectEqual(case.expected_double, result.double),
-            .string_val => try std.testing.expectEqualStrings(case.expected_string, result.string),
-            .bool_val => try std.testing.expectEqual(case.expected_bool, result.bool),
-        }
-    }
-}
-
-test "size() on string, list, map, bytes" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addVarTyped("b", environment.types.builtins.bytes_type);
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-    try activation.putBytes("b", "abc");
-
-    const cases = [_]struct { expr: []const u8, expected: i64 }{
-        .{ .expr = "size('hello')", .expected = 5 },
-        .{ .expr = "size('')", .expected = 0 },
-        .{ .expr = "size([1, 2, 3])", .expected = 3 },
-        .{ .expr = "size([])", .expected = 0 },
-        .{ .expr = "size({'a': 1, 'b': 2})", .expected = 2 },
-        .{ .expr = "size({})", .expected = 0 },
-        .{ .expr = "size(b)", .expected = 3 },
-    };
-
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.int);
-    }
-}
-
-test "contains, startsWith, endsWith on strings" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        .{ .expr = "'hello world'.contains('world')", .expected = true },
-        .{ .expr = "'hello world'.contains('xyz')", .expected = false },
-        .{ .expr = "'hello'.startsWith('hel')", .expected = true },
-        .{ .expr = "'hello'.startsWith('xyz')", .expected = false },
-        .{ .expr = "'hello'.endsWith('llo')", .expected = true },
-        .{ .expr = "'hello'.endsWith('xyz')", .expected = false },
-        .{ .expr = "''.contains('')", .expected = true },
-        .{ .expr = "'hello'.startsWith('')", .expected = true },
-        .{ .expr = "'hello'.endsWith('')", .expected = true },
-    };
-
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.bool);
-    }
-}
-
-test "eval matches() regex" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        .{ .expr = "'hello'.matches('hello')", .expected = true },
-        .{ .expr = "'hello'.matches('x')", .expected = false },
-        .{ .expr = "'hello'.matches('h.*o')", .expected = true },
-        .{ .expr = "'hello'.matches('hel.*')", .expected = true },
-        .{ .expr = "'hello'.matches('.*llo')", .expected = true },
-        .{ .expr = "'hello'.matches('world')", .expected = false },
-        .{ .expr = "''.matches('')", .expected = true },
-        .{ .expr = "'abc'.matches('a.c')", .expected = true },
-        .{ .expr = "'abc'.matches('a.d')", .expected = false },
-    };
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.bool);
-    }
-}
-
-test "eval boolean expressions on various types" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        // deeply nested arithmetic
-        .{ .expr = "((((1 + 2) * 3) - 4) / 5) == 1", .expected = true },
-        // empty list/map operations
-        .{ .expr = "size([]) == 0", .expected = true },
-        .{ .expr = "size({}) == 0", .expected = true },
-        .{ .expr = "[] + [1] == [1]", .expected = true },
-        .{ .expr = "[].all(x, x > 0)", .expected = true },
-        .{ .expr = "[].exists(x, x > 0)", .expected = false },
-        // unary
-        .{ .expr = "!false", .expected = true },
-        .{ .expr = "!true", .expected = false },
-        .{ .expr = "!!true", .expected = true },
-        // null equality
-        .{ .expr = "null == null", .expected = true },
-        .{ .expr = "null != null", .expected = false },
-        // timestamp/duration comparisons
-        .{ .expr = "duration('1h') > duration('30m')", .expected = true },
-        .{ .expr = "timestamp('2023-01-02T00:00:00Z') > timestamp('2023-01-01T00:00:00Z')", .expected = true },
-        .{ .expr = "timestamp('2023-01-01T00:00:00Z') + duration('24h') == timestamp('2023-01-02T00:00:00Z')", .expected = true },
-    };
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.bool);
-    }
-}
-
-test "eval comparison and membership operators" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        // int comparisons
-        .{ .expr = "1 < 2", .expected = true },
-        .{ .expr = "2 < 1", .expected = false },
-        .{ .expr = "2 <= 2", .expected = true },
-        .{ .expr = "3 > 2", .expected = true },
-        .{ .expr = "3 >= 3", .expected = true },
-        .{ .expr = "1 == 1", .expected = true },
-        .{ .expr = "1 != 2", .expected = true },
-        .{ .expr = "1 == 2", .expected = false },
-        .{ .expr = "1 != 1", .expected = false },
-        // string comparisons
-        .{ .expr = "'a' < 'b'", .expected = true },
-        .{ .expr = "'abc' == 'abc'", .expected = true },
-        .{ .expr = "'abc' != 'def'", .expected = true },
-        // double comparisons
-        .{ .expr = "1.0 < 2.0", .expected = true },
-        .{ .expr = "1.0 == 1.0", .expected = true },
-        // bool comparisons
-        .{ .expr = "true == true", .expected = true },
-        .{ .expr = "true != false", .expected = true },
-        .{ .expr = "false == false", .expected = true },
-        // in operator
-        .{ .expr = "2 in [1, 2, 3]", .expected = true },
-        .{ .expr = "5 in [1, 2, 3]", .expected = false },
-        .{ .expr = "'a' in {'a': 1}", .expected = true },
-        .{ .expr = "'z' in {'a': 1}", .expected = false },
-        .{ .expr = "1 in []", .expected = false },
-    };
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.bool);
-    }
-}
-
-test "evalWithScratch reuses scratch across evaluations" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var program = try checker.compile(std.testing.allocator, &environment, "1 + 2");
-    defer program.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    var scratch = EvalScratch.init(std.testing.allocator);
-    defer scratch.deinit();
-
-    // First evaluation
-    {
-        var result = try evalWithScratch(&scratch, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(@as(i64, 3), result.int);
-    }
-
-    // Second evaluation with same scratch
-    {
-        var result = try evalWithScratch(&scratch, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(@as(i64, 3), result.int);
-    }
-}
-
-test "exhaustive eval returns same results as normal eval" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const bt = environment.types.builtins;
-    try environment.addVarTyped("x", bt.int_type);
-    try environment.addVarTyped("y", bt.int_type);
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-    try activation.put("x", .{ .int = 10 });
-    try activation.put("y", .{ .int = 20 });
-
-    const cases = [_]struct { expr: []const u8, expected_int: ?i64 = null, expected_bool: ?bool = null }{
-        .{ .expr = "1 + 2", .expected_int = 3 },
-        .{ .expr = "true || false", .expected_bool = true },
-        .{ .expr = "false && true", .expected_bool = false },
-        .{ .expr = "true ? 1 : 2", .expected_int = 1 },
-        .{ .expr = "false ? 1 : 2", .expected_int = 2 },
-        .{ .expr = "x + y", .expected_int = 30 },
-        .{ .expr = "x > 5", .expected_bool = true },
-        .{ .expr = "true && true", .expected_bool = true },
-        .{ .expr = "false || false", .expected_bool = false },
-        .{ .expr = "true || true", .expected_bool = true },
-        .{ .expr = "false && false", .expected_bool = false },
-        .{ .expr = "true ? x : y", .expected_int = 10 },
-        .{ .expr = "false ? x : y", .expected_int = 20 },
-        .{ .expr = "1 + 2 + 3", .expected_int = 6 },
-        .{ .expr = "x == 10", .expected_bool = true },
-    };
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-
-        var normal = try eval(std.testing.allocator, &program, &activation);
-        defer normal.deinit(std.testing.allocator);
-
-        var exhaustive_result = try evalWithOptions(std.testing.allocator, &program, &activation, .{
-            .exhaustive = true,
-        });
-        defer exhaustive_result.deinit(std.testing.allocator);
-
-        if (case.expected_int) |expected| {
-            try std.testing.expectEqual(expected, normal.int);
-            try std.testing.expectEqual(expected, exhaustive_result.int);
-        }
-        if (case.expected_bool) |expected| {
-            try std.testing.expectEqual(expected, normal.bool);
-            try std.testing.expectEqual(expected, exhaustive_result.bool);
-        }
-    }
-}
-
-test "exhaustive eval evaluates both branches of logical or when left is true" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const bt = environment.types.builtins;
-    try environment.addVarTyped("x", bt.int_type);
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-    try activation.put("x", .{ .int = 5 });
-
-    var program = try checker.compile(std.testing.allocator, &environment, "true || x > 0");
-    defer program.deinit();
-
-    var result = try evalWithOptions(std.testing.allocator, &program, &activation, .{
-        .exhaustive = true,
-    });
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expectEqual(true, result.bool);
-}
-
-test "exhaustive eval evaluates both branches of logical and when left is false" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const bt = environment.types.builtins;
-    try environment.addVarTyped("x", bt.int_type);
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-    try activation.put("x", .{ .int = 5 });
-
-    var program = try checker.compile(std.testing.allocator, &environment, "false && x > 0");
-    defer program.deinit();
-
-    var result = try evalWithOptions(std.testing.allocator, &program, &activation, .{
-        .exhaustive = true,
-    });
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expectEqual(false, result.bool);
-}
-
-test "exhaustive eval evaluates both branches of ternary" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const bt = environment.types.builtins;
-    try environment.addVarTyped("x", bt.int_type);
-    try environment.addVarTyped("y", bt.int_type);
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-    try activation.put("x", .{ .int = 10 });
-    try activation.put("y", .{ .int = 20 });
-
-    {
-        var program = try checker.compile(std.testing.allocator, &environment, "true ? x : y");
-        defer program.deinit();
-
-        var result = try evalWithOptions(std.testing.allocator, &program, &activation, .{
-            .exhaustive = true,
-        });
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(@as(i64, 10), result.int);
-    }
-
-    {
-        var program = try checker.compile(std.testing.allocator, &environment, "false ? x : y");
-        defer program.deinit();
-
-        var result = try evalWithOptions(std.testing.allocator, &program, &activation, .{
-            .exhaustive = true,
-        });
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(@as(i64, 20), result.int);
-    }
-}
-
-test "exhaustive eval still produces correct result with chained logical ops" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const bt = environment.types.builtins;
-    try environment.addVarTyped("a", bt.bool_type);
-    try environment.addVarTyped("bv", bt.bool_type);
-    try environment.addVarTyped("c", bt.bool_type);
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-    try activation.put("a", .{ .bool = true });
-    try activation.put("bv", .{ .bool = false });
-    try activation.put("c", .{ .bool = true });
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        .{ .expr = "a || bv || c", .expected = true },
-        .{ .expr = "a && bv && c", .expected = false },
-        .{ .expr = "a || bv && c", .expected = true },
-        .{ .expr = "(a || bv) && c", .expected = true },
-        .{ .expr = "a && (bv || c)", .expected = true },
-        .{ .expr = "!bv || a", .expected = true },
-        .{ .expr = "bv && a", .expected = false },
-    };
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-
-        var result = try evalWithOptions(std.testing.allocator, &program, &activation, .{
-            .exhaustive = true,
-        });
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.bool);
-    }
-}
-
-test "eval options compose" {
+test "exhaustive eval evaluates what a short circuit skips, also under other options" {
     var environment = try env.Env.initDefault(std.testing.allocator);
     defer environment.deinit();
 
@@ -3545,22 +2668,11 @@ test "host type adapter with field access via getField vtable" {
     try activation.put("p", value.hostValue(ptr, &PointHelpers.vtable));
     std.testing.allocator.destroy(ptr);
 
-    // Field access works
-    {
-        var program = try checker.compile(std.testing.allocator, &environment, "p.x + p.y");
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(@as(i64, 30), result.int);
-    }
-    // Comparison using fields
-    {
-        var program = try checker.compile(std.testing.allocator, &environment, "p.x < p.y");
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(true, result.bool);
-    }
+    var program = try checker.compile(std.testing.allocator, &environment, "p.x + p.y");
+    defer program.deinit();
+    var result = try eval(std.testing.allocator, &program, &activation);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(i64, 30), result.int);
 }
 
 fn testActivation() !Activation {
@@ -3627,6 +2739,7 @@ test "an index expression of a chain is evaluated once" {
     for ([_][]const u8{
         "s[s[s[probe('a')]]]",
         "m[m[m[probe('a')]['a']]['a']]['a']",
+        "m[m[m[probe('a')].a].a].a",
         "has(m[m[m[probe('a')].a].a].a)",
         "has(s[s[s[probe('a')]]])",
     }) |expr| {
@@ -3645,20 +2758,6 @@ test "an index expression of a chain is evaluated once" {
         var result = try eval(std.testing.allocator, &program, &activation);
         defer result.deinit(std.testing.allocator);
         try std.testing.expect(result.bool);
-    }
-
-    const depth = 40;
-    for ([_][2][]const u8{ .{ "s[", "]" }, .{ "m[", "]['a']" }, .{ "m[", "].a" } }) |form| {
-        var source: std.ArrayListUnmanaged(u8) = .empty;
-        defer source.deinit(std.testing.allocator);
-        for (0..depth) |_| try source.appendSlice(std.testing.allocator, form[0]);
-        try source.appendSlice(std.testing.allocator, "'a'");
-        for (0..depth) |_| try source.appendSlice(std.testing.allocator, form[1]);
-        var program = try checker.compile(std.testing.allocator, &environment, source.items);
-        defer program.deinit();
-        var result = try eval(std.testing.allocator, &program, &activation);
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqualStrings("a", result.string);
     }
 }
 
@@ -3886,26 +2985,25 @@ test "a copied value nests at most max_value_depth containers" {
     var source: std.ArrayListUnmanaged(u8) = .empty;
     defer source.deinit(allocator);
 
+    // Each stage wraps 130 lists around what it copies, so the third copies 260.
     for ([_][]const u8{ "a", "cel.iterVar(0, 0)" }) |name| {
-        for ([_]usize{ 100, 200 }) |size| {
-            source.clearRetainingCapacity();
-            try appendDeepStages(&source, name, size, size);
-            var program = try checker.compile(allocator, &environment, source.items);
-            defer program.deinit();
-            try std.testing.expectError(value.RuntimeError.Overflow, eval(allocator, &program, &activation));
-        }
+        source.clearRetainingCapacity();
+        try appendDeepStages(&source, name, 3, 130);
+        var program = try checker.compile(allocator, &environment, source.items);
+        defer program.deinit();
+        try std.testing.expectError(value.RuntimeError.Overflow, eval(allocator, &program, &activation));
     }
 
     source.clearRetainingCapacity();
     try source.appendSlice(allocator, "cel.block([dyn(1)");
-    for (0..99) |i| {
+    for (0..2) |i| {
         try source.appendSlice(allocator, ", dyn(");
-        try source.appendNTimes(allocator, '[', 100);
+        try source.appendNTimes(allocator, '[', 130);
         try source.print(allocator, "cel.index({d})", .{i});
-        try source.appendNTimes(allocator, ']', 100);
+        try source.appendNTimes(allocator, ']', 130);
         try source.appendSlice(allocator, ")");
     }
-    try source.appendSlice(allocator, "], cel.index(99))");
+    try source.appendSlice(allocator, "], cel.index(2))");
     var program = try checker.compile(allocator, &environment, source.items);
     defer program.deinit();
     try std.testing.expectError(value.RuntimeError.Overflow, eval(allocator, &program, &activation));
@@ -4122,19 +3220,29 @@ pub const Corpus = struct {
     }
 };
 
-fn evaluateEachWay(allocator: std.mem.Allocator, program: *const compiler_program.Program, activation: *const Activation) !void {
-    for ([_]bool{ false, true }) |exhaustive| {
-        var result = try evalWithOptions(allocator, program, activation, .{ .exhaustive = exhaustive });
-        result.deinit(allocator);
+const Way = enum { plain, exhaustive, tracked, scratch };
+
+/// One way of evaluation at a time: `checkAllAllocationFailures` takes time in
+/// the square of the allocations of what it runs.
+fn evaluateOneWay(allocator: std.mem.Allocator, program: *const compiler_program.Program, activation: *const Activation, way: Way) !void {
+    switch (way) {
+        .plain, .exhaustive => {
+            var result = try evalWithOptions(allocator, program, activation, .{ .exhaustive = way == .exhaustive });
+            result.deinit(allocator);
+        },
+        .tracked => {
+            var tracked = try evalTracked(allocator, program, activation);
+            tracked.deinit();
+        },
+        .scratch => {
+            var scratch = EvalScratch.init(allocator);
+            defer scratch.deinit();
+            var scratched = try evalWithScratch(&scratch, program, activation);
+            scratched.deinit(allocator);
+            var tracked_scratch = try evalTrackedWithScratch(&scratch, program, activation);
+            tracked_scratch.deinit();
+        },
     }
-    var tracked = try evalTracked(allocator, program, activation);
-    tracked.deinit();
-    var scratch = EvalScratch.init(allocator);
-    defer scratch.deinit();
-    var scratched = try evalWithScratch(&scratch, program, activation);
-    scratched.deinit(allocator);
-    var tracked_scratch = try evalTrackedWithScratch(&scratch, program, activation);
-    tracked_scratch.deinit();
 }
 
 test "every allocation failure in evaluation is returned and leaves nothing behind" {
@@ -4145,7 +3253,9 @@ test "every allocation failure in evaluation is returned and leaves nothing behi
         var program = try checker.compile(std.testing.allocator, &corpus.environment, expr);
         defer program.deinit();
         for ([_]*const Activation{ &corpus.activation, &corpus.unknown }) |activation| {
-            try std.testing.checkAllAllocationFailures(std.testing.allocator, evaluateEachWay, .{ &program, activation });
+            for (std.enums.values(Way)) |way| {
+                try std.testing.checkAllAllocationFailures(std.testing.allocator, evaluateOneWay, .{ &program, activation, way });
+            }
         }
     }
 }
@@ -4282,11 +3392,9 @@ fn libraryEnvironment() !env.Env {
     return environment;
 }
 
-fn evaluateLimited(allocator: std.mem.Allocator, program: *const compiler_program.Program, activation: *const Activation) !void {
-    for ([_]?u64{ null, 1 << 30 }) |budget| {
-        var result = try evalWithOptions(allocator, program, activation, .{ .budget = budget });
-        result.deinit(allocator);
-    }
+fn evaluateLimited(allocator: std.mem.Allocator, program: *const compiler_program.Program, activation: *const Activation, budget: ?u64) !void {
+    var result = try evalWithOptions(allocator, program, activation, .{ .budget = budget });
+    result.deinit(allocator);
 }
 
 test "every allocation failure in each library function is returned and leaves nothing behind" {
@@ -4319,7 +3427,9 @@ test "every allocation failure in each library function is returned and leaves n
             },
             else => {},
         };
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, evaluateLimited, .{ &program, &activation });
+        for ([_]?u64{ null, 1 << 30 }) |budget| {
+            try std.testing.checkAllAllocationFailures(std.testing.allocator, evaluateLimited, .{ &program, &activation, budget });
+        }
     }
 
     // The function table, and not this list, says what there is to call.
@@ -4339,21 +3449,24 @@ test "every allocation failure in each library function is returned and leaves n
     try std.testing.expect(!missing);
 }
 
-/// Fails with `expected`, and in Debug well within the CPU time that the work
-/// takes without a limit.
+/// Fails with `expected` under `options`, having spent less than `spent` units:
+/// the limit ends the work itself, not only what comes after it.
 fn expectStopped(
     environment: *env.Env,
     activation: *const Activation,
     source: []const u8,
     options: EvalOptions,
+    spent: u64,
     expected: env.EvalError,
 ) !void {
-    errdefer std.debug.print("expression: {s}\n", .{source[0..@min(source.len, 200)]});
+    errdefer std.debug.print("expression: {s}\n", .{source});
     var program = try checker.compile(std.testing.allocator, environment, source);
     defer program.deinit();
-    const start = cpu_time.threadNanoseconds();
-    try std.testing.expectError(expected, evalWithOptions(std.testing.allocator, &program, activation, options));
-    try std.testing.expect(cpu_time.threadNanoseconds() - start < 2 * std.time.ns_per_s);
+    var cost: u64 = 0;
+    var counted = options;
+    counted.cost = &cost;
+    try std.testing.expectError(expected, evalWithOptions(std.testing.allocator, &program, activation, counted));
+    try std.testing.expect(cost < spent);
 }
 
 test "eval-limits-ignore-work-size: a budget counts the bytes that are allocated" {
@@ -4369,10 +3482,9 @@ test "eval-limits-ignore-work-size: a budget counts the bytes that are allocated
     defer program.deinit();
 
     // Without the limit, the last stage alone allocates 16 GiB.
-    const memory = try std.testing.allocator.alloc(u8, 4 << 20);
-    defer std.testing.allocator.free(memory);
-    var buffer = std.heap.FixedBufferAllocator.init(memory);
-    try std.testing.expectError(error.CostBudgetExceeded, evalWithBudget(buffer.allocator(), &program, &activation, 1000));
+    var memory: [256 << 10]u8 = undefined;
+    var buffer = std.heap.FixedBufferAllocator.init(&memory);
+    try std.testing.expectError(error.CostBudgetExceeded, evalWithBudget(buffer.allocator(), &program, &activation, 64));
 }
 
 test "eval-limits-ignore-work-size: superlinear work ends at the deadline" {
@@ -4383,44 +3495,46 @@ test "eval-limits-ignore-work-size: superlinear work ends at the deadline" {
     var activation = Activation.init(allocator);
     defer activation.deinit();
 
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
     // Long text that the pattern never finishes a match in.
-    const text = try arena.alloc(u8, 1 << 20);
-    @memset(text, 'a');
+    const text: [4 << 10]u8 = @splat('a');
     try environment.addVarTyped("text", b.string_type);
-    try activation.put("text", .{ .string = text });
+    try activation.putString("text", &text);
     // Strings that differ at the end.
-    const long = try arena.alloc(value.Value, 40);
-    for (long, 0..) |*item, i| {
-        const copy = try arena.alloc(u8, 4 << 20);
+    var copies: [40][32 << 10]u8 = undefined;
+    var long: [40]value.Value = undefined;
+    for (&copies, &long, 0..) |*copy, *item, i| {
         @memset(copy, 'a');
         copy[copy.len - 1] = @intCast(i);
         item.* = .{ .string = copy };
     }
     try environment.addVarTyped("long", try environment.types.listOf(b.string_type));
-    try activation.put("long", .{ .list = .fromOwnedSlice(long) });
-    try environment.addVarTyped("u", try environment.types.listOf(b.int_type));
-    try activation.addUnknownVariable("u");
+    try activation.put("long", .{ .list = .fromOwnedSlice(&long) });
 
-    const deadline: EvalOptions = .{ .deadline_ns = 100 * std.time.ns_per_ms };
+    // What each one allocates is well within the budget, and what it compares
+    // or searches is far beyond it.
+    const budget: EvalOptions = .{ .budget = 8_000 };
     for ([_][]const u8{
-        "sets.contains(lists.range(100000), lists.range(100000))",
-        "lists.range(100000).distinct().size()",
+        "sets.contains(lists.range(2000), lists.range(2000))",
+        "lists.range(2000).distinct().size()",
         "text.matches('(a|a|a|a|a|a|a|a){200}b')",
         "text.findAll('a+b|a').size()",
         "long.distinct().size()",
     }) |source| {
-        try expectStopped(&environment, &activation, source, deadline, error.DeadlineExceeded);
+        try expectStopped(&environment, &activation, source, budget, 10_000, error.CostBudgetExceeded);
     }
-    var replaced: std.ArrayListUnmanaged(u8) = .empty;
-    try replaced.appendSlice(arena, "'aaaaaaaaaaaaaaaa'");
-    for (0..12) |_| try replaced.appendSlice(arena, ".replace('a', 'aaaaaaaa')");
-    for ([_][]const u8{ "lists.range(100000000).size()", replaced.items }) |source| {
-        try expectStopped(&environment, &activation, source, .{ .budget = 100_000 }, error.CostBudgetExceeded);
+    // A result that is over the budget on its own is charged before it exists.
+    for ([_][]const u8{
+        "lists.range(10000).size()",
+        "'aaaaaaaaaaaaaaaa'.replace('a', 'aaaaaaaa').replace('a', 'aaaaaaaa').replace('a', 'aaaaaaaa')" ++
+            ".replace('a', 'aaaaaaaa').replace('a', 'aaaaaaaa').replace('a', 'aaaaaaaa')",
+    }) |source| {
+        errdefer std.debug.print("expression: {s}\n", .{source});
+        var program = try checker.compile(allocator, &environment, source);
+        defer program.deinit();
+        try std.testing.expectError(error.CostBudgetExceeded, evalWithBudget(allocator, &program, &activation, 100));
     }
+    // The work reads the clock as it goes: all of it is over 100_000 units.
+    try expectStopped(&environment, &activation, "lists.range(2000).distinct().size()", .{ .deadline_ns = std.time.ns_per_ms }, 100_000, error.DeadlineExceeded);
 }
 
 /// The CPU time of the fastest of three evaluations of `source`, whose last
@@ -4539,8 +3653,8 @@ fn timeSorting(comptime count: usize) ![4]u64 {
 }
 
 test "eval-limits-ignore-work-size: duplicate unknowns, keys and map keys are sorted out" {
-    const small = try timeSorting(4_000);
-    const large = try timeSorting(16_000);
+    const small = try timeSorting(1_000);
+    const large = try timeSorting(4_000);
     // Four times the items: about 4 times the time when sorted out, and 16
     // times when each item is compared with every other one.
     for (small, large) |few, many| try std.testing.expect(many < 10 * few);

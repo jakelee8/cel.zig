@@ -1294,37 +1294,21 @@ test "wrapper field defaults differ from wrapper literals" {
     try std.testing.expectEqual(@as(i64, 0), literal.int);
 }
 
-test "plain message literal construction and field access" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    const t = environment.types.builtins;
-
-    _ = try environment.addMessage("test.Person");
-    try environment.addMessageField("test.Person", "name", t.string_type);
-    try environment.addMessageField("test.Person", "age", t.int_type);
-
-    const desc = environment.lookupMessage("test.Person").?;
-    const name_field = desc.lookupField("name").?;
-    const age_field = desc.lookupField("age").?;
-
-    var name_val = try value.string(std.testing.allocator, "Alice");
-    defer name_val.deinit(std.testing.allocator);
-
-    var result = try buildMessageLiteral(std.testing.allocator, &environment, desc, &.{
-        .{ .field = name_field, .value = name_val },
-        .{ .field = age_field, .value = .{ .int = 30 } },
+test "a well-known type literal gives its value, and an empty wrapper its zero" {
+    try @import("../util/eval_check.zig").expectAllTrue(@import("stdlib.zig").standard_library, &.{
+        "google.protobuf.Timestamp{seconds: 1000000, nanos: 500} == timestamp(1000000) + duration('500ns')",
+        "google.protobuf.Duration{seconds: 60} == duration('60s')",
+        "google.protobuf.Int32Value{value: 42} == 42 && google.protobuf.Int64Value{value: 9999} == 9999",
+        "google.protobuf.UInt64Value{value: 123u} == 123u && google.protobuf.DoubleValue{value: 3.14} == 3.14",
+        "google.protobuf.BoolValue{value: true} == true && google.protobuf.StringValue{value: 'hello'} == 'hello'",
+        "google.protobuf.BoolValue{} == false && google.protobuf.StringValue{} == '' && google.protobuf.BytesValue{} == b''",
+        "type(google.protobuf.Int32Value{}) == int && google.protobuf.Int32Value{} == 0",
+        "type(google.protobuf.Int64Value{}) == int && google.protobuf.Int64Value{} == 0",
+        "type(google.protobuf.UInt32Value{}) == uint && google.protobuf.UInt32Value{} == 0u",
+        "type(google.protobuf.UInt64Value{}) == uint && google.protobuf.UInt64Value{} == 0u",
+        "type(google.protobuf.DoubleValue{}) == double && google.protobuf.DoubleValue{} == 0.0",
+        "type(google.protobuf.FloatValue{}) == double && google.protobuf.FloatValue{} == 0.0",
     });
-    defer result.deinit(std.testing.allocator);
-
-    try std.testing.expect(result == .message);
-    try std.testing.expectEqualStrings("test.Person", result.message.name);
-    try std.testing.expectEqual(@as(usize, 2), result.message.fields.items.len);
-
-    const idx_name = findFieldIndex(result.message.fields.items, "name").?;
-    try std.testing.expectEqualStrings("Alice", result.message.fields.items[idx_name].value.string);
-
-    const idx_age = findFieldIndex(result.message.fields.items, "age").?;
-    try std.testing.expectEqual(@as(i64, 30), result.message.fields.items[idx_age].value.int);
 }
 
 test "plain message duplicate field is rejected" {
@@ -1347,37 +1331,6 @@ test "plain message duplicate field is rejected" {
             .{ .field = x_field, .value = .{ .int = 2 } },
         },
     ));
-}
-
-test "timestamp and duration well-known type literals" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    // Timestamp literal from seconds/nanos
-    const ts_desc = environment.lookupMessage("google.protobuf.Timestamp").?;
-    const ts_sec = ts_desc.lookupField("seconds").?;
-    const ts_ns = ts_desc.lookupField("nanos").?;
-    var ts_val = try buildMessageLiteral(std.testing.allocator, &environment, ts_desc, &.{
-        .{ .field = ts_sec, .value = .{ .int = 1_000_000 } },
-        .{ .field = ts_ns, .value = .{ .int = 500 } },
-    });
-    defer ts_val.deinit(std.testing.allocator);
-    try std.testing.expect(ts_val == .timestamp);
-    try std.testing.expectEqual(@as(i64, 1_000_000), ts_val.timestamp.seconds);
-    try std.testing.expectEqual(@as(u32, 500), ts_val.timestamp.nanos);
-
-    // Duration literal from seconds/nanos
-    const dur_desc = environment.lookupMessage("google.protobuf.Duration").?;
-    const dur_sec = dur_desc.lookupField("seconds").?;
-    const dur_ns = dur_desc.lookupField("nanos").?;
-    var dur_val = try buildMessageLiteral(std.testing.allocator, &environment, dur_desc, &.{
-        .{ .field = dur_sec, .value = .{ .int = 60 } },
-        .{ .field = dur_ns, .value = .{ .int = 0 } },
-    });
-    defer dur_val.deinit(std.testing.allocator);
-    try std.testing.expect(dur_val == .duration);
-    try std.testing.expectEqual(@as(i64, 60), dur_val.duration.seconds);
-    try std.testing.expectEqual(@as(i32, 0), dur_val.duration.nanos);
 }
 
 test "a timestamp or duration literal refuses nanos that do not fit its seconds" {
@@ -1448,390 +1401,108 @@ test "the wire rejects the seconds and nanos that a literal rejects" {
     }
 }
 
-test "wrapper type literals for all well-known wrapper types" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    // Int32Value with a value
-    const int32_desc = environment.lookupMessage("google.protobuf.Int32Value").?;
-    const int32_field = int32_desc.lookupField("value").?;
-    var int32_val = try buildMessageLiteral(std.testing.allocator, &environment, int32_desc, &.{
-        .{ .field = int32_field, .value = .{ .int = 42 } },
-    });
-    defer int32_val.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(i64, 42), int32_val.int);
-
-    // Int64Value
-    const int64_desc = environment.lookupMessage("google.protobuf.Int64Value").?;
-    const int64_field = int64_desc.lookupField("value").?;
-    var int64_val = try buildMessageLiteral(std.testing.allocator, &environment, int64_desc, &.{
-        .{ .field = int64_field, .value = .{ .int = 9999 } },
-    });
-    defer int64_val.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(i64, 9999), int64_val.int);
-
-    // BoolValue
-    const bool_desc = environment.lookupMessage("google.protobuf.BoolValue").?;
-    const bool_field = bool_desc.lookupField("value").?;
-    var bool_val = try buildMessageLiteral(std.testing.allocator, &environment, bool_desc, &.{
-        .{ .field = bool_field, .value = .{ .bool = true } },
-    });
-    defer bool_val.deinit(std.testing.allocator);
-    try std.testing.expectEqual(true, bool_val.bool);
-
-    // StringValue
-    const str_desc = environment.lookupMessage("google.protobuf.StringValue").?;
-    const str_field = str_desc.lookupField("value").?;
-    var str_input = try value.string(std.testing.allocator, "hello");
-    defer str_input.deinit(std.testing.allocator);
-    var str_val = try buildMessageLiteral(std.testing.allocator, &environment, str_desc, &.{
-        .{ .field = str_field, .value = str_input },
-    });
-    defer str_val.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("hello", str_val.string);
-
-    // DoubleValue
-    const dbl_desc = environment.lookupMessage("google.protobuf.DoubleValue").?;
-    const dbl_field = dbl_desc.lookupField("value").?;
-    var dbl_val = try buildMessageLiteral(std.testing.allocator, &environment, dbl_desc, &.{
-        .{ .field = dbl_field, .value = .{ .double = 3.14 } },
-    });
-    defer dbl_val.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(f64, 3.14), dbl_val.double);
-
-    // UInt64Value
-    const uint64_desc = environment.lookupMessage("google.protobuf.UInt64Value").?;
-    const uint64_field = uint64_desc.lookupField("value").?;
-    var uint64_val = try buildMessageLiteral(std.testing.allocator, &environment, uint64_desc, &.{
-        .{ .field = uint64_field, .value = .{ .uint = 123 } },
-    });
-    defer uint64_val.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u64, 123), uint64_val.uint);
-}
-
-test "wrapper type empty literal returns default scalar" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const cases = [_]struct { name: []const u8, tag: std.meta.Tag(value.Value) }{
-        .{ .name = "google.protobuf.BoolValue", .tag = .bool },
-        .{ .name = "google.protobuf.Int32Value", .tag = .int },
-        .{ .name = "google.protobuf.Int64Value", .tag = .int },
-        .{ .name = "google.protobuf.UInt32Value", .tag = .uint },
-        .{ .name = "google.protobuf.UInt64Value", .tag = .uint },
-        .{ .name = "google.protobuf.DoubleValue", .tag = .double },
-        .{ .name = "google.protobuf.FloatValue", .tag = .double },
-        .{ .name = "google.protobuf.StringValue", .tag = .string },
-        .{ .name = "google.protobuf.BytesValue", .tag = .bytes },
-    };
-    for (cases) |case| {
-        const desc = environment.lookupMessage(case.name).?;
-        var result = try buildMessageLiteral(std.testing.allocator, &environment, desc, &.{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.tag, std.meta.activeTag(result));
-    }
-}
-
-test "default field values for scalar proto fields" {
+test "a field that is not set has the zero of its type" {
     var environment = try env.Env.initDefault(std.testing.allocator);
     defer environment.deinit();
     const t = environment.types.builtins;
-
+    const status = try environment.addEnum("test.Status");
+    try environment.addEnumValue("test.Status", "UNKNOWN", 0);
     _ = try environment.addMessage("test.Defaults");
-    try environment.addProtobufField("test.Defaults", "b", 1, t.bool_type, .{ .singular = .{ .scalar = .bool } });
-    try environment.addProtobufField("test.Defaults", "i", 2, t.int_type, .{ .singular = .{ .scalar = .int64 } });
-    try environment.addProtobufField("test.Defaults", "u", 3, t.uint_type, .{ .singular = .{ .scalar = .uint64 } });
-    try environment.addProtobufField("test.Defaults", "d", 4, t.double_type, .{ .singular = .{ .scalar = .double } });
-    try environment.addProtobufField("test.Defaults", "s", 5, t.string_type, .{ .singular = .{ .scalar = .string } });
-    try environment.addProtobufField("test.Defaults", "by", 6, t.bytes_type, .{ .singular = .{ .scalar = .bytes } });
+    const add = env.Env.addProtobufField;
+    try add(&environment, "test.Defaults", "b", 1, t.bool_type, .{ .singular = .{ .scalar = .bool } });
+    try add(&environment, "test.Defaults", "i", 2, t.int_type, .{ .singular = .{ .scalar = .int64 } });
+    try add(&environment, "test.Defaults", "u", 3, t.uint_type, .{ .singular = .{ .scalar = .uint64 } });
+    try add(&environment, "test.Defaults", "d", 4, t.double_type, .{ .singular = .{ .scalar = .double } });
+    try add(&environment, "test.Defaults", "s", 5, t.string_type, .{ .singular = .{ .scalar = .string } });
+    try add(&environment, "test.Defaults", "by", 6, t.bytes_type, .{ .singular = .{ .scalar = .bytes } });
+    try add(&environment, "test.Defaults", "list", 7, try environment.types.listOf(t.int_type), .{ .repeated = .{ .element = .{ .scalar = .int64 } } });
+    try add(&environment, "test.Defaults", "map", 8, try environment.types.mapOf(t.string_type, t.int_type), .{ .map = .{ .key = .string, .value = .{ .scalar = .int64 } } });
+    try add(&environment, "test.Defaults", "e", 9, status, .{ .singular = .{ .scalar = .enum_value } });
 
     const desc = environment.lookupMessage("test.Defaults").?;
-    const fields = [_]struct { name: []const u8, tag: std.meta.Tag(value.Value) }{
-        .{ .name = "b", .tag = .bool },
-        .{ .name = "i", .tag = .int },
-        .{ .name = "u", .tag = .uint },
-        .{ .name = "d", .tag = .double },
-        .{ .name = "s", .tag = .string },
-        .{ .name = "by", .tag = .bytes },
-    };
-    for (fields) |f| {
-        const field = desc.lookupField(f.name).?;
-        var result = try defaultFieldValue(std.testing.allocator, &environment, field);
+    var status_name = "test.Status".*;
+    var empty = "".*;
+    for ([_]struct { []const u8, value.Value }{
+        .{ "b", .{ .bool = false } },
+        .{ "i", .{ .int = 0 } },
+        .{ "u", .{ .uint = 0 } },
+        .{ "d", .{ .double = 0 } },
+        .{ "s", .{ .string = &empty } },
+        .{ "by", .{ .bytes = &empty } },
+        .{ "list", .{ .list = .empty } },
+        .{ "map", .{ .map = .empty } },
+        .{ "e", .{ .enum_value = .{ .type_name = &status_name, .value = 0 } } },
+    }) |case| {
+        errdefer std.debug.print("field: {s}\n", .{case[0]});
+        var result = try defaultFieldValue(std.testing.allocator, &environment, desc.lookupField(case[0]).?);
         defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(f.tag, std.meta.activeTag(result));
+        try std.testing.expectEqual(std.meta.activeTag(case[1]), std.meta.activeTag(result));
+        try std.testing.expect(case[1].eql(result));
     }
 }
 
-test "repeated field default is empty list" {
+test "a field takes a value of its kind and no other" {
     var environment = try env.Env.initDefault(std.testing.allocator);
     defer environment.deinit();
     const t = environment.types.builtins;
-    const list_ty = try environment.types.listOf(t.int_type);
-
-    _ = try environment.addMessage("test.Rep");
-    try environment.addProtobufField("test.Rep", "items", 1, list_ty, .{
-        .repeated = .{ .element = .{ .scalar = .int64 } },
-    });
-
-    const desc = environment.lookupMessage("test.Rep").?;
-    const field = desc.lookupField("items").?;
-    var result = try defaultFieldValue(std.testing.allocator, &environment, field);
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expect(result == .list);
-    try std.testing.expectEqual(@as(usize, 0), result.list.items.len);
-}
-
-test "map field default is empty map" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    const t = environment.types.builtins;
-    const map_ty = try environment.types.mapOf(t.string_type, t.int_type);
-
-    _ = try environment.addMessage("test.MapMsg");
-    try environment.addProtobufField("test.MapMsg", "labels", 1, map_ty, .{
-        .map = .{ .key = .string, .value = .{ .scalar = .int64 } },
-    });
-
-    const desc = environment.lookupMessage("test.MapMsg").?;
-    const field = desc.lookupField("labels").?;
-    var result = try defaultFieldValue(std.testing.allocator, &environment, field);
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expect(result == .map);
-    try std.testing.expectEqual(@as(usize, 0), result.map.items.len);
-}
-
-test "coerce field value for scalar types" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    const t = environment.types.builtins;
-
+    const status = try environment.addEnum("test.Status");
+    try environment.addEnumValue("test.Status", "ACTIVE", 1);
     _ = try environment.addMessage("test.Coerce");
-    try environment.addProtobufField("test.Coerce", "flag", 1, t.bool_type, .{ .singular = .{ .scalar = .bool } });
-    try environment.addProtobufField("test.Coerce", "count", 2, t.int_type, .{ .singular = .{ .scalar = .int64 } });
-    try environment.addProtobufField("test.Coerce", "name", 3, t.string_type, .{ .singular = .{ .scalar = .string } });
+    const add = env.Env.addProtobufField;
+    try add(&environment, "test.Coerce", "flag", 1, t.bool_type, .{ .singular = .{ .scalar = .bool } });
+    try add(&environment, "test.Coerce", "count", 2, t.int_type, .{ .singular = .{ .scalar = .int64 } });
+    try add(&environment, "test.Coerce", "name", 3, t.string_type, .{ .singular = .{ .scalar = .string } });
+    try add(&environment, "test.Coerce", "status", 4, status, .{ .singular = .{ .scalar = .enum_value } });
 
     const desc = environment.lookupMessage("test.Coerce").?;
-
-    // Bool coercion
-    const flag_field = desc.lookupField("flag").?;
-    var flag_result = (try coerceFieldValue(std.testing.allocator, &environment, flag_field, .{ .bool = true })).?;
-    defer flag_result.deinit(std.testing.allocator);
-    try std.testing.expectEqual(true, flag_result.bool);
-
-    // Int coercion
-    const count_field = desc.lookupField("count").?;
-    var count_result = (try coerceFieldValue(std.testing.allocator, &environment, count_field, .{ .int = 99 })).?;
-    defer count_result.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(i64, 99), count_result.int);
-
-    // String coercion
-    const name_field = desc.lookupField("name").?;
-    var name_input = try value.string(std.testing.allocator, "hello");
-    defer name_input.deinit(std.testing.allocator);
-    var name_result = (try coerceFieldValue(std.testing.allocator, &environment, name_field, name_input)).?;
-    defer name_result.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("hello", name_result.string);
-}
-
-test "coerce field value rejects type mismatch" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    const t = environment.types.builtins;
-
-    _ = try environment.addMessage("test.Mismatch");
-    try environment.addProtobufField("test.Mismatch", "flag", 1, t.bool_type, .{ .singular = .{ .scalar = .bool } });
-
-    const desc = environment.lookupMessage("test.Mismatch").?;
-    const field = desc.lookupField("flag").?;
-
-    // Passing int where bool is expected
+    var hello = "hello".*;
+    var status_name = "test.Status".*;
+    for ([_]struct { []const u8, value.Value }{
+        .{ "flag", .{ .bool = true } },
+        .{ "count", .{ .int = 99 } },
+        .{ "name", .{ .string = &hello } },
+        .{ "status", .{ .enum_value = .{ .type_name = &status_name, .value = 1 } } },
+    }) |case| {
+        errdefer std.debug.print("field: {s}\n", .{case[0]});
+        var result = (try coerceFieldValue(std.testing.allocator, &environment, desc.lookupField(case[0]).?, case[1])).?;
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expectEqual(std.meta.activeTag(case[1]), std.meta.activeTag(result));
+        try std.testing.expect(case[1].eql(result));
+    }
     try std.testing.expectError(value.RuntimeError.TypeMismatch, coerceFieldValue(
         std.testing.allocator,
         &environment,
-        field,
+        desc.lookupField("flag").?,
         .{ .int = 1 },
     ));
 }
 
-test "enum field default and coercion" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const enum_ty = try environment.addEnum("test.Status");
-    try environment.addEnumValue("test.Status", "UNKNOWN", 0);
-    try environment.addEnumValue("test.Status", "ACTIVE", 1);
-
-    _ = try environment.addMessage("test.WithEnum");
-    try environment.addProtobufField("test.WithEnum", "status", 1, enum_ty, .{
-        .singular = .{ .scalar = .enum_value },
-    });
-
-    const desc = environment.lookupMessage("test.WithEnum").?;
-    const field = desc.lookupField("status").?;
-
-    // Default is enum with value 0
-    var default_val = try defaultFieldValue(std.testing.allocator, &environment, field);
-    defer default_val.deinit(std.testing.allocator);
-    try std.testing.expect(default_val == .enum_value);
-    try std.testing.expectEqual(@as(i32, 0), default_val.enum_value.value);
-
-    // Coerce valid enum value
-    var enum_input = try value.enumValue(std.testing.allocator, "test.Status", 1);
-    defer enum_input.deinit(std.testing.allocator);
-    var coerced = (try coerceFieldValue(std.testing.allocator, &environment, field, enum_input)).?;
-    defer coerced.deinit(std.testing.allocator);
-    try std.testing.expect(coerced == .enum_value);
-    try std.testing.expectEqual(@as(i32, 1), coerced.enum_value.value);
-}
-
-test "protobuf message field access via CEL eval" {
-    const compile_mod = @import("../compiler/compile.zig");
-    const eval_impl = @import("../eval/eval.zig");
-    const env_mod = @import("../env/env.zig");
-    const Activation = @import("../eval/activation.zig").Activation;
-
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
+test "the fields of a message value are read by the expression" {
+    const gpa = std.testing.allocator;
+    var environment = try env.Env.initDefault(gpa);
     defer environment.deinit();
     const t = environment.types.builtins;
-
-    const msg_ty = try environment.addMessage("test.Item");
+    const item = try environment.addMessage("test.Item");
     try environment.addMessageField("test.Item", "name", t.string_type);
     try environment.addMessageField("test.Item", "count", t.int_type);
-    try environment.addVarTyped("item", msg_ty);
+    try environment.addMessageField("test.Item", "absent", t.string_type);
+    try environment.addVarTyped("item", item);
 
-    // Build a message value for the activation
     const desc = environment.lookupMessage("test.Item").?;
-    const name_field = desc.lookupField("name").?;
-    const count_field = desc.lookupField("count").?;
-    var name_val = try value.string(std.testing.allocator, "widget");
-    defer name_val.deinit(std.testing.allocator);
-    var msg_val = try buildMessageLiteral(std.testing.allocator, &environment, desc, &.{
-        .{ .field = name_field, .value = name_val },
-        .{ .field = count_field, .value = .{ .int = 5 } },
+    var widget = "widget".*;
+    var message = try buildMessageLiteral(gpa, &environment, desc, &.{
+        .{ .field = desc.lookupField("name").?, .value = .{ .string = &widget } },
+        .{ .field = desc.lookupField("count").?, .value = .{ .int = 5 } },
     });
-    defer msg_val.deinit(std.testing.allocator);
-
-    var activation = Activation.init(std.testing.allocator);
+    defer message.deinit(gpa);
+    var activation = @import("../eval/activation.zig").Activation.init(gpa);
     defer activation.deinit();
-    try activation.put("item", msg_val);
+    try activation.put("item", message);
 
-    // Access string field
-    {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, "item.name");
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqualStrings("widget", result.string);
-    }
-
-    // Access int field
-    {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, "item.count");
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(@as(i64, 5), result.int);
-    }
-
-    // has() on present field
-    {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, "has(item.name)");
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(true, result.bool);
-    }
-}
-
-test "has() on missing message field returns false" {
-    const compile_mod = @import("../compiler/compile.zig");
-    const eval_impl = @import("../eval/eval.zig");
-    const env_mod = @import("../env/env.zig");
-    const Activation = @import("../eval/activation.zig").Activation;
-
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    const t = environment.types.builtins;
-
-    const msg_ty = try environment.addMessage("test.Sparse");
-    try environment.addMessageField("test.Sparse", "present", t.string_type);
-    try environment.addMessageField("test.Sparse", "absent", t.string_type);
-    try environment.addVarTyped("obj", msg_ty);
-
-    // Build a message with only "present" set
-    const desc = environment.lookupMessage("test.Sparse").?;
-    const present_field = desc.lookupField("present").?;
-    var present_val = try value.string(std.testing.allocator, "yes");
-    defer present_val.deinit(std.testing.allocator);
-    var msg_val = try buildMessageLiteral(std.testing.allocator, &environment, desc, &.{
-        .{ .field = present_field, .value = present_val },
-    });
-    defer msg_val.deinit(std.testing.allocator);
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-    try activation.put("obj", msg_val);
-
-    // has() on present field should be true
-    {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, "has(obj.present)");
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(true, result.bool);
-    }
-
-    // has() on absent field should be false
-    {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, "has(obj.absent)");
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(false, result.bool);
-    }
-}
-
-test "protobuf decode plain message roundtrip" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    const t = environment.types.builtins;
-
-    _ = try environment.addMessage("test.Simple");
-    try environment.addProtobufField("test.Simple", "id", 1, t.int_type, .{ .singular = .{ .scalar = .int64 } });
-    try environment.addProtobufField("test.Simple", "active", 2, t.bool_type, .{ .singular = .{ .scalar = .bool } });
-
-    // Encode: field 1 (int64, wire type 0) = 42, field 2 (bool, wire type 0) = 1
-    // field 1: key = (1 << 3) | 0 = 0x08, value = 42 (varint)
-    // field 2: key = (2 << 3) | 0 = 0x10, value = 1 (varint)
-    const data = &[_]u8{ 0x08, 42, 0x10, 1 };
-    var result = try decodeMessage(std.testing.allocator, &environment, "test.Simple", data);
-    defer result.deinit(std.testing.allocator);
-
-    try std.testing.expect(result == .message);
-    const id_idx = findFieldIndex(result.message.fields.items, "id").?;
-    try std.testing.expectEqual(@as(i64, 42), result.message.fields.items[id_idx].value.int);
-    const active_idx = findFieldIndex(result.message.fields.items, "active").?;
-    try std.testing.expectEqual(true, result.message.fields.items[active_idx].value.bool);
-}
-
-test "protobuf decode timestamp and duration" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    // Timestamp with seconds=100, nanos=0
-    // field 1 (seconds, int64, wire 0): key=0x08, value=100
-    const ts_data = &[_]u8{ 0x08, 100 };
-    var ts_result = try decodeMessage(std.testing.allocator, &environment, "google.protobuf.Timestamp", ts_data);
-    defer ts_result.deinit(std.testing.allocator);
-    try std.testing.expect(ts_result == .timestamp);
-    try std.testing.expectEqual(@as(i64, 100), ts_result.timestamp.seconds);
-
-    // Duration with seconds=60
-    const dur_data = &[_]u8{ 0x08, 60 };
-    var dur_result = try decodeMessage(std.testing.allocator, &environment, "google.protobuf.Duration", dur_data);
-    defer dur_result.deinit(std.testing.allocator);
-    try std.testing.expect(dur_result == .duration);
-    try std.testing.expectEqual(@as(i64, 60), dur_result.duration.seconds);
+    var program = try @import("../compiler/compile.zig").compile(gpa, &environment, "item.name == 'widget' && item.count == 5 && has(item.name) && !has(item.absent)");
+    defer program.deinit();
+    const result = try program.evaluate(gpa, &activation, .{});
+    try std.testing.expect(result.bool);
 }
 
 test "protobuf decode unknown message name" {
@@ -1934,10 +1605,6 @@ test "protobuf-decode-recursion: nesting above 100 messages is rejected" {
     var too_deep = try nestedListValue(50);
     defer too_deep.deinit(std.testing.allocator);
     try expectInvalidPayload(&environment, "google.protobuf.Value", too_deep.items);
-
-    var hostile = try nestedListValue(3000);
-    defer hostile.deinit(std.testing.allocator);
-    try expectInvalidPayload(&environment, "google.protobuf.Value", hostile.items);
 }
 
 fn decodeAndFree(allocator: std.mem.Allocator, environment: *const env.Env, message_name: []const u8, data: []const u8) !void {

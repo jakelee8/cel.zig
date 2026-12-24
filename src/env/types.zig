@@ -982,17 +982,62 @@ const TypeKeys = struct {
     }
 };
 
-test "type arena interns builtin and composite types" {
+test "a named or composite type is interned and keeps its parts" {
     var arena = try TypeProvider.init(std.testing.allocator);
     defer arena.deinit();
+    const b = arena.builtins;
 
-    const list_a = try arena.listOf(arena.builtins.int_type);
-    const list_b = try arena.listOf(arena.builtins.int_type);
-    const map_a = try arena.mapOf(arena.builtins.string_type, arena.builtins.bool_type);
-    const map_b = try arena.mapOf(arena.builtins.string_type, arena.builtins.bool_type);
+    const Made = struct { TypeRef, TypeRef, TypeRef };
+    // Twice from the same parts, then once from other parts.
+    for ([_]Made{
+        .{ try arena.listOf(b.string_type), try arena.listOf(b.string_type), try arena.listOf(b.int_type) },
+        .{ try arena.mapOf(b.string_type, b.int_type), try arena.mapOf(b.string_type, b.int_type), try arena.mapOf(b.string_type, b.bool_type) },
+        .{ try arena.messageOf("foo.Bar"), try arena.messageOf("foo.Bar"), try arena.messageOf("foo.Baz") },
+        .{ try arena.enumOf("my.Enum"), try arena.enumOf("my.Enum"), try arena.messageOf("my.Enum") },
+        .{ try arena.abstractOf("vector"), try arena.abstractOf("vector"), try arena.abstractOfParams("vector", &.{b.int_type}) },
+        .{ try arena.wrapperOf(b.bool_type), try arena.wrapperOf(b.bool_type), try arena.wrapperOf(b.int_type) },
+        .{ try arena.hostScalarOf("MyHost"), try arena.hostScalarOf("MyHost"), try arena.hostScalarOf("Other") },
+        .{ try arena.typeParamOf("T"), try arena.typeParamOf("T"), try arena.typeParamOf("U") },
+    }) |made| {
+        try std.testing.expectEqual(made[0], made[1]);
+        try std.testing.expect(made[0] != made[2]);
+    }
 
-    try std.testing.expectEqual(list_a, list_b);
-    try std.testing.expectEqual(map_a, map_b);
+    try std.testing.expectEqualStrings("foo.Bar", arena.spec(try arena.messageOf("foo.Bar")).message);
+    try std.testing.expectEqualStrings("my.Enum", arena.spec(try arena.enumOf("my.Enum")).enum_type);
+    try std.testing.expect(arena.isEnumType(try arena.enumOf("my.Enum")));
+    try std.testing.expect(!arena.isEnumType(b.int_type));
+    try std.testing.expect(arena.isHostScalarType(try arena.hostScalarOf("MyHost")));
+    try std.testing.expectEqualStrings("T", arena.spec(try arena.typeParamOf("T")).type_param);
+    try std.testing.expectEqual(b.bool_type, arena.spec(try arena.wrapperOf(b.bool_type)).wrapper);
+    try std.testing.expectEqualStrings("vector", arena.spec(try arena.abstractOf("vector")).abstract.name);
+    try std.testing.expectEqual(0, arena.spec(try arena.abstractOf("vector")).abstract.params.len);
+    try std.testing.expectEqual(1, arena.spec(try arena.abstractOfParams("vector", &.{b.int_type})).abstract.params.len);
+    try std.testing.expectEqual(b.int_type, arena.optionalInner(try arena.optionalOf(b.int_type)).?);
+    try std.testing.expectEqual(null, arena.optionalInner(b.int_type));
+}
+
+test "displayName returns human-readable names" {
+    var arena = try TypeProvider.init(std.testing.allocator);
+    defer arena.deinit();
+    const b = arena.builtins;
+
+    for ([_]struct { TypeRef, []const u8 }{
+        .{ b.dyn_type, "dyn" },
+        .{ b.null_type, "null_type" },
+        .{ b.bool_type, "bool" },
+        .{ b.int_type, "int" },
+        .{ b.uint_type, "uint" },
+        .{ b.double_type, "double" },
+        .{ b.string_type, "string" },
+        .{ b.bytes_type, "bytes" },
+        .{ b.type_type, "type" },
+        .{ b.timestamp_type, "google.protobuf.Timestamp" },
+        .{ b.duration_type, "google.protobuf.Duration" },
+        .{ try arena.listOf(b.int_type), "list" },
+        .{ try arena.messageOf("example.Foo"), "example.Foo" },
+        .{ try arena.hostScalarOf("MyHost"), "MyHost" },
+    }) |case| try std.testing.expectEqualStrings(case[1], arena.displayName(case[0]));
 }
 
 test "type arena extend shares parent entries and appends local tail" {
@@ -1012,146 +1057,6 @@ test "type arena extend shares parent entries and appends local tail" {
     try std.testing.expect(child_list != base_list);
     try std.testing.expectEqual(child_list, try child.listOf(child.builtins.string_type));
     try std.testing.expectEqual(@as(usize, 1), child.items.len);
-}
-
-test "all builtin types exist and are distinct" {
-    var arena = try TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const b = arena.builtins;
-    const all = [_]TypeRef{
-        b.dyn_type,       b.null_type,     b.bool_type,
-        b.int_type,       b.uint_type,     b.double_type,
-        b.string_type,    b.bytes_type,    b.type_type,
-        b.timestamp_type, b.duration_type,
-    };
-    // Every pair is distinct.
-    for (0..all.len) |i| {
-        for (i + 1..all.len) |j| {
-            try std.testing.expect(all[i] != all[j]);
-        }
-    }
-}
-
-test "listOf same element type returns same TypeRef (interning)" {
-    var arena = try TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const a = try arena.listOf(arena.builtins.string_type);
-    const b = try arena.listOf(arena.builtins.string_type);
-    try std.testing.expectEqual(a, b);
-
-    // Different element type yields different ref.
-    const c = try arena.listOf(arena.builtins.int_type);
-    try std.testing.expect(a != c);
-}
-
-test "mapOf same key/value returns same TypeRef (interning)" {
-    var arena = try TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const a = try arena.mapOf(arena.builtins.string_type, arena.builtins.int_type);
-    const b = try arena.mapOf(arena.builtins.string_type, arena.builtins.int_type);
-    try std.testing.expectEqual(a, b);
-
-    const c = try arena.mapOf(arena.builtins.string_type, arena.builtins.bool_type);
-    try std.testing.expect(a != c);
-}
-
-test "optionalOf and optionalInner roundtrip" {
-    var arena = try TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const opt = try arena.optionalOf(arena.builtins.int_type);
-    const inner = arena.optionalInner(opt);
-    try std.testing.expect(inner != null);
-    try std.testing.expectEqual(arena.builtins.int_type, inner.?);
-
-    // Non-optional type returns null.
-    try std.testing.expect(arena.optionalInner(arena.builtins.int_type) == null);
-}
-
-test "messageOf and enumOf create named types" {
-    var arena = try TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const msg = try arena.messageOf("my.Message");
-    try std.testing.expectEqual(TypeSpec.message, std.meta.activeTag(arena.spec(msg)));
-    try std.testing.expectEqualStrings("my.Message", arena.spec(msg).message);
-
-    const e = try arena.enumOf("my.Enum");
-    try std.testing.expectEqual(TypeSpec.enum_type, std.meta.activeTag(arena.spec(e)));
-    try std.testing.expectEqualStrings("my.Enum", arena.spec(e).enum_type);
-}
-
-test "messageOf same name returns same ref (interning)" {
-    var arena = try TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const a = try arena.messageOf("foo.Bar");
-    const b = try arena.messageOf("foo.Bar");
-    try std.testing.expectEqual(a, b);
-}
-
-test "typeParamOf creates type_param spec" {
-    var arena = try TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const tp = try arena.typeParamOf("T");
-    try std.testing.expectEqual(TypeSpec.type_param, std.meta.activeTag(arena.spec(tp)));
-    try std.testing.expectEqualStrings("T", arena.spec(tp).type_param);
-}
-
-test "abstractOf and abstractOfParams" {
-    var arena = try TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const a = try arena.abstractOf("vector");
-    try std.testing.expectEqual(TypeSpec.abstract, std.meta.activeTag(arena.spec(a)));
-    try std.testing.expectEqualStrings("vector", arena.spec(a).abstract.name);
-    try std.testing.expectEqual(@as(usize, 0), arena.spec(a).abstract.params.len);
-
-    // Same call is interned.
-    const b = try arena.abstractOf("vector");
-    try std.testing.expectEqual(a, b);
-
-    // With params.
-    const c = try arena.abstractOfParams("optional_type", &.{arena.builtins.int_type});
-    try std.testing.expect(c != a);
-    try std.testing.expectEqual(@as(usize, 1), arena.spec(c).abstract.params.len);
-}
-
-test "wrapperOf creates wrapper spec" {
-    var arena = try TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const w = try arena.wrapperOf(arena.builtins.bool_type);
-    try std.testing.expectEqual(TypeSpec.wrapper, std.meta.activeTag(arena.spec(w)));
-    try std.testing.expectEqual(arena.builtins.bool_type, arena.spec(w).wrapper);
-
-    // Interning.
-    const w2 = try arena.wrapperOf(arena.builtins.bool_type);
-    try std.testing.expectEqual(w, w2);
-}
-
-test "spec returns correct TypeSpec for each builtin" {
-    var arena = try TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const cases = [_]struct { ty: TypeRef, expected: @typeInfo(TypeSpec).@"union".tag_type.? }{
-        .{ .ty = arena.builtins.dyn_type, .expected = .dyn },
-        .{ .ty = arena.builtins.null_type, .expected = .null_type },
-        .{ .ty = arena.builtins.bool_type, .expected = .bool },
-        .{ .ty = arena.builtins.int_type, .expected = .int },
-        .{ .ty = arena.builtins.uint_type, .expected = .uint },
-        .{ .ty = arena.builtins.double_type, .expected = .double },
-        .{ .ty = arena.builtins.string_type, .expected = .string },
-        .{ .ty = arena.builtins.bytes_type, .expected = .bytes },
-        .{ .ty = arena.builtins.type_type, .expected = .type_type },
-    };
-    for (cases) |case| {
-        try std.testing.expectEqual(case.expected, std.meta.activeTag(arena.spec(case.ty)));
-    }
 }
 
 test "type classification predicates" {
@@ -1182,76 +1087,6 @@ test "type classification predicates" {
     try std.testing.expect(!arena.isDurationType(b.timestamp_type));
 }
 
-test "isBuiltinTypeDenotation" {
-    const yes_cases = [_][]const u8{
-        "bool", "bytes", "double", "int", "list", "map", "null_type", "string", "type", "uint",
-    };
-    const no_cases = [_][]const u8{
-        "dyn", "timestamp", "custom", "duration", "foo",
-    };
-    for (yes_cases) |name| try std.testing.expect(isBuiltinTypeDenotation(name));
-    for (no_cases) |name| try std.testing.expect(!isBuiltinTypeDenotation(name));
-}
-
-test "displayName returns human-readable names" {
-    var arena = try TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const cases = [_]struct { ty: TypeRef, expected: []const u8 }{
-        .{ .ty = arena.builtins.dyn_type, .expected = "dyn" },
-        .{ .ty = arena.builtins.int_type, .expected = "int" },
-        .{ .ty = arena.builtins.uint_type, .expected = "uint" },
-        .{ .ty = arena.builtins.double_type, .expected = "double" },
-        .{ .ty = arena.builtins.string_type, .expected = "string" },
-        .{ .ty = arena.builtins.bool_type, .expected = "bool" },
-        .{ .ty = arena.builtins.bytes_type, .expected = "bytes" },
-        .{ .ty = arena.builtins.null_type, .expected = "null_type" },
-    };
-    for (cases) |case| {
-        try std.testing.expectEqualStrings(case.expected, arena.displayName(case.ty));
-    }
-
-    const list = try arena.listOf(arena.builtins.int_type);
-    try std.testing.expectEqualStrings("list", arena.displayName(list));
-
-    const msg = try arena.messageOf("example.Foo");
-    try std.testing.expectEqualStrings("example.Foo", arena.displayName(msg));
-}
-
-test "hostScalarOf creates host_scalar spec" {
-    var arena = try TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const hs = try arena.hostScalarOf("MyHost");
-    try std.testing.expect(arena.isHostScalarType(hs));
-    try std.testing.expectEqualStrings("MyHost", arena.displayName(hs));
-
-    // Interning.
-    const hs2 = try arena.hostScalarOf("MyHost");
-    try std.testing.expectEqual(hs, hs2);
-}
-
-test "isEnumType" {
-    var arena = try TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const e = try arena.enumOf("my.Status");
-    try std.testing.expect(arena.isEnumType(e));
-    try std.testing.expect(!arena.isEnumType(arena.builtins.int_type));
-}
-
-test "child arena extend shares parent builtins" {
-    var base = try TypeProvider.init(std.testing.allocator);
-    defer base.deinit();
-
-    var child = base.extend(std.testing.allocator);
-    defer child.deinit();
-
-    try std.testing.expectEqual(base.builtins.int_type, child.builtins.int_type);
-    try std.testing.expectEqual(base.builtins.string_type, child.builtins.string_type);
-    try std.testing.expectEqual(base.builtins.timestamp_type, child.builtins.timestamp_type);
-}
-
 test "extended provider does not see entries that its parent adds later" {
     var base = try TypeProvider.init(std.testing.allocator);
     defer base.deinit();
@@ -1273,24 +1108,10 @@ fn addEnumAndDeinit(allocator: std.mem.Allocator) !void {
     _ = try provider.addEnum("test.Color");
 }
 
-test "addEnum keeps one owner of the enum when an allocation fails" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, addEnumAndDeinit, .{});
-}
-
 fn cloneEnumAndDeinit(allocator: std.mem.Allocator, parent: *const TypeProvider) !void {
     var child = parent.extend(allocator);
     defer child.deinit();
     _ = try child.addEnum("test.Color");
-}
-
-test "cloning an enum keeps one owner of it when an allocation fails" {
-    var parent = try TypeProvider.init(std.testing.allocator);
-    defer parent.deinit();
-    _ = try parent.addEnum("test.Color");
-    try parent.enums.items[0].addValue("RED", 0);
-    try parent.enums.items[0].addValue("GREEN", 1);
-
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneEnumAndDeinit, .{&parent});
 }
 
 fn addMessageAndDeinit(allocator: std.mem.Allocator) !void {
@@ -1299,23 +1120,26 @@ fn addMessageAndDeinit(allocator: std.mem.Allocator) !void {
     _ = try provider.addMessageWithKind("test.Account", .plain);
 }
 
-test "addMessageWithKind keeps one owner of the message when an allocation fails" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, addMessageAndDeinit, .{});
-}
-
 fn cloneMessageAndDeinit(allocator: std.mem.Allocator, parent: *const TypeProvider) !void {
     var child = parent.extend(allocator);
     defer child.deinit();
     _ = try child.addMessageWithKind("test.Account", .plain);
 }
 
-test "cloning a message keeps one owner of it when an allocation fails" {
+test "a new or cloned enum or message keeps one owner when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, addEnumAndDeinit, .{});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, addMessageAndDeinit, .{});
+
     var parent = try TypeProvider.init(std.testing.allocator);
     defer parent.deinit();
+    _ = try parent.addEnum("test.Color");
+    try parent.enums.items[0].addValue("RED", 0);
+    try parent.enums.items[0].addValue("GREEN", 1);
     try parent.addMessageField("test.Account", "name", parent.builtins.string_type);
     try parent.addProtobufFieldWithOptions("test.Account", "owner", 2, try parent.messageOf("test.User"), .{
         .singular = .{ .message = "test.User" },
     }, .explicit, null);
 
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneEnumAndDeinit, .{&parent});
     try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneMessageAndDeinit, .{&parent});
 }

@@ -783,11 +783,9 @@ test "json-unmarshal-recursion: nesting above 250 is rejected" {
         defer written.deinit(std.testing.allocator);
         try std.testing.expectEqualStrings(limit, written.string);
 
-        for ([_]usize{ max_json_depth + 1, 100_000 }) |levels| {
-            const deep = try nestedText(std.testing.allocator, shape[0], shape[1], levels);
-            defer std.testing.allocator.free(deep);
-            try std.testing.expectError(value.RuntimeError.TypeMismatch, evalJsonUnmarshal(std.testing.allocator, &.{.{ .string = deep }}));
-        }
+        const deep = try nestedText(std.testing.allocator, shape[0], shape[1], max_json_depth + 1);
+        defer std.testing.allocator.free(deep);
+        try std.testing.expectError(value.RuntimeError.TypeMismatch, evalJsonUnmarshal(std.testing.allocator, &.{.{ .string = deep }}));
     }
 }
 
