@@ -1402,9 +1402,6 @@ test "residuals of select and index chains decide as the original" {
         defer want.deinit();
 
         for (0..variables.len) |unknown| {
-            // An unknown pattern on the dotted name `a.b` does not apply to
-            // the expression `a.b`, which evaluates it as a select of `a`.
-            if (std.mem.eql(u8, variables[unknown][0], "a.b")) continue;
             errdefer std.debug.print("unknown: {s}\n", .{variables[unknown][0]});
             var partly = eval.Activation.init(allocator);
             defer partly.deinit();

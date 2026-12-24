@@ -11,6 +11,7 @@ const limits = @import("limits.zig");
 const mergeSort = @import("../util/sort.zig").mergeSort;
 const partial = @import("partial.zig");
 const protobuf = @import("../library/protobuf.zig");
+const scope_mod = @import("../compiler/scope.zig");
 const scratch_mod = @import("scratch.zig");
 const static_bool = @import("../compiler/static_bool.zig");
 const stdlib = @import("../library/stdlib.zig");
@@ -23,8 +24,6 @@ pub const NodeCounter = decorator_mod.NodeCounter;
 pub const TraceCollector = decorator_mod.TraceCollector;
 
 pub const Activation = activation_mod.Activation;
-
-const LocalBinding = scratch_mod.LocalBinding;
 
 /// How many containers a value that an evaluation copies may nest. Comparing
 /// and freeing a value recurse once per level, so this bounds their stack use.
@@ -137,7 +136,7 @@ inline fn evalInScratch(
     var meter = limits.Meter.init(scratch.transientAllocator(), options.budget, options.deadline_ns);
     var evaluator: Evaluator = .create(scratch.transientAllocator(), program, activation, options);
     evaluator.useScratch(scratch);
-    defer scratch.local_bindings = evaluator.local_bindings;
+    defer scratch.scope = evaluator.scope;
     return evaluator.run(if (meter) |*m| m else null, result_allocator);
 }
 
@@ -185,7 +184,7 @@ pub fn evalTrackedWithScratchOptions(
     var evaluator: Evaluator = .create(scratch.allocator, program, activation, options);
     evaluator.state = &state;
     evaluator.useScratch(scratch);
-    defer scratch.local_bindings = evaluator.local_bindings;
+    defer scratch.scope = evaluator.scope;
     const result = try evaluator.runWithOptions(options);
     return .{ .value = result, .state = state };
 }
@@ -196,9 +195,9 @@ const Evaluator = struct {
     program: *const checker.Program,
     activation: *const Activation,
     state: ?*EvalState = null,
-    local_bindings: std.ArrayListUnmanaged(LocalBinding) = .empty,
+    /// The value of each binding.
+    scope: scope_mod.Scope(value.Value) = .{},
     borrowed_bindings: bool = false,
-    block_depth: u32 = 0,
     /// Set when the evaluation has a limit. `allocator` is then its allocator.
     meter: ?*limits.Meter = null,
     decorators: []const Decorator = &.{},
@@ -210,6 +209,9 @@ const Evaluator = struct {
         root_expr_id: i64,
         qualifiers: std.ArrayListUnmanaged(partial.Qualifier) = .empty,
         qualifier_expr_ids: std.ArrayListUnmanaged(i64) = .empty,
+        /// How many of the first qualifiers are plain selects, which can be
+        /// part of a dotted variable name.
+        fields: usize = 0,
 
         /// Takes ownership of `qualifier`.
         fn addQualifier(
@@ -265,7 +267,7 @@ const Evaluator = struct {
 
     fn useScratch(self: *Evaluator, scratch: *EvalScratch) void {
         self.binding_storage_allocator = scratch.allocator;
-        self.local_bindings = scratch.local_bindings;
+        self.scope = scratch.scope;
         self.borrowed_bindings = true;
     }
 
@@ -306,14 +308,9 @@ const Evaluator = struct {
     }
 
     fn deinit(self: *Evaluator) void {
-        for (self.local_bindings.items) |*binding| {
-            binding.val.deinit(self.allocator);
-        }
-        if (self.borrowed_bindings) {
-            self.local_bindings.clearRetainingCapacity();
-            return;
-        }
-        self.local_bindings.deinit(self.binding_storage_allocator);
+        // Each macro has freed what it bound.
+        if (self.borrowed_bindings) return;
+        self.scope.deinit(self.binding_storage_allocator);
     }
 
     fn evalNode(self: *Evaluator, index: ast.Index) env.EvalError!value.Value {
@@ -387,12 +384,7 @@ const Evaluator = struct {
     fn evalIdent(self: *Evaluator, index: ast.Index, name_ref: ast.NameRef) env.EvalError!value.Value {
         if (!name_ref.absolute and name_ref.segments.len == 1) {
             const id = self.program.ast.name_segments.items[name_ref.segments.start];
-            var i = self.local_bindings.items.len;
-            while (i > 0) {
-                i -= 1;
-                const binding = self.local_bindings.items[i];
-                if (bindingMatchesIdent(binding.name, id)) return self.cloneValue(binding.val);
-            }
+            if (self.scope.lookupName(.{ .ident = id })) |bound| return self.cloneValue(bound);
         }
         if (self.activation.unknown_patterns.items.len != 0) {
             var attribute = try self.rootAttribute(index, name_ref);
@@ -658,7 +650,7 @@ const Evaluator = struct {
         // What the next link outward reads, and then what it gives.
         var current: value.Value = .null;
         errdefer current.deinit(self.allocator);
-        if (try self.matchChain(&chain, &current)) return current;
+        if (try self.matchChain(&chain, presence, &current)) return current;
         var start: usize = 0;
         if (!try self.startInside(&chain, presence, &start, &current)) current = try self.evalNode(chain.root);
 
@@ -717,11 +709,27 @@ const Evaluator = struct {
         };
     }
 
+    /// How many plain selects the chain starts with. `has` asks for the field
+    /// of its outer link and reads no variable of that name.
+    fn leadingFields(self: *Evaluator, chain: *Chain, presence: bool) usize {
+        const links = chain.links.itemsMut();
+        const tested = @intFromBool(presence);
+        var count: usize = 0;
+        while (count < links.len - tested) : (count += 1) {
+            switch (self.program.ast.node(links[links.len - 1 - count].node).data) {
+                .select => |select| if (select.optional) break,
+                else => break,
+            }
+        }
+        return count;
+    }
+
     /// Matches the unknown patterns against the attribute of the whole chain,
     /// before the root is evaluated. True when `out` holds the chain's value.
-    fn matchChain(self: *Evaluator, chain: *Chain, out: *value.Value) env.EvalError!bool {
+    fn matchChain(self: *Evaluator, chain: *Chain, presence: bool, out: *value.Value) env.EvalError!bool {
         const name_ref = self.rootName(chain) orelse return false;
         chain.attribute = try self.rootAttribute(chain.root, name_ref);
+        chain.attribute.?.fields = self.leadingFields(chain, presence);
         const links = chain.links.itemsMut();
         var i = links.len;
         while (i > 0) {
@@ -842,14 +850,8 @@ const Evaluator = struct {
         const resolution = self.program.call_resolution.items[@intFromEnum(node_index)];
         switch (resolution) {
             .macro => |macro_call| return self.evalMacro(macro_call, args_range, maybe_target),
-            .iter_var => |resolved| return self.evalSyntheticBinding(.{ .iter_var = .{
-                .depth = resolved.depth,
-                .slot = resolved.slot,
-            } }),
-            .block_index => |resolved| return self.evalSyntheticBinding(.{ .block_index = .{
-                .depth = resolved.depth,
-                .index = resolved.index,
-            } }),
+            .iter_var => |ref| return self.readBinding(self.scope.lookupName(.{ .iter_var = ref })),
+            .block_index => |ref| return self.readBinding(self.scope.slot(ref.depth, ref.index)),
             else => {},
         }
 
@@ -945,7 +947,7 @@ const Evaluator = struct {
 
     fn evalBindMacro(self: *Evaluator, args_range: ast.Range) env.EvalError!value.Value {
         if (args_range.len != 3) return value.RuntimeError.NoMatchingOverload;
-        const binding_id = self.extractBindingRef(self.program.ast.expr_ranges.items[args_range.start]) orelse {
+        const binding_id = scope_mod.bindingRefOf(&self.program.ast, self.program.ast.expr_ranges.items[args_range.start]) orelse {
             return value.RuntimeError.NoMatchingOverload;
         };
         const binding_expr = self.program.ast.expr_ranges.items[args_range.start + 1];
@@ -983,22 +985,21 @@ const Evaluator = struct {
             else => return value.RuntimeError.NoMatchingOverload,
         };
 
-        const depth = self.block_depth;
-        self.block_depth += 1;
-        defer self.block_depth -= 1;
-
-        const mark = self.local_bindings.items.len;
-        defer while (self.local_bindings.items.len > mark) self.popBinding();
+        try self.scope.openFrame(self.binding_storage_allocator);
+        defer {
+            for (self.scope.frameSlots()) |*slot| slot.deinit(self.allocator);
+            self.scope.closeFrame();
+        }
 
         var unknowns: ?partial.UnknownCollector = null;
         defer if (unknowns) |*collector| collector.deinit(self.allocator);
         for (0..bindings_range.len) |i| {
             const item = self.program.ast.list_items.items[bindings_range.start + i];
-            const bound = try self.evalNode(item.value);
-            try self.pushBinding(.{ .block_index = .{
-                .depth = depth,
-                .index = @intCast(i),
-            } }, bound);
+            var bound = try self.evalNode(item.value);
+            {
+                errdefer bound.deinit(self.allocator);
+                try self.scope.appendSlot(self.binding_storage_allocator, bound);
+            }
             try collectUnknown(self.allocator, &unknowns, bound);
         }
 
@@ -1016,17 +1017,9 @@ const Evaluator = struct {
         defer target.deinit(self.allocator);
 
         const args = self.program.ast.expr_ranges.items[args_range.start..][0..args_range.len];
-        const first_binding_id = self.extractBindingRef(args[0]) orelse return value.RuntimeError.NoMatchingOverload;
-        const second_binding_id = if (args.len >= 3 and (macro_call == .all or
-            macro_call == .exists or
-            macro_call == .exists_one or
-            macro_call == .transform_list or
-            macro_call == .transform_list_filter or
-            macro_call == .transform_map or
-            macro_call == .transform_map_filter or
-            macro_call == .transform_map_entry or
-            macro_call == .transform_map_entry_filter))
-            self.extractBindingRef(args[1]) orelse return value.RuntimeError.NoMatchingOverload
+        const first_binding_id = scope_mod.bindingRefOf(&self.program.ast, args[0]) orelse return value.RuntimeError.NoMatchingOverload;
+        const second_binding_id = if (compiler_program.macroArguments(macro_call, args.len).binders == 2)
+            scope_mod.bindingRefOf(&self.program.ast, args[1]) orelse return value.RuntimeError.NoMatchingOverload
         else
             null;
 
@@ -1102,16 +1095,16 @@ const Evaluator = struct {
         }
     };
 
-    /// Appends a binding that owns `owned`, and frees `owned` when it cannot.
+    /// Binds `name` to `owned`, and frees `owned` when it cannot.
     fn pushBinding(self: *Evaluator, name: checker.BindingRef, owned: value.Value) env.EvalError!void {
         var val = owned;
         errdefer val.deinit(self.allocator);
-        try self.local_bindings.append(self.binding_storage_allocator, .{ .name = name, .val = val });
+        try self.scope.pushName(self.binding_storage_allocator, name, val);
     }
 
     fn popBinding(self: *Evaluator) void {
-        var binding = self.local_bindings.pop().?;
-        binding.val.deinit(self.allocator);
+        var val = self.scope.popName();
+        val.deinit(self.allocator);
     }
 
     /// Takes ownership of `bound_value`.
@@ -1490,71 +1483,10 @@ const Evaluator = struct {
         };
     }
 
-    fn evalSyntheticBinding(self: *Evaluator, binding_ref: checker.BindingRef) env.EvalError!value.Value {
-        var i = self.local_bindings.items.len;
-        while (i > 0) {
-            i -= 1;
-            const binding = self.local_bindings.items[i];
-            if (checker.bindingRefEql(binding.name, binding_ref)) {
-                return self.cloneValue(binding.val);
-            }
-        }
-        return value.RuntimeError.NoMatchingOverload;
-    }
-
-    fn parseU32LiteralArg(self: *Evaluator, index: ast.Index) ?u32 {
-        return switch (self.program.ast.node(index).data) {
-            .literal_int => |v| blk: {
-                if (v < 0 or v > std.math.maxInt(u32)) break :blk null;
-                break :blk @intCast(v);
-            },
-            else => null,
-        };
-    }
-
-    fn extractBindingRef(self: *Evaluator, index: ast.Index) ?checker.BindingRef {
-        if (self.extractSimpleIdent(index)) |id| return .{ .ident = id };
-        return self.extractIterVarBinding(index);
-    }
-
-    fn extractIterVarBinding(self: *Evaluator, index: ast.Index) ?checker.BindingRef {
-        return switch (self.program.ast.node(index).data) {
-            .call => |call| blk: {
-                const name = "cel.iterVar";
-                if (call.name.absolute or joinedNameRefLen(&self.program.ast, call.name) != name.len) break :blk null;
-                var joined: [name.len]u8 = undefined;
-                writeJoinedNameRef(&self.program.ast, call.name, &joined);
-                if (!std.mem.eql(u8, &joined, name)) break :blk null;
-                break :blk self.extractIterVarBindingFromArgs(call.args);
-            },
-            .receiver_call => |call| blk: {
-                const target_id = self.extractSimpleIdent(call.target) orelse break :blk null;
-                if (!std.mem.eql(u8, self.program.ast.strings.get(target_id), "cel")) break :blk null;
-                if (!std.mem.eql(u8, self.program.ast.strings.get(call.name), "iterVar")) break :blk null;
-                break :blk self.extractIterVarBindingFromArgs(call.args);
-            },
-            else => null,
-        };
-    }
-
-    fn extractIterVarBindingFromArgs(self: *Evaluator, args: ast.Range) ?checker.BindingRef {
-        if (args.len != 2) return null;
-        const depth = self.parseU32LiteralArg(self.program.ast.expr_ranges.items[args.start]) orelse return null;
-        const slot = self.parseU32LiteralArg(self.program.ast.expr_ranges.items[args.start + 1]) orelse return null;
-        return .{ .iter_var = .{
-            .depth = depth,
-            .slot = slot,
-        } };
-    }
-
-    fn extractSimpleIdent(self: *Evaluator, index: ast.Index) ?strings.StringTable.Id {
-        return switch (self.program.ast.node(index).data) {
-            .ident => |name_ref| blk: {
-                if (name_ref.absolute or name_ref.segments.len != 1) break :blk null;
-                break :blk self.program.ast.name_segments.items[name_ref.segments.start];
-            },
-            else => null,
-        };
+    /// A copy of what `cel.iterVar` or `cel.index` found, which fails when it
+    /// found nothing.
+    fn readBinding(self: *Evaluator, bound: ?value.Value) env.EvalError!value.Value {
+        return self.cloneValue(bound orelse return value.RuntimeError.NoMatchingOverload);
     }
 
     /// The value of the dotted name that `node` spells with its plain selects.
@@ -1613,13 +1545,7 @@ const Evaluator = struct {
     /// Whether an enclosing macro binds the name.
     fn isLocalName(self: *Evaluator, name_ref: ast.NameRef) bool {
         if (name_ref.absolute or name_ref.segments.len != 1) return false;
-        const id = self.program.ast.name_segments.items[name_ref.segments.start];
-        var i = self.local_bindings.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (bindingMatchesIdent(self.local_bindings.items[i].name, id)) return true;
-        }
-        return false;
+        return self.scope.binds(self.program.ast.name_segments.items[name_ref.segments.start]);
     }
 
     fn lookupActivationScoped(self: *Evaluator, name: []const u8, absolute: bool) env.EvalError!?value.Value {
@@ -1655,28 +1581,17 @@ const Evaluator = struct {
     }
 
     /// The unknown that the patterns make of the first `len` qualifiers of
-    /// `attribute`, if any.
+    /// `attribute`, if any. The variable of a pattern is the root name, in the
+    /// container or one of its parents, and the fields of leading selects.
     fn matchUnknown(self: *Evaluator, attribute: *const CapturedAttribute, len: usize) env.EvalError!?value.Value {
         var unknowns: partial.UnknownSet = .{};
         errdefer unknowns.deinit(self.allocator);
-        const qualifiers = attribute.qualifiers.items[0..len];
-        var matched = try self.collectUnknownMatches(&unknowns, attribute, qualifiers, attribute.root_name);
-        if (!attribute.absolute and self.program.env.container != null and self.program.env.container.?.len != 0) {
-            var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-            defer candidate_storage.deinit(self.allocator);
-            var small_buffer: [256]u8 = undefined;
-            var prefix_len = self.program.env.container.?.len;
-            while (true) {
-                const candidate = try buildScopedName(
-                    self.allocator,
-                    &candidate_storage,
-                    small_buffer[0..],
-                    self.program.env.container.?[0..prefix_len],
-                    attribute.root_name,
-                );
-                if (try self.collectUnknownMatches(&unknowns, attribute, qualifiers, candidate)) matched = true;
-                prefix_len = std.mem.lastIndexOfScalar(u8, self.program.env.container.?[0..prefix_len], '.') orelse break;
-            }
+        const container: []const u8 = if (attribute.absolute) "" else self.program.env.container orelse "";
+        var matched = try self.collectUnknownMatches(&unknowns, attribute, len, "");
+        var prefix_len = container.len;
+        while (prefix_len != 0) {
+            if (try self.collectUnknownMatches(&unknowns, attribute, len, container[0..prefix_len])) matched = true;
+            prefix_len = std.mem.lastIndexOfScalar(u8, container[0..prefix_len], '.') orelse 0;
         }
         // Without a match the set holds nothing.
         return if (matched) value.unknownFromSet(unknowns) else null;
@@ -1686,28 +1601,27 @@ const Evaluator = struct {
         self: *Evaluator,
         unknowns: *partial.UnknownSet,
         attribute: *const CapturedAttribute,
-        qualifiers: []const partial.Qualifier,
-        candidate: []const u8,
+        len: usize,
+        prefix: []const u8,
     ) env.EvalError!bool {
-        if (self.activation.get(candidate) == null and self.program.env.lookupVar(candidate) == null) {
-            return false;
-        }
-
         var matched = false;
         for (self.activation.unknown_patterns.items) |pattern| {
-            if (!std.mem.eql(u8, pattern.variable, candidate)) continue;
-            const shared = sharedQualifierCount(qualifiers, pattern.qualifiers.items) orelse continue;
+            const fields = attribute.qualifiers.items[0..@min(attribute.fields, len)];
+            const used = fieldsOfVariable(pattern.variable, prefix, attribute.root_name, fields) orelse continue;
+            const rest = attribute.qualifiers.items[used..len];
+            const shared = sharedQualifierCount(rest, pattern.qualifiers.items) orelse continue;
+            if (self.activation.get(pattern.variable) == null and self.program.env.lookupVar(pattern.variable) == null) continue;
 
-            var trail = try partial.AttributeTrail.init(self.allocator, candidate);
+            var trail = try partial.AttributeTrail.init(self.allocator, pattern.variable);
             errdefer trail.deinit(self.allocator);
-            for (0..shared) |i| {
-                try trail.append(self.allocator, attribute.qualifiers.items[i]);
+            for (rest[0..shared]) |qualifier| {
+                try trail.append(self.allocator, qualifier);
             }
 
-            const expr_id = if (shared == 0)
+            const expr_id = if (used + shared == 0)
                 attribute.root_expr_id
             else
-                attribute.qualifier_expr_ids.items[shared - 1];
+                attribute.qualifier_expr_ids.items[used + shared - 1];
             try unknowns.add(self.allocator, expr_id, trail);
             matched = true;
         }
@@ -1767,11 +1681,29 @@ const Evaluator = struct {
     }
 };
 
-fn bindingMatchesIdent(binding: checker.BindingRef, id: strings.StringTable.Id) bool {
-    return switch (binding) {
-        .ident => |binding_id| binding_id == id,
-        else => false,
-    };
+/// How many of `fields` follow `prefix` and `root` to spell `variable`, all
+/// joined by dots. Null when they do not spell it.
+fn fieldsOfVariable(variable: []const u8, prefix: []const u8, root: []const u8, fields: []const partial.Qualifier) ?usize {
+    var rest = variable;
+    if (prefix.len != 0) {
+        rest = afterSegment(rest, prefix) orelse return null;
+        if (rest.len == 0) return null;
+        rest = rest[1..];
+    }
+    rest = afterSegment(rest, root) orelse return null;
+    var used: usize = 0;
+    while (rest.len != 0) : (used += 1) {
+        if (used == fields.len) return null;
+        rest = afterSegment(rest[1..], fields[used].string) orelse return null;
+    }
+    return used;
+}
+
+/// What follows `segment` in `name`: nothing, or a dot and more.
+fn afterSegment(name: []const u8, segment: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, name, segment)) return null;
+    const rest = name[segment.len..];
+    return if (rest.len == 0 or rest[0] == '.') rest else null;
 }
 
 fn sharedQualifierCount(actual: []const partial.Qualifier, pattern: []const partial.Qualifier) ?usize {
@@ -4625,6 +4557,157 @@ test "eval-limits-ignore-work-size: a named time zone costs a read of its file" 
             _ = try result;
         } else {
             try std.testing.expectError(error.CostBudgetExceeded, result);
+        }
+    }
+}
+
+test "cel.block scopes: the innermost block, outer names, and no forward reference" {
+    const allocator = std.testing.allocator;
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+
+    const cases = [_]struct { source: []const u8, expected: i64 }{
+        .{ .source = "cel.block([1, 2], cel.index(1))", .expected = 2 },
+        .{ .source = "cel.block([1], cel.block([2], cel.index(0)))", .expected = 2 },
+        .{ .source = "cel.block([1], cel.block([2], cel.index(0)) * 10 + cel.index(0))", .expected = 21 },
+        .{ .source = "cel.block([1, cel.block([5, cel.index(0)], cel.index(1)), cel.index(1)], cel.index(2))", .expected = 5 },
+        .{ .source = "cel.block([3], [1].map(cel.iterVar(0, 0), cel.iterVar(0, 0) + cel.index(0))[0])", .expected = 4 },
+    };
+    for (cases) |case| {
+        var program = try checker.compile(allocator, &environment, case.source);
+        defer program.deinit();
+        var result = try eval(allocator, &program, &activation);
+        defer result.deinit(allocator);
+        try std.testing.expectEqual(case.expected, result.int);
+    }
+    for ([_][]const u8{
+        "cel.block([cel.index(0)], 1)",
+        "cel.block([cel.index(1), 1], 1)",
+        "cel.block([1], cel.block([cel.index(0)], 1))",
+        "cel.block([1], cel.index(1))",
+        "cel.block([1], cel.block([], cel.index(0)))",
+        "[cel.block([1], 1), cel.index(0)]",
+    }) |source| {
+        try std.testing.expectError(error.InvalidCall, checker.compile(allocator, &environment, source));
+    }
+}
+
+/// The nanoseconds of the fastest of three checks and of three evaluations of
+/// a block of `slots` slots that each read a variable.
+fn timeBlock(environment: *env.Env, activation: *const Activation, slots: usize) ![2]u64 {
+    const allocator = std.heap.smp_allocator;
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, "cel.block([x");
+    for (1..slots) |_| try source.appendSlice(allocator, ", x");
+    try source.appendSlice(allocator, "], cel.index(0))");
+
+    var best: [2]u64 = @splat(std.math.maxInt(u64));
+    for (0..3) |_| {
+        const start = limits.monotonicNowNs();
+        var program = try checker.compile(allocator, environment, source.items);
+        defer program.deinit();
+        const checked = limits.monotonicNowNs();
+        var result = try eval(allocator, &program, activation);
+        result.deinit(allocator);
+        best[0] = @min(best[0], checked - start);
+        best[1] = @min(best[1], limits.monotonicNowNs() - checked);
+    }
+    return best;
+}
+
+test "a block of many slots is checked and evaluated in linear time" {
+    const allocator = std.testing.allocator;
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    try environment.addVarTyped("x", environment.types.builtins.int_type);
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+    try activation.put("x", .{ .int = 1 });
+
+    const small = try timeBlock(&environment, &activation, 4_000);
+    const large = try timeBlock(&environment, &activation, 16_000);
+    // Four times the slots: about 4 times the time when linear, 16 when not.
+    try std.testing.expect(large[0] < 10 * small[0]);
+    try std.testing.expect(large[1] < 10 * small[1]);
+}
+
+test "an unknown pattern applies to a dotted variable" {
+    const allocator = std.testing.allocator;
+    const Qualified = enum { none, c, wildcard };
+    // The names of `a` and `a.b` as the environment declares them, and what an
+    // expression writes before `a`.
+    const Scoping = struct { container: ?[]const u8, a: []const u8, ab: []const u8, dot: []const u8 };
+    for ([_]Scoping{
+        .{ .container = null, .a = "a", .ab = "a.b", .dot = "" },
+        .{ .container = "ns", .a = "ns.a", .ab = "ns.a.b", .dot = "" },
+        .{ .container = "ns", .a = "a", .ab = "a.b", .dot = "." },
+    }) |scoping| {
+        for ([_]bool{ false, true }) |declares_a| {
+            for ([_]bool{ false, true }) |has_value| {
+                var environment = try env.Env.initDefault(allocator);
+                defer environment.deinit();
+                if (scoping.container) |container| try environment.setContainer(container);
+                const map = try environment.types.mapOf(environment.types.builtins.string_type, environment.types.builtins.int_type);
+                if (declares_a) try environment.addVarTyped(scoping.a, try environment.types.mapOf(environment.types.builtins.string_type, map));
+                try environment.addVarTyped(scoping.ab, map);
+
+                for ([_]Qualified{ .none, .c, .wildcard }) |qualified| {
+                    var activation = Activation.init(allocator);
+                    defer activation.deinit();
+                    var pattern = try partial.AttributePattern.init(allocator, scoping.ab);
+                    defer pattern.deinit(allocator);
+                    switch (qualified) {
+                        .none => {},
+                        .c => try pattern.qualString(allocator, "c"),
+                        .wildcard => try pattern.wildcard(allocator),
+                    }
+                    try activation.addUnknownPattern(&pattern);
+                    if (declares_a) try activation.put(scoping.a, .{ .map = .empty });
+                    if (has_value) try activation.put(scoping.ab, .{ .map = .empty });
+
+                    for ([_]struct { open: []const u8, path: []const u8, close: []const u8, trail: usize }{
+                        .{ .open = "", .path = "a.b", .close = "", .trail = 0 },
+                        .{ .open = "", .path = "a.b['c']", .close = "", .trail = 1 },
+                        .{ .open = "", .path = "a.b.c", .close = "", .trail = 1 },
+                        .{ .open = "", .path = "a.b.?c", .close = "", .trail = 1 },
+                        .{ .open = "has(", .path = "a.b.c", .close = ")", .trail = 1 },
+                    }) |case| {
+                        var buffer: [32]u8 = undefined;
+                        const source = try std.fmt.bufPrint(&buffer, "{s}{s}{s}{s}", .{ case.open, scoping.dot, case.path, case.close });
+                        errdefer std.debug.print("{s} declares a: {} value: {} pattern: {t}\n", .{ source, declares_a, has_value, qualified });
+                        var program = try checker.compile(allocator, &environment, source);
+                        defer program.deinit();
+                        var result = try eval(allocator, &program, &activation);
+                        defer result.deinit(allocator);
+                        try std.testing.expectEqual(1, result.unknown.causes.items.len);
+                        const trail = result.unknown.causes.items[0].trail;
+                        try std.testing.expectEqualStrings(scoping.ab, trail.variable);
+                        try std.testing.expectEqual(if (qualified == .none) 0 else case.trail, trail.qualifiers.items.len);
+
+                        var residual = try @import("residual.zig").partialEvaluate(allocator, &program, &activation);
+                        defer residual.deinit();
+                        const written = try @import("../parse/unparse.zig").unparse(allocator, &program.ast);
+                        defer allocator.free(written);
+                        try std.testing.expectEqualStrings(written, residual.residual);
+                    }
+
+                    // `has(a.b)` asks for the field `b` of `a`.
+                    var buffer: [32]u8 = undefined;
+                    const presence = try std.fmt.bufPrint(&buffer, "has({s}a.b)", .{scoping.dot});
+                    if (!declares_a) {
+                        try std.testing.expectError(error.UndefinedIdentifier, checker.compile(allocator, &environment, presence));
+                        continue;
+                    }
+                    var program = try checker.compile(allocator, &environment, presence);
+                    defer program.deinit();
+                    var result = try eval(allocator, &program, &activation);
+                    defer result.deinit(allocator);
+                    try std.testing.expect(!result.bool);
+                }
+            }
         }
     }
 }

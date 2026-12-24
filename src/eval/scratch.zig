@@ -1,12 +1,7 @@
 const std = @import("std");
 const ast = @import("../parse/ast.zig");
-const compiler_program = @import("../compiler/program.zig");
+const scope_mod = @import("../compiler/scope.zig");
 const value = @import("../env/value.zig");
-
-pub const LocalBinding = struct {
-    name: compiler_program.BindingRef,
-    val: value.Value,
-};
 
 pub const EvalState = struct {
     allocator: std.mem.Allocator,
@@ -65,7 +60,9 @@ pub const EvalState = struct {
 pub const EvalScratch = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
-    local_bindings: std.ArrayListUnmanaged(LocalBinding) = .empty,
+    /// What the macros bind. It keeps its storage from one evaluation to the
+    /// next.
+    scope: scope_mod.Scope(value.Value) = .{},
     tracked_values: []?value.Value = &.{},
     bindings_use_transient: bool = false,
 
@@ -77,8 +74,8 @@ pub const EvalScratch = struct {
     }
 
     pub fn deinit(self: *EvalScratch) void {
-        self.clearLocalBindings();
-        self.local_bindings.deinit(self.allocator);
+        self.clearScope();
+        self.scope.deinit(self.allocator);
         self.clearTracked();
         if (self.tracked_values.len != 0) self.allocator.free(self.tracked_values);
         self.arena.deinit();
@@ -89,7 +86,7 @@ pub const EvalScratch = struct {
     }
 
     pub fn prepareBindings(self: *EvalScratch, use_transient: bool) void {
-        self.clearLocalBindings();
+        self.clearScope();
         if (self.bindings_use_transient) _ = self.arena.reset(.retain_capacity);
         self.bindings_use_transient = use_transient;
     }
@@ -109,10 +106,11 @@ pub const EvalScratch = struct {
         self.tracked_values = values;
     }
 
-    fn clearLocalBindings(self: *EvalScratch) void {
+    fn clearScope(self: *EvalScratch) void {
         const value_allocator = if (self.bindings_use_transient) self.transientAllocator() else self.allocator;
-        for (self.local_bindings.items) |*binding| binding.val.deinit(value_allocator);
-        self.local_bindings.clearRetainingCapacity();
+        for (self.scope.names.items) |*binding| binding.val.deinit(value_allocator);
+        for (self.scope.slots.items) |*slot| slot.deinit(value_allocator);
+        self.scope.clearRetainingCapacity();
     }
 
     fn clearTracked(self: *EvalScratch) void {
@@ -150,22 +148,16 @@ test "EvalScratch multiple eval cycles with reset between" {
 
     // Cycle 1
     scratch.prepareBindings(false);
-    try scratch.local_bindings.append(scratch.allocator, .{
-        .name = .{ .iter_var = .{ .depth = 0, .slot = 0 } },
-        .val = .{ .int = 10 },
-    });
-    try std.testing.expectEqual(@as(usize, 1), scratch.local_bindings.items.len);
+    try scratch.scope.pushName(scratch.allocator, .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .{ .int = 10 });
+    try std.testing.expectEqual(@as(usize, 1), scratch.scope.names.items.len);
 
     // Cycle 2 - prepareBindings clears previous bindings
     scratch.prepareBindings(false);
-    try std.testing.expectEqual(@as(usize, 0), scratch.local_bindings.items.len);
+    try std.testing.expectEqual(@as(usize, 0), scratch.scope.names.items.len);
 
     // Add new binding in cycle 2
-    try scratch.local_bindings.append(scratch.allocator, .{
-        .name = .{ .iter_var = .{ .depth = 0, .slot = 0 } },
-        .val = .{ .int = 20 },
-    });
-    try std.testing.expectEqual(@as(usize, 1), scratch.local_bindings.items.len);
+    try scratch.scope.pushName(scratch.allocator, .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .{ .int = 20 });
+    try std.testing.expectEqual(@as(usize, 1), scratch.scope.names.items.len);
 }
 
 test "EvalScratch transient allocator works across cycles" {

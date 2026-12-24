@@ -1197,3 +1197,32 @@ test "optimizer-unbounded-constant-folding: a long string is not folded" {
         try testing.expectEqual(case.folded, isLiteral(program.ast.node(program.ast.root.?).tag()));
     }
 }
+
+test "compileOptimized keeps the slots that a macro inside a block reads" {
+    var environment = try Env.initDefault(testing.allocator);
+    defer environment.deinit();
+    var activation = activation_mod.Activation.init(testing.allocator);
+    defer activation.deinit();
+
+    for ([_]struct { source: []const u8, expected: i64 }{
+        .{ .source = "cel.block([5], [1].map(x, cel.index(0)))[0]", .expected = 5 },
+        .{ .source = "cel.block([5], [1].map(x, cel.block([7], cel.index(0))))[0]", .expected = 7 },
+        .{ .source = "cel.block([5], [1].exists(x, cel.index(0) == 5) ? 1 : 2)", .expected = 1 },
+    }) |case| {
+        var program = try compile_mod.compile(testing.allocator, &environment, case.source);
+        defer program.deinit();
+        try optimize(testing.allocator, &program, &environment, &.{constantFolding});
+        var result = try eval_mod.eval(testing.allocator, &program, &activation);
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(case.expected, result.int);
+    }
+}
+
+test "constant folding folds a macro over cel.iterVar" {
+    var environment = try Env.initDefault(testing.allocator);
+    defer environment.deinit();
+    var program = try compile_mod.compile(testing.allocator, &environment, "[1, 2].exists(cel.iterVar(0, 0), cel.iterVar(0, 0) == 2)");
+    defer program.deinit();
+    try optimize(testing.allocator, &program, &environment, &.{constantFolding});
+    try testing.expect(program.ast.node(program.ast.root.?).data.literal_bool);
+}
