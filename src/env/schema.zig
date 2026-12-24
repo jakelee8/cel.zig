@@ -285,3 +285,14 @@ test "a message descriptor finds each field by name and by number" {
     try std.testing.expectEqual(FieldEncoding.map, std.meta.activeTag(desc.lookupField("counts").?.encoding));
     try std.testing.expectEqualStrings("example.Inner", desc.lookupField("inner").?.encoding.singular.message);
 }
+
+// The width of a wrapper is the range that its value may have.
+test "each wrapper has the scalar of its width" {
+    const wrappers = [_]struct { MessageKind, ProtoScalarKind }{
+        .{ .bool_wrapper, .bool },     .{ .bytes_wrapper, .bytes },   .{ .double_wrapper, .double },
+        .{ .float_wrapper, .float },   .{ .int32_wrapper, .int32 },   .{ .int64_wrapper, .int64 },
+        .{ .string_wrapper, .string }, .{ .uint32_wrapper, .uint32 }, .{ .uint64_wrapper, .uint64 },
+    };
+    for (wrappers) |wrapper| try std.testing.expectEqual(wrapper[1], wrapperScalar(wrapper[0]).?);
+    for ([_]MessageKind{ .plain, .timestamp }) |kind| try std.testing.expect(!isWrapperKind(kind));
+}
