@@ -2,7 +2,7 @@ const std = @import("std");
 const cel_time = @import("cel_time.zig");
 const cel_env = @import("../env/env.zig");
 const value = @import("../env/value.zig");
-const parseDecimal = @import("stdlib.zig").parseDecimal;
+const go_number = @import("../util/go_number.zig");
 const compile_mod = @import("../compiler/compile.zig");
 const eval_impl = @import("../eval/eval.zig");
 const Activation = @import("../eval/activation.zig").Activation;
@@ -279,9 +279,9 @@ fn isBase64(allocator: std.mem.Allocator, text: []const u8) std.mem.Allocator.Er
 
 fn isDate(text: []const u8) bool {
     if (text.len != 10 or text[4] != '-' or text[7] != '-') return false;
-    const year = parseDecimal(u16, text[0..4]) catch return false;
-    const month = parseDecimal(u8, text[5..7]) catch return false;
-    const day = parseDecimal(u8, text[8..10]) catch return false;
+    const year = go_number.parseInt(u16, text[0..4]) catch return false;
+    const month = go_number.parseInt(u8, text[5..7]) catch return false;
+    const day = go_number.parseInt(u8, text[8..10]) catch return false;
     if (month == 0 or month > 12 or day == 0) return false;
     return day <= daysInMonth(year, month);
 }

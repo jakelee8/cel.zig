@@ -2,8 +2,7 @@ const std = @import("std");
 const cel_time = @import("cel_time.zig");
 const cel_env = @import("../env/env.zig");
 const decodeBase64 = @import("stdlib.zig").decodeBase64;
-const parseDecimal = @import("stdlib.zig").parseDecimal;
-const parseGoFloat = @import("stdlib.zig").parseGoFloat;
+const go_number = @import("../util/go_number.zig");
 const limits = @import("../eval/limits.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
@@ -234,8 +233,8 @@ const JsonReader = struct {
                     if (std.mem.eql(u8, text, "-Infinity")) return .{ .double = -std.math.inf(f64) };
                     if (!try isNumber(self.allocator, text)) return null;
                 }
-                const number = std.fmt.parseFloat(f64, text) catch return null;
-                return if (std.math.isFinite(number)) .{ .double = number } else null;
+                // A JSON number is a number of Go, and one beyond the range is none.
+                return .{ .double = go_number.parseFloat(text) orelse return null };
             },
             .bytes => {
                 if (!quoted) return null;
@@ -357,7 +356,7 @@ fn isNumber(allocator: std.mem.Allocator, text: []const u8) std.mem.Allocator.Er
 /// no rounding. Null when it is none, or beyond `i128`.
 fn decimalInteger(text: []const u8) ?i128 {
     const exponent_at = std.mem.findAny(u8, text, "eE") orelse text.len;
-    const exponent: i64 = if (exponent_at == text.len) 0 else std.fmt.parseInt(i32, text[exponent_at + 1 ..], 10) catch return null;
+    const exponent: i64 = if (exponent_at == text.len) 0 else go_number.parseInt(i32, text[exponent_at + 1 ..]) catch return null;
     const negative = text[0] == '-';
     const mantissa = text[@intFromBool(negative)..exponent_at];
     const point = std.mem.findScalar(u8, mantissa, '.') orelse mantissa.len;
@@ -387,10 +386,10 @@ fn decimalInteger(text: []const u8) ?i128 {
 fn timestampOf(text: []const u8) ?cel_time.Timestamp {
     const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
     if (cel_time.parseTimestamp(trimmed)) |parsed| return parsed else |_| {}
-    if (parseDecimal(i64, trimmed)) |seconds| {
+    if (go_number.parseInt(i64, trimmed)) |seconds| {
         return cel_time.Timestamp.fromComponents(seconds, 0) catch null;
     } else |_| {}
-    const number = parseGoFloat(trimmed) orelse return null;
+    const number = go_number.parseFloat(trimmed) orelse return null;
     const limit: f64 = @floatFromInt(cel_time.timestamp_max_seconds);
     if (!(@abs(number) <= limit)) return null;
     const seconds: i64 = @intFromFloat(number);

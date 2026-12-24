@@ -6,6 +6,7 @@ const cel_regex = @import("cel_regex.zig");
 const cel_time = @import("cel_time.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
+const go_number = @import("../util/go_number.zig");
 
 pub const standard_library = cel_env.Library{
     .name = "cel.lib.std",
@@ -495,7 +496,7 @@ fn evalInt(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Eval
             }
             break :blk .{ .int = @as(i64, @intFromFloat(truncated)) };
         },
-        .string => .{ .int = parseDecimal(i64, args[0].string) catch |err| switch (err) {
+        .string => .{ .int = go_number.parseInt(i64, args[0].string) catch |err| switch (err) {
             error.Overflow => return value.RuntimeError.Overflow,
             else => return value.RuntimeError.TypeMismatch,
         } },
@@ -518,39 +519,12 @@ fn evalUint(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Eva
             if (!std.math.isFinite(truncated) or truncated < 0 or truncated >= 0x1p64) return value.RuntimeError.Overflow;
             break :blk .{ .uint = @as(u64, @intFromFloat(truncated)) };
         },
-        .string => .{ .uint = parseDecimal(u64, args[0].string) catch |err| switch (err) {
+        .string => .{ .uint = go_number.parseInt(u64, args[0].string) catch |err| switch (err) {
             error.Overflow => return value.RuntimeError.Overflow,
             else => return value.RuntimeError.TypeMismatch,
         } },
         else => value.RuntimeError.TypeMismatch,
     };
-}
-
-/// An integer as Go's `strconv` reads it in base 10: digits, and a sign for a
-/// signed type. `std.fmt.parseInt` also takes `_`, and a sign for `u64`.
-pub fn parseDecimal(comptime T: type, text: []const u8) std.fmt.ParseIntError!T {
-    if (std.mem.findScalar(u8, text, '_') != null) return error.InvalidCharacter;
-    if (@typeInfo(T).int.signedness == .unsigned and text.len != 0 and (text[0] == '+' or text[0] == '-')) {
-        return error.InvalidCharacter;
-    }
-    return std.fmt.parseInt(T, text, 10);
-}
-
-/// A double as Go's `strconv.ParseFloat` reads it. `std.fmt.parseFloat` also
-/// takes a hexadecimal number without its exponent, gives an infinity for a
-/// number beyond the range of a double and takes a sign before `nan`.
-pub fn parseGoFloat(text: []const u8) ?f64 {
-    if (std.mem.findAny(u8, text, "xX") != null and std.mem.findAny(u8, text, "pP") == null) return null;
-    const number = std.fmt.parseFloat(f64, text) catch return null;
-    if (std.math.isFinite(number)) return number;
-    // Only a word gives one of these.
-    const signed = text[0] == '+' or text[0] == '-';
-    const word = text[@intFromBool(signed)..];
-    const spelled = if (std.math.isNan(number))
-        !signed
-    else
-        std.ascii.eqlIgnoreCase(word, "inf") or std.ascii.eqlIgnoreCase(word, "infinity");
-    return if (spelled) number else null;
 }
 
 fn evalDouble(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -560,7 +534,7 @@ fn evalDouble(allocator: std.mem.Allocator, args: []const value.Value) cel_env.E
         .double => args[0],
         .int => .{ .double = @floatFromInt(args[0].int) },
         .uint => .{ .double = @floatFromInt(args[0].uint) },
-        .string => .{ .double = parseGoFloat(args[0].string) orelse return value.RuntimeError.TypeMismatch },
+        .string => .{ .double = go_number.parseFloat(args[0].string) orelse return value.RuntimeError.TypeMismatch },
         else => value.RuntimeError.TypeMismatch,
     };
 }

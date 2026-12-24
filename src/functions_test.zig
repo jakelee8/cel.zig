@@ -345,6 +345,7 @@ test "json.parse converts by the name of the type" {
         "uint('18') == 18u && int('+18') == 18 && double('0x1p4') == 16.0",
         "double('Infinity') > 0.0 && double('+inf') > 0.0 && double('-inf') < 0.0 && double('-INFINITY') < 0.0",
         "double('nan') != double('NaN') && double('1e-900') == 0.0",
+        "double('0x_1p1') == 2.0 && double('0x1.000000000000081p0') > 1.0",
     });
     for ([_][]const u8{ "double('9e900')", "double('-9e900')", "double('0x1p9999')", "double('+nan')", "double('-NaN')" }) |source| {
         try expectEvalError(error.TypeMismatch, &environment, source);
