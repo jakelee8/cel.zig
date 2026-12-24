@@ -552,7 +552,7 @@ These are the differences that are left. cel.zig follows cel-spec where the two 
 
 ### Compile
 
-`2 == li`, `true != [0.1][0]` and `(b ? 1 : 'a')` are accepted. `{1.5: 2}`, which cel-spec forbids, `--s1` for a string, and `optional.of(2)` below a macro variable `optional` are rejected.
+`2 == li`, `true != [0.1][0]` and `(b ? 1 : 'a')` are accepted. `{1.5: 2}`, which cel-spec forbids, `--s1` for a string, `null['a']`, and `optional.of(2)` below a macro variable `optional` are rejected. `optional.of(1).orValue(dyn('s'))` has the type `int`, and `dyn` in cel-go. `--` before the smallest int is an overflow, because cel-go drops the two signs.
 
 ```zig
 var env = try cel.Env.init(allocator, &.{
@@ -567,6 +567,7 @@ for ([_][]const u8{ "2 == li", "true != [0.1][0]", "b ? 1 : 'a'" }) |source| {
 }
 try std.testing.expectError(error.InvalidMapKeyType, env.compile("{1.5: 2}"));
 try std.testing.expectError(error.InvalidUnaryOperand, env.compile("--s1"));
+try std.testing.expectError(error.InvalidIndexOperand, env.compile("null['a']"));
 try std.testing.expectError(error.InvalidCall, env.compile("[1].map(optional, optional.of(2))"));
 ```
 
@@ -575,7 +576,6 @@ try std.testing.expectError(error.InvalidCall, env.compile("[1].map(optional, op
 - An overload is searched under every prefix of the container, not only under the nearest one that has the name.
 - Two dynamic functions of a host cannot be told apart by values, and the first runs.
 - An operator that a host declares is found by the exact static types.
-- Only the functions that the static types accept can run, so a value that contradicts its static type finds no other one.
 - Without strong enums, an enum parameter accepts every `int`.
 
 ```zig top
@@ -600,7 +600,6 @@ fn intOf(env: *cel.Env, source: []const u8, activation: *const cel.Activation) !
 ```zig
 var env = try cel.Env.init(allocator, &.{
     cel.container("acme"),
-    cel.variable("n", cel.IntType),
     cel.variable("flag", cel.BoolType),
 });
 defer env.deinit();
@@ -623,14 +622,6 @@ try activation.put("flag", .{ .bool = true });
 try std.testing.expectEqual(1, try intOf(&env, "flag + flag", &activation));
 try std.testing.expectError(error.TypeMismatch, intOf(&env, "dyn(flag) + flag", &activation));
 
-// `n` is declared `int` and holds a string: `k(string)` does not run.
-_ = try env.addFunction("k", false, &.{t.int_type}, t.int_type, one);
-_ = try env.addFunction("k", false, &.{t.string_type}, t.int_type, two);
-var text = try cel.value.string(allocator, "a");
-defer text.deinit(allocator);
-try activation.put("n", text);
-try std.testing.expectError(error.NoMatchingOverload, intOf(&env, "k(n)", &activation));
-
 try env.addEnumValue("acme.Color", "RED", 1);
 _ = try env.addFunction("paint", false, &.{try env.addEnum("acme.Color")}, t.int_type, one);
 try std.testing.expectEqual(1, try intOf(&env, "paint(dyn(7))", &activation));
@@ -640,7 +631,7 @@ try std.testing.expectEqual(1, try intOf(&env, "paint(dyn(7))", &activation));
 
 - A repeated key of a map is an error, as cel-spec requires, where cel-go keeps the last value.
 - Numbers compare exactly for equality, where cel-go rounds an int to a double first.
-- Comparing NaN by order gives `false`, and `math.greatest` and `math.least` pass over it, where cel-go gives an error.
+- `math.greatest` and `math.least` pass over NaN, where cel-go gives an error. `sort` and `sortBy` of a list with NaN are an error, where cel-go gives a list.
 - A duration can be longer than the 292 years of Go.
 - A binding that nothing reads still costs its units.
 - `t.M{d: -0.0} == t.M{d: 0.0}` is `true`, where cel-go gives `false`.
@@ -656,7 +647,6 @@ var env = try cel.Env.init(allocator, &.{
 defer env.deinit();
 for ([_][]const u8{
     "9007199254740993 != 9007199254740992.0",
-    "!(0.0 / 0.0 < 1.0)",
     "math.greatest(1.0, 0.0 / 0.0) == 1.0",
     "duration('2600000h') > duration('1h')",
     "t.M{d: -0.0} == t.M{d: 0.0}",
@@ -690,7 +680,7 @@ try std.testing.expect(costs[1] > costs[0]);
 
 ### Strings
 
-- `indexOf` and `lastIndexOf` with an offset beyond the end are an error, as cel-spec requires, where cel-go gives -1.
+- `indexOf` and `lastIndexOf` with an offset beyond the end are an error, as cel-spec requires, where cel-go gives -1, or the end for an empty text.
 - Some functions refuse text that is not UTF-8, see [Strings and numbers as text](#strings-and-numbers-as-text).
 
 ```zig
