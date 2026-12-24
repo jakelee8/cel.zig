@@ -1,10 +1,12 @@
 const std = @import("std");
+const prefix_index = @import("../util/prefix_index.zig");
 
 pub const StringTable = struct {
     pub const Id = enum(u32) { _ };
 
     items: std.ArrayListUnmanaged([]const u8) = .empty,
-    index: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Finds the id of a text. Expression text chooses the keys.
+    index: prefix_index.PrefixIndex = .{},
 
     pub fn deinit(self: *StringTable, allocator: std.mem.Allocator) void {
         for (self.items.items) |item| {
@@ -19,23 +21,34 @@ pub const StringTable = struct {
         allocator: std.mem.Allocator,
         text: []const u8,
     ) !Id {
-        if (self.index.get(text)) |existing| {
-            return @enumFromInt(existing);
-        }
+        const probe: prefix_index.Bytes = .{ .slice = text };
+        const texts: Texts = .{ .items = self.items.items };
+        const missing = switch (self.index.find(texts, probe)) {
+            .item => |existing| return @fromBackingInt(@intCast(existing)),
+            .missing => |position| position,
+        };
 
         const owned = try allocator.dupe(u8, text);
         errdefer allocator.free(owned);
 
-        const next_index: u32 = @intCast(self.items.items.len);
+        const next_index: u31 = @intCast(self.items.items.len);
         try self.items.append(allocator, owned);
         errdefer _ = self.items.pop();
 
-        try self.index.put(allocator, owned, next_index);
-        return @enumFromInt(next_index);
+        try self.index.insert(allocator, probe, missing, next_index);
+        return @fromBackingInt(@intCast(next_index));
     }
 
+    const Texts = struct {
+        items: []const []const u8,
+
+        pub fn key(self: Texts, id: u32) prefix_index.Bytes {
+            return .{ .slice = self.items[id] };
+        }
+    };
+
     pub fn get(self: *const StringTable, id: Id) []const u8 {
-        return self.items.items[@intFromEnum(id)];
+        return self.items.items[@backingInt(id)];
     }
 };
 

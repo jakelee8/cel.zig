@@ -22,6 +22,9 @@ jobs:
       - name: Unit tests
         run: zig test src/cel.zig -lc
 
+      - name: Freestanding build
+        run: zig build -Dtarget=wasm32-freestanding
+
   conformance:
     runs-on: ubuntu-latest
     steps:
@@ -35,13 +38,11 @@ jobs:
         with:
           go-version: "1.23"
 
-      - name: Install protoc
+      # The suites name the zone US/Central, which is in tzdata-legacy.
+      - name: Install protoc and zone data
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
-
-      - name: Clone cel-spec
-        run: git clone --depth 1 https://github.com/google/cel-spec.git .cache/cel-spec
+          sudo apt-get install -y protobuf-compiler tzdata-legacy
 
       - name: Conformance tests
         run: zig build test-conformance --summary all

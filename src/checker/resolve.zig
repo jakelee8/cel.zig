@@ -75,17 +75,6 @@ pub fn joinQualifiedCallName(comptime ErrorType: type, self: anytype, target: as
     };
 }
 
-/// The name of a node that is a relative identifier of one segment.
-pub fn extractSimpleIdent(self: anytype, index: ast.Index) ?strings.StringTable.Id {
-    return switch (self.ast.node(index).data) {
-        .ident => |name_ref| blk: {
-            if (name_ref.absolute or name_ref.segments.len != 1) break :blk null;
-            break :blk self.ast.name_segments.items[name_ref.segments.start];
-        },
-        else => null,
-    };
-}
-
 pub fn joinNameRefInto(
     comptime ErrorType: type,
     self: anytype,
@@ -108,23 +97,11 @@ pub fn qualifiedExprShadowedByLocal(self: anytype, index: ast.Index) bool {
     return switch (self.ast.node(index).data) {
         .ident => |name_ref| blk: {
             if (name_ref.absolute or name_ref.segments.len != 1) break :blk false;
-            break :blk isLocalBinding(self, self.ast.name_segments.items[name_ref.segments.start]);
+            break :blk self.scope.binds(self.ast.name_segments.items[name_ref.segments.start]);
         },
         .select => |select| qualifiedExprShadowedByLocal(self, select.target),
         else => false,
     };
-}
-
-pub fn isLocalBinding(self: anytype, id: strings.StringTable.Id) bool {
-    var i = self.local_bindings.items.len;
-    while (i > 0) {
-        i -= 1;
-        switch (self.local_bindings.items[i].name) {
-            .ident => |binding_id| if (binding_id == id) return true,
-            else => {},
-        }
-    }
-    return false;
 }
 
 pub fn buildScopedName(

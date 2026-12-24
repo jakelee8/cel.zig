@@ -512,6 +512,9 @@ pub const Env = struct {
         result: types.TypeRef,
         implementation: FunctionImpl,
     ) !u32 {
+        // CEL defines `&&` and `||` itself: they absorb errors, and a long
+        // chain of them is regrouped.
+        if (op == .logical_and or op == .logical_or) return error.InvalidOperator;
         return self.addFunction(binaryOperatorName(op), false, &.{ lhs, rhs }, result, implementation);
     }
 

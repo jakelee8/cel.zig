@@ -39,35 +39,25 @@ pub const Qualifier = union(enum) {
         };
     }
 
+    /// Whether `pattern` names the qualifier `actual`. Numbers match by value
+    /// across int, uint and double, and no NaN or infinity matches.
     pub fn matchesPattern(actual: Qualifier, pattern: Qualifier) bool {
         if (pattern == .wildcard) return true;
-        return switch (actual) {
-            .int => |left| switch (pattern) {
-                .int => left == pattern.int,
-                .uint => if (left < 0) false else @as(u64, @intCast(left)) == pattern.uint,
-                .double => numericEqual(@as(f64, @floatFromInt(left)), pattern.double),
-                else => false,
-            },
-            .uint => |left| switch (pattern) {
-                .int => if (pattern.int < 0) false else left == @as(u64, @intCast(pattern.int)),
-                .uint => left == pattern.uint,
-                .double => numericEqual(@as(f64, @floatFromInt(left)), pattern.double),
-                else => false,
-            },
-            .double => |left| switch (pattern) {
-                .int => numericEqual(left, @as(f64, @floatFromInt(pattern.int))),
-                .uint => numericEqual(left, @as(f64, @floatFromInt(pattern.uint))),
-                .double => numericEqual(left, pattern.double),
-                else => false,
-            },
-            else => actual.eql(pattern),
+        const number = actual.asNumber() orelse return actual.eql(pattern);
+        const wanted = pattern.asNumber() orelse return false;
+        // Only an infinity equals an infinity, so `actual` is the one to check.
+        return number.eql(wanted) and (number != .double or std.math.isFinite(number.double));
+    }
+
+    fn asNumber(self: Qualifier) ?values.Value {
+        return switch (self) {
+            .int => |v| .{ .int = v },
+            .uint => |v| .{ .uint = v },
+            .double => |v| .{ .double = v },
+            .wildcard, .string, .bool => null,
         };
     }
 };
-
-fn numericEqual(lhs: f64, rhs: f64) bool {
-    return std.math.isFinite(lhs) and std.math.isFinite(rhs) and lhs == rhs;
-}
 
 pub const AttributePattern = struct {
     variable: []u8,
@@ -332,7 +322,7 @@ pub const UnknownCollector = struct {
 };
 
 fn orderQualifiers(allocator: std.mem.Allocator, a: Qualifier, b: Qualifier) limits.Error!std.math.Order {
-    const tags = std.math.order(@intFromEnum(a), @intFromEnum(b));
+    const tags = std.math.order(@backingInt(a), @backingInt(b));
     if (tags != .eq) return tags;
     return switch (a) {
         .wildcard => .eq,
@@ -549,6 +539,13 @@ test "Qualifier matchesPattern" {
         .{ .qualifier = .{ .int = 7 }, .pattern = .{ .int = 7 }, .expected = true },
         // int mismatch
         .{ .qualifier = .{ .int = 7 }, .pattern = .{ .int = 8 }, .expected = false },
+        // no integer is rounded to a double
+        .{ .qualifier = .{ .int = (1 << 53) + 1 }, .pattern = .{ .double = 0x1p53 }, .expected = false },
+        .{ .qualifier = .{ .double = 0x1p53 }, .pattern = .{ .int = (1 << 53) + 1 }, .expected = false },
+        .{ .qualifier = .{ .uint = std.math.maxInt(u64) }, .pattern = .{ .double = 0x1p64 }, .expected = false },
+        // no NaN and no infinity matches
+        .{ .qualifier = .{ .double = std.math.inf(f64) }, .pattern = .{ .double = std.math.inf(f64) }, .expected = false },
+        .{ .qualifier = .{ .double = std.math.nan(f64) }, .pattern = .{ .double = std.math.nan(f64) }, .expected = false },
     };
     for (cases) |case| {
         try std.testing.expectEqual(case.expected, case.qualifier.matchesPattern(case.pattern));

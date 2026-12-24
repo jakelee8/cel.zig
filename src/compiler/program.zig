@@ -28,26 +28,37 @@ pub const MacroCall = enum {
     transform_map_entry_filter,
 };
 
+/// Which arguments of a macro name a binding: the first `binders`. The
+/// arguments from `body` on see them, and those in between do not. `cel.block`
+/// binds slots instead, one item of its list at a time, which each user does.
+pub fn macroArguments(macro: MacroCall, args_len: usize) struct { binders: usize, body: usize } {
+    return switch (macro) {
+        .has => .{ .binders = 0, .body = 0 },
+        .block => unreachable,
+        .bind => .{ .binders = 1, .body = 2 },
+        .all, .exists, .exists_one => if (args_len >= 3) .{ .binders = 2, .body = 2 } else .{ .binders = 1, .body = 1 },
+        .transform_list, .transform_list_filter, .transform_map, .transform_map_filter, .transform_map_entry, .transform_map_entry_filter => .{ .binders = 2, .body = 2 },
+        .opt_map, .opt_flat_map, .map, .map_filter, .sort_by, .filter => .{ .binders = 1, .body = 1 },
+    };
+}
+
+/// The place of `cel.iterVar(depth, slot)`.
+pub const IterVar = struct {
+    depth: u32,
+    slot: u32,
+};
+
+/// A name that a macro binds.
 pub const BindingRef = union(enum) {
     ident: strings.StringTable.Id,
-    iter_var: struct {
-        depth: u32,
-        slot: u32,
-    },
-    block_index: struct {
-        depth: u32,
-        index: u32,
-    },
+    iter_var: IterVar,
 };
 
 pub const CallResolution = union(enum) {
     none,
     macro: MacroCall,
     enum_ctor: types.TypeRef,
-    iter_var: struct {
-        depth: u32,
-        slot: u32,
-    },
+    iter_var: IterVar,
     block_index: struct {
         depth: u32,
         index: u32,
@@ -83,7 +94,7 @@ pub const Program = struct {
     /// none. It may only exist for this program: read it with `typeSpec`, not
     /// with `env.types`.
     pub fn nodeType(self: *const Program, index: ast.Index) types.TypeRef {
-        return self.node_types[@intFromEnum(index)];
+        return self.node_types[@backingInt(index)];
     }
 
     pub fn typeSpec(self: *const Program, ref: types.TypeRef) types.TypeSpec {
@@ -189,7 +200,7 @@ pub const Program = struct {
                     @compileError("unsupported field type for CEL context: " ++ @typeName(T));
                 }
             },
-            .@"enum" => try activation.put(name, try self.integerValue(name, @intFromEnum(val))),
+            .@"enum" => try activation.put(name, try self.integerValue(name, @backingInt(val))),
             .optional => {
                 if (val) |v| {
                     try self.putFieldValue(activation, name, @TypeOf(v), v);
@@ -229,14 +240,6 @@ pub fn bindingRefEql(a: BindingRef, b: BindingRef) bool {
     return switch (a) {
         .ident => a.ident == b.ident,
         .iter_var => a.iter_var.depth == b.iter_var.depth and a.iter_var.slot == b.iter_var.slot,
-        .block_index => a.block_index.depth == b.block_index.depth and a.block_index.index == b.block_index.index,
-    };
-}
-
-pub fn bindingMatchesIdent(binding: BindingRef, id: strings.StringTable.Id) bool {
-    return switch (binding) {
-        .ident => |binding_id| binding_id == id,
-        else => false,
     };
 }
 
@@ -246,13 +249,11 @@ pub fn bindingMatchesIdent(binding: BindingRef, id: strings.StringTable.Id) bool
 
 test "bindingRefEql - same tag same values" {
     const cases = [_]struct { a: BindingRef, b: BindingRef, expected: bool }{
-        .{ .a = .{ .ident = @enumFromInt(1) }, .b = .{ .ident = @enumFromInt(1) }, .expected = true },
-        .{ .a = .{ .ident = @enumFromInt(1) }, .b = .{ .ident = @enumFromInt(2) }, .expected = false },
+        .{ .a = .{ .ident = @fromBackingInt(@intCast(1)) }, .b = .{ .ident = @fromBackingInt(@intCast(1)) }, .expected = true },
+        .{ .a = .{ .ident = @fromBackingInt(@intCast(1)) }, .b = .{ .ident = @fromBackingInt(@intCast(2)) }, .expected = false },
         .{ .a = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .b = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .expected = true },
         .{ .a = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .b = .{ .iter_var = .{ .depth = 1, .slot = 0 } }, .expected = false },
         .{ .a = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .b = .{ .iter_var = .{ .depth = 0, .slot = 1 } }, .expected = false },
-        .{ .a = .{ .block_index = .{ .depth = 3, .index = 7 } }, .b = .{ .block_index = .{ .depth = 3, .index = 7 } }, .expected = true },
-        .{ .a = .{ .block_index = .{ .depth = 3, .index = 7 } }, .b = .{ .block_index = .{ .depth = 3, .index = 8 } }, .expected = false },
     };
 
     for (cases) |c| {
@@ -262,29 +263,11 @@ test "bindingRefEql - same tag same values" {
 
 test "bindingRefEql - different tags always false" {
     const cases = [_]struct { a: BindingRef, b: BindingRef }{
-        .{ .a = .{ .ident = @enumFromInt(0) }, .b = .{ .iter_var = .{ .depth = 0, .slot = 0 } } },
-        .{ .a = .{ .ident = @enumFromInt(0) }, .b = .{ .block_index = .{ .depth = 0, .index = 0 } } },
-        .{ .a = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .b = .{ .block_index = .{ .depth = 0, .index = 0 } } },
+        .{ .a = .{ .ident = @fromBackingInt(@intCast(0)) }, .b = .{ .iter_var = .{ .depth = 0, .slot = 0 } } },
     };
 
     for (cases) |c| {
         try std.testing.expectEqual(false, bindingRefEql(c.a, c.b));
-    }
-}
-
-test "bindingMatchesIdent - ident variant matches" {
-    const id_a: strings.StringTable.Id = @enumFromInt(5);
-    const id_b: strings.StringTable.Id = @enumFromInt(6);
-
-    const cases = [_]struct { binding: BindingRef, id: strings.StringTable.Id, expected: bool }{
-        .{ .binding = .{ .ident = id_a }, .id = id_a, .expected = true },
-        .{ .binding = .{ .ident = id_a }, .id = id_b, .expected = false },
-        .{ .binding = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .id = id_a, .expected = false },
-        .{ .binding = .{ .block_index = .{ .depth = 0, .index = 0 } }, .id = id_a, .expected = false },
-    };
-
-    for (cases) |c| {
-        try std.testing.expectEqual(c.expected, bindingMatchesIdent(c.binding, c.id));
     }
 }
 
@@ -307,10 +290,10 @@ test "CallResolution variants are distinct tags" {
 test "MacroCall enum has expected members" {
     // Verify the enum can be exhaustively switched over with all expected variants.
     const expected_names = [_][]const u8{
-        "has",          "bind",           "block",               "all",
-        "exists",       "exists_one",     "opt_map",             "opt_flat_map",
-        "map",          "map_filter",     "sort_by",             "filter",
-        "transform_list", "transform_list_filter", "transform_map", "transform_map_filter",
+        "has",                 "bind",                       "block",         "all",
+        "exists",              "exists_one",                 "opt_map",       "opt_flat_map",
+        "map",                 "map_filter",                 "sort_by",       "filter",
+        "transform_list",      "transform_list_filter",      "transform_map", "transform_map_filter",
         "transform_map_entry", "transform_map_entry_filter",
     };
 

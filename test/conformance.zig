@@ -5,28 +5,14 @@ const checker = cel.checker.check;
 const env = cel.env.env;
 const eval = cel.eval.eval;
 const comprehensions_ext = cel.library.comprehensions_ext;
+const list_ext = cel.library.list_ext;
 const network_ext = cel.library.network_ext;
 const protobuf = cel.library.protobuf;
 const schema = cel.env.schema;
+const set_ext = cel.library.set_ext;
 const stdlib_ext = cel.library.stdlib_ext;
 const types = cel.env.types;
 const value = cel.env.value;
-
-fn readFileAlloc(allocator: std.mem.Allocator, path: [:0]const u8, max_size: usize) ![]u8 {
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return error.FileNotFound;
-    defer _ = std.c.close(fd);
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    defer buf.deinit(allocator);
-    while (buf.items.len < max_size) {
-        try buf.ensureTotalCapacity(allocator, buf.items.len + 8192);
-        const avail = buf.allocatedSlice()[buf.items.len..];
-        const rc = std.c.read(fd, @ptrCast(avail.ptr), avail.len);
-        if (rc <= 0) break;
-        buf.items.len += @intCast(rc);
-    }
-    return allocator.dupe(u8, buf.items);
-}
 
 const Suite = struct {
     name: []const u8,
@@ -146,145 +132,140 @@ const EnumValue = struct {
     value: i32,
 };
 
-const core_suites = [_][]const u8{
-    "basic",
-    "bindings_ext",
-    "encoders_ext",
-    "conversions",
-    "fields",
-    "fp_math",
-    "integer_math",
-    "lists",
-    "logic",
-    "macros",
-    "macros2",
-    "namespace",
-    "plumbing",
-    "string",
-    "string_ext",
-    "math_ext",
-    "timestamps",
+const CaseName = struct {
+    suite: []const u8,
+    section: []const u8,
+    name: []const u8,
 };
 
-test "upstream core conformance suites" {
-    for (core_suites) |suite_name| {
-        try runSuiteFile(suite_name);
+/// Cases that ask for what this library does not have. The README names each
+/// difference.
+const excluded_cases = [_]CaseName{
+    // `lists.range` has no cap: the specification calls the limit overridable,
+    // and the budget of an evaluation bounds the call.
+    .{ .suite = "lists_ext", .section = "range", .name = "limit_exceeded_error" },
+    // Every type value has the one type `type`, so no host function can declare
+    // a parameter `type(T)` that binds `T`.
+    .{ .suite = "type_deduction", .section = "type_parameters_in_type_type", .name = "type_param_in_type_type_int" },
+    .{ .suite = "type_deduction", .section = "type_parameters_in_type_type", .name = "type_param_in_type_type_string" },
+    .{ .suite = "type_deduction", .section = "type_parameters_in_type_type", .name = "composite_type_param_in_type_type" },
+    .{ .suite = "type_deduction", .section = "type_parameters_in_type_type", .name = "nested_type_param_in_type_type" },
+};
+
+fn isExcluded(suite: []const u8, test_case: TestCase) bool {
+    for (excluded_cases) |excluded| {
+        if (std.mem.eql(u8, suite, excluded.suite) and
+            std.mem.eql(u8, test_case.section, excluded.section) and
+            std.mem.eql(u8, test_case.name, excluded.name)) return true;
     }
+    return false;
 }
 
-test "upstream wrappers conformance suite" {
-    try runSuiteFile("wrappers");
+const Tally = struct {
+    passed: usize = 0,
+    failed: usize = 0,
+    /// Cases that need what the runner does not do: disabled macros, a locale
+    /// or an expected unknown.
+    skipped: usize = 0,
+    excluded: usize = 0,
+
+    fn total(self: Tally) usize {
+        return self.passed + self.failed + self.skipped + self.excluded;
+    }
+};
+
+/// Runs the suites of `argv[2..]` with the descriptors of `argv[1]`, reports
+/// every case that fails and the count of cases, and fails when one failed.
+pub fn main(init: std.process.Init) !void {
+    var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
+    const tally = try runSuites(
+        debug_allocator.allocator(),
+        init.io,
+        try init.minimal.args.toSlice(init.arena.allocator()),
+    );
+    const leaked = debug_allocator.deinit() == .leak;
+    std.debug.print(
+        "conformance: {d} of {d} cases passed, {d} failed, {d} skipped, {d} excluded\n",
+        .{ tally.passed, tally.total(), tally.failed, tally.skipped, tally.excluded },
+    );
+    if (tally.failed != 0 or leaked) std.process.exit(1);
 }
 
-test "upstream dynamic conformance suite" {
-    try runSuiteFile("dynamic");
-}
+fn runSuites(allocator: std.mem.Allocator, io: std.Io, argv: []const [:0]const u8) !Tally {
+    if (argv.len < 3) return error.MissingArguments;
 
-test "upstream type deduction conformance suite" {
-    try runSuiteFile("type_deduction");
-}
-
-test "upstream optionals conformance suite" {
-    try runSuiteFile("optionals");
-}
-
-test "upstream comparisons conformance suite" {
-    try runSuiteFile("comparisons");
-}
-
-test "upstream parse conformance suite" {
-    try runSuiteFile("parse");
-}
-
-test "upstream network_ext conformance suite" {
-    try runSuiteFile("network_ext");
-}
-
-test "upstream enums conformance suite" {
-    try runSuiteFile("enums");
-}
-
-test "upstream block_ext conformance suite" {
-    try runSuiteFile("block_ext");
-}
-
-test "upstream proto2 conformance suite" {
-    try runSuiteFile("proto2");
-}
-
-test "upstream proto3 conformance suite" {
-    try runSuiteFile("proto3");
-}
-
-test "upstream proto2_ext conformance suite" {
-    try runSuiteFile("proto2_ext");
-}
-
-fn runSuiteFile(name: []const u8) !void {
-    var path_buffer: [128]u8 = undefined;
-    const path = std.fmt.bufPrintSentinel(path_buffer[0..], ".cache/conformance/{s}.json", .{name}, 0) catch return error.SkipZigTest;
-    const json_data = readFileAlloc(std.testing.allocator, path, 16 * 1024 * 1024) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
-        else => return err,
-    };
-    defer std.testing.allocator.free(json_data);
-
-    var parsed = try std.json.parseFromSlice(Suite, std.testing.allocator, json_data, .{
-        .ignore_unknown_fields = false,
-    });
-    defer parsed.deinit();
-
-    var descriptor_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var descriptor_arena = std.heap.ArenaAllocator.init(allocator);
     defer descriptor_arena.deinit();
-    const descriptors = try loadDescriptorSummary(descriptor_arena.allocator());
+    const descriptors = try std.json.parseFromSliceLeaky(
+        DescriptorSummary,
+        descriptor_arena.allocator(),
+        try readFile(descriptor_arena.allocator(), io, argv[1]),
+        .{ .ignore_unknown_fields = false },
+    );
 
-    // Build two prepared base envs: one for legacy enum mode, one for strong.
-    // installDescriptorSummary bakes enum mode into field types via
-    // normalizeFieldTypeForMode, so we need separate bases.
-    var base_legacy = try env.Env.initDefault(std.testing.allocator);
+    // Two prepared base envs, one for legacy enum mode and one for strong:
+    // installDescriptorSummary bakes the mode into field types.
+    var base_legacy = try baseEnv(allocator, descriptors, .legacy);
     defer base_legacy.deinit();
-    base_legacy.setEnumMode(.legacy);
-    try installDescriptorSummary(&base_legacy, descriptors);
-    try base_legacy.addLibrary(stdlib_ext.string_library);
-    try base_legacy.addLibrary(stdlib_ext.math_library);
-    try base_legacy.addLibrary(network_ext.library);
-    try base_legacy.addLibrary(stdlib_ext.proto_library);
-    try base_legacy.addLibrary(comprehensions_ext.two_var_comprehensions_library);
-
-    var base_strong = try env.Env.initDefault(std.testing.allocator);
+    var base_strong = try baseEnv(allocator, descriptors, .strong);
     defer base_strong.deinit();
-    base_strong.setEnumMode(.strong);
-    try installDescriptorSummary(&base_strong, descriptors);
-    try base_strong.addLibrary(stdlib_ext.string_library);
-    try base_strong.addLibrary(stdlib_ext.math_library);
-    try base_strong.addLibrary(network_ext.library);
-    try base_strong.addLibrary(stdlib_ext.proto_library);
-    try base_strong.addLibrary(comprehensions_ext.two_var_comprehensions_library);
 
-    var skipped: usize = 0;
-    for (parsed.value.tests) |test_case| {
-        const base = if (enumModeForSection(test_case.section) == .strong) &base_strong else &base_legacy;
-        runSuiteCase(test_case, base) catch |err| switch (err) {
-            error.SkipZigTest => skipped += 1,
-            else => {
-                std.debug.print("conformance suite {s} failed on {s}/{s}\n", .{ name, test_case.section, test_case.name });
-                return err;
-            },
-        };
+    var tally: Tally = .{};
+    for (argv[2..]) |path| {
+        const json = try readFile(allocator, io, path);
+        defer allocator.free(json);
+        var parsed = try std.json.parseFromSlice(Suite, allocator, json, .{ .ignore_unknown_fields = false });
+        defer parsed.deinit();
+        const suite = std.fs.path.stem(path);
+        for (parsed.value.tests) |test_case| {
+            if (isExcluded(suite, test_case)) {
+                tally.excluded += 1;
+                continue;
+            }
+            const base = if (enumModeForSection(test_case.section) == .strong) &base_strong else &base_legacy;
+            if (runSuiteCase(allocator, test_case, base)) {
+                tally.passed += 1;
+            } else |err| switch (err) {
+                error.Unsupported => tally.skipped += 1,
+                else => {
+                    std.debug.print(
+                        "FAIL {s} {s}/{s}: {s} :: {s}\n",
+                        .{ suite, test_case.section, test_case.name, @errorName(err), test_case.expr },
+                    );
+                    tally.failed += 1;
+                },
+            }
+        }
     }
-    if (skipped != 0) {
-        std.debug.print("conformance suite {s} skipped {d} cases\n", .{ name, skipped });
-        return error.SkipZigTest;
-    }
+    return tally;
 }
 
-fn runSuiteCase(test_case: TestCase, base_env: *env.Env) !void {
-    if (test_case.disable_macros) return error.SkipZigTest;
+fn readFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(16 * 1024 * 1024));
+}
+
+fn baseEnv(allocator: std.mem.Allocator, descriptors: DescriptorSummary, mode: env.EnumMode) !env.Env {
+    var base = try env.Env.initDefault(allocator);
+    errdefer base.deinit();
+    base.setEnumMode(mode);
+    try installDescriptorSummary(&base, descriptors);
+    try base.addLibrary(stdlib_ext.string_library);
+    try base.addLibrary(stdlib_ext.math_library);
+    try base.addLibrary(list_ext.list_library);
+    try base.addLibrary(set_ext.set_library);
+    try base.addLibrary(network_ext.library);
+    try base.addLibrary(stdlib_ext.proto_library);
+    try base.addLibrary(comprehensions_ext.two_var_comprehensions_library);
+    return base;
+}
+
+fn runSuiteCase(allocator: std.mem.Allocator, test_case: TestCase, base_env: *env.Env) !void {
+    if (test_case.disable_macros) return error.Unsupported;
     if (test_case.locale) |locale| {
-        if (locale.len != 0) return error.SkipZigTest;
+        if (locale.len != 0) return error.Unsupported;
     }
 
-    var environment = try base_env.extend(std.testing.allocator);
+    var environment = try base_env.extend(allocator);
     defer environment.deinit();
     environment.setEnumMode(enumModeForSection(test_case.section));
     if (test_case.container) |container| {
@@ -295,22 +276,18 @@ fn runSuiteCase(test_case: TestCase, base_env: *env.Env) !void {
         try applyDecl(&environment, decl);
     }
 
-    var activation = eval.Activation.init(std.testing.allocator);
+    var activation = eval.Activation.init(allocator);
     defer activation.deinit();
     for (test_case.bindings) |binding| {
         try applyBinding(&environment, &activation, binding);
     }
 
-    if (test_case.disable_check) {
-        var program = try checker.compileUnchecked(std.testing.allocator, &environment, test_case.expr);
-        defer program.deinit();
-        try assertExpected(test_case, &environment, &program, &activation);
-        return;
-    }
-
-    var program = try cel.compile(std.testing.allocator, &environment, test_case.expr);
+    var program = if (test_case.disable_check)
+        try checker.compileUnchecked(allocator, &environment, test_case.expr)
+    else
+        try cel.compile(allocator, &environment, test_case.expr);
     defer program.deinit();
-    try assertExpected(test_case, &environment, &program, &activation);
+    try assertExpected(allocator, test_case, &environment, &program, &activation);
 }
 
 fn applyDecl(environment: *env.Env, decl: Decl) !void {
@@ -323,8 +300,8 @@ fn applyDecl(environment: *env.Env, decl: Decl) !void {
     if (std.mem.eql(u8, decl.kind, "function")) {
         for (decl.overloads) |overload| {
             var params = std.ArrayListUnmanaged(types.TypeRef).empty;
-            defer params.deinit(std.testing.allocator);
-            try params.ensureTotalCapacity(std.testing.allocator, overload.params.len);
+            defer params.deinit(environment.allocator);
+            try params.ensureTotalCapacity(environment.allocator, overload.params.len);
             for (overload.params) |param_text| {
                 params.appendAssumeCapacity(try parseType(environment, param_text));
             }
@@ -340,7 +317,7 @@ fn applyDecl(environment: *env.Env, decl: Decl) !void {
         return;
     }
 
-    return error.SkipZigTest;
+    return error.Unsupported;
 }
 
 fn declaredFunctionUnimplemented(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
@@ -348,73 +325,52 @@ fn declaredFunctionUnimplemented(_: std.mem.Allocator, _: []const value.Value) e
 }
 
 fn applyBinding(environment: *env.Env, activation: *eval.Activation, binding: Binding) !void {
-    if (!std.mem.eql(u8, binding.expr.kind, "value")) return error.SkipZigTest;
-    const val = try decodeValue(std.testing.allocator, environment, binding.expr.value orelse return error.InvalidBindingValue);
-    defer {
-        var temp = val;
-        temp.deinit(std.testing.allocator);
-    }
+    if (!std.mem.eql(u8, binding.expr.kind, "value")) return error.Unsupported;
+    var val = try decodeValue(environment.allocator, environment, binding.expr.value orelse return error.InvalidBindingValue);
+    defer val.deinit(environment.allocator);
     try activation.put(binding.name, val);
 }
 
 fn assertExpected(
+    allocator: std.mem.Allocator,
     test_case: TestCase,
     environment: *env.Env,
     program: *const checker.Program,
     activation: *const eval.Activation,
 ) !void {
-    if (std.mem.eql(u8, test_case.expected.kind, "eval_error")) {
-        var result = cel.evaluate(std.testing.allocator, program, activation, .{}) catch return;
-        result.deinit(std.testing.allocator);
-        std.debug.print("conformance eval_error mismatch in {s}/{s}: expression succeeded\n", .{ test_case.section, test_case.name });
-        return error.TestExpectedError;
+    const kind = test_case.expected.kind;
+    if (std.mem.eql(u8, kind, "eval_error") or std.mem.eql(u8, kind, "any_eval_errors")) {
+        var result = cel.evaluate(allocator, program, activation, .{}) catch return;
+        result.deinit(allocator);
+        return error.ExpectedEvalError;
     }
-    if (std.mem.eql(u8, test_case.expected.kind, "any_eval_errors")) {
-        var result = cel.evaluate(std.testing.allocator, program, activation, .{}) catch return;
-        result.deinit(std.testing.allocator);
-        std.debug.print("conformance any_eval_errors mismatch in {s}/{s}: expression succeeded\n", .{ test_case.section, test_case.name });
-        return error.TestExpectedError;
-    }
-    if (std.mem.eql(u8, test_case.expected.kind, "unknown") or std.mem.eql(u8, test_case.expected.kind, "any_unknowns")) {
-        return error.SkipZigTest;
+    if (std.mem.eql(u8, kind, "unknown") or std.mem.eql(u8, kind, "any_unknowns")) {
+        return error.Unsupported;
     }
 
-    if (test_case.check_only) {
-        if (test_case.expected.deduced_type) |expected_ty| {
-            try expectTypeName(environment, program.result_type, expected_ty, test_case);
-        }
-        return;
-    }
+    if (!test_case.check_only) {
+        var result = try cel.evaluate(allocator, program, activation, .{});
+        defer result.deinit(allocator);
 
-    var result = try cel.evaluate(std.testing.allocator, program, activation, .{});
-    defer result.deinit(std.testing.allocator);
+        const expected_value = test_case.expected.value orelse return error.InvalidExpectedValue;
+        var expected = try decodeValue(allocator, environment, expected_value);
+        defer expected.deinit(allocator);
 
-    const expected_value = test_case.expected.value orelse return error.InvalidExpectedValue;
-    var expected = try decodeValue(std.testing.allocator, environment, expected_value);
-    defer expected.deinit(std.testing.allocator);
-
-    if (!conformanceValueEqual(result, expected)) {
-        std.debug.print(
-            "conformance value mismatch in {s}/{s}: expr `{s}`\n",
-            .{ test_case.section, test_case.name, test_case.expr },
-        );
-        return error.TestExpectedEqual;
+        if (!conformanceValueEqual(result, expected)) return error.ValueMismatch;
     }
 
     if (test_case.expected.deduced_type) |expected_ty| {
-        try expectTypeName(environment, program.result_type, expected_ty, test_case);
+        try expectTypeName(environment, program.result_type, expected_ty);
     }
 }
 
-fn expectTypeName(environment: *env.Env, actual: types.TypeRef, expected_name: []const u8, test_case: TestCase) !void {
-    var buffer: [256]u8 = undefined;
-    const actual_name = try formatType(environment, actual, buffer[0..]);
-    if (!std.mem.eql(u8, actual_name, expected_name)) {
-        std.debug.print(
-            "conformance type mismatch in {s}/{s}: expected {s}, got {s}\n",
-            .{ test_case.section, test_case.name, expected_name, actual_name },
-        );
-        return error.TestExpectedEqual;
+fn expectTypeName(environment: *env.Env, actual: types.TypeRef, expected_name: []const u8) !void {
+    var actual_name: std.ArrayListUnmanaged(u8) = .empty;
+    defer actual_name.deinit(environment.allocator);
+    try writeType(environment, &actual_name, actual);
+    if (!std.mem.eql(u8, actual_name.items, expected_name)) {
+        std.debug.print("expected type {s}, got {s}\n", .{ expected_name, actual_name.items });
+        return error.DeducedTypeMismatch;
     }
 }
 
@@ -477,7 +433,7 @@ fn decodeValue(allocator: std.mem.Allocator, environment: *env.Env, encoded: Jso
         return .{ .map = entries };
     }
 
-    return error.SkipZigTest;
+    return error.Unsupported;
 }
 
 fn parseType(environment: *env.Env, text: []const u8) anyerror!types.TypeRef {
@@ -529,14 +485,14 @@ fn parseAbstractType(environment: *env.Env, text: []const u8) anyerror!types.Typ
     const inner = text[lt + 1 .. text.len - 1];
 
     var params: std.ArrayListUnmanaged(types.TypeRef) = .empty;
-    defer params.deinit(std.testing.allocator);
+    defer params.deinit(environment.allocator);
 
     var start: usize = 0;
     while (start <= inner.len) {
-        const next = splitTopLevelGenericArgs(inner[start..]) orelse inner.len - start;
+        const next = splitTopLevelTypeArgs(inner[start..]) orelse inner.len - start;
         const part = std.mem.trim(u8, inner[start .. start + next], " ");
         if (part.len == 0) return error.InvalidType;
-        try params.append(std.testing.allocator, try parseType(environment, part));
+        try params.append(environment.allocator, try parseType(environment, part));
         start += next;
         if (start >= inner.len) break;
         start += 1;
@@ -552,7 +508,7 @@ fn decodeObjectValue(allocator: std.mem.Allocator, environment: *env.Env, encode
     defer allocator.free(payload);
     try std.base64.standard.Decoder.decode(payload, base64);
     const prefix = "type.googleapis.com/";
-    if (!std.mem.startsWith(u8, type_url, prefix)) return error.SkipZigTest;
+    if (!std.mem.startsWith(u8, type_url, prefix)) return error.Unsupported;
     return protobuf.decodeMessage(allocator, environment, type_url[prefix.len..], payload[0..payload_len]);
 }
 
@@ -621,16 +577,6 @@ fn conformanceValueEqual(lhs: value.Value, rhs: value.Value) bool {
             break :blk true;
         },
     };
-}
-
-fn loadDescriptorSummary(allocator: std.mem.Allocator) !DescriptorSummary {
-    const json_data = readFileAlloc(allocator, ".cache/conformance/descriptors.json", 8 * 1024 * 1024) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
-        else => return err,
-    };
-    return try std.json.parseFromSliceLeaky(DescriptorSummary, allocator, json_data, .{
-        .ignore_unknown_fields = false,
-    });
 }
 
 fn installDescriptorSummary(environment: *env.Env, summary: DescriptorSummary) !void {
@@ -784,8 +730,8 @@ fn normalizeFieldTypeForMode(environment: *env.Env, ty: types.TypeRef) !types.Ty
         .wrapper => |inner| environment.types.wrapperOf(try normalizeFieldTypeForMode(environment, inner)),
         .abstract => |abstract_ty| blk: {
             var params = std.ArrayListUnmanaged(types.TypeRef).empty;
-            defer params.deinit(std.testing.allocator);
-            try params.ensureTotalCapacity(std.testing.allocator, abstract_ty.params.len);
+            defer params.deinit(environment.allocator);
+            try params.ensureTotalCapacity(environment.allocator, abstract_ty.params.len);
             for (abstract_ty.params) |param| {
                 params.appendAssumeCapacity(try normalizeFieldTypeForMode(environment, param));
             }
@@ -811,21 +757,8 @@ fn splitTopLevelTypeArgs(text: []const u8) ?usize {
     return null;
 }
 
-fn splitTopLevelGenericArgs(text: []const u8) ?usize {
-    return splitTopLevelTypeArgs(text);
-}
-
-fn formatType(environment: *env.Env, ty: types.TypeRef, buffer: []u8) ![]const u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
-    defer list.deinit(std.testing.allocator);
-    try writeType(environment, &list, ty);
-    if (list.items.len > buffer.len) return error.NoSpaceLeft;
-    @memcpy(buffer[0..list.items.len], list.items);
-    return buffer[0..list.items.len];
-}
-
 fn writeType(environment: *env.Env, out: *std.ArrayListUnmanaged(u8), ty: types.TypeRef) !void {
-    const allocator = std.testing.allocator;
+    const allocator = environment.allocator;
     switch (environment.types.spec(ty)) {
         .dyn => try out.appendSlice(allocator, "dyn"),
         .null_type => try out.appendSlice(allocator, "null"),

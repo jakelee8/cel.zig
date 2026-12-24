@@ -1,14 +1,32 @@
 const std = @import("std");
 
+const cel_spec_url = "https://github.com/google/cel-spec.git";
+/// The last commit of cel-spec that holds `tests/simple/testdata`.
+const cel_spec_commit = "3dd8162270505540492e4198a35717c173e1506a";
+const cel_spec_dir = ".cache/cel-spec";
+
+const conformance_suites = [_][]const u8{
+    "basic",        "bindings_ext", "block_ext",  "comparisons", "conversions",
+    "dynamic",      "encoders_ext", "enums",      "fields",      "fp_math",
+    "integer_math", "lists",        "lists_ext",  "logic",       "macros",
+    "macros2",      "math_ext",     "namespace",  "network_ext", "optionals",
+    "parse",        "plumbing",     "proto2",     "proto2_ext",  "proto3",
+    "sets_ext",     "string",       "string_ext", "timestamps",  "type_deduction",
+    "wrappers",
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+
+    // A freestanding target has no libc and no process to run a benchmark in.
+    const freestanding = target.result.os.tag == .freestanding;
 
     const cel_mod = b.addModule("cel", .{
         .root_source_file = b.path("src/cel.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
+        .link_libc = if (freestanding) null else true,
     });
 
     const lib = b.addLibrary(.{
@@ -32,7 +50,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     perf_exe.root_module.addImport("cel", cel_mod);
-    b.installArtifact(perf_exe);
+    if (!freestanding) b.installArtifact(perf_exe);
 
     const example_exe = b.addExecutable(.{
         .name = "cel-example",
@@ -88,42 +106,6 @@ pub fn build(b: *std.Build) void {
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
-    // Conformance suite (needs Go tooling to extract test data)
-    const conformance_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("test/conformance.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    conformance_tests.root_module.addImport("cel", cel_mod);
-
-    const extract_descriptors = b.addSystemCommand(&.{ "go", "run", "." });
-    extract_descriptors.setCwd(b.path("tools/conformance"));
-    extract_descriptors.addArgs(&.{ "--descriptors-output", "../../.cache/conformance/descriptors.json" });
-
-    const conformance_suites = [_][]const u8{
-        "basic",        "bindings_ext",   "encoders_ext", "conversions",
-        "fields",       "fp_math",        "integer_math", "lists",
-        "logic",        "macros",         "macros2",      "namespace",
-        "plumbing",     "string",         "string_ext",   "math_ext",
-        "timestamps",   "wrappers",       "dynamic",      "type_deduction",
-        "optionals",    "comparisons",    "parse",        "network_ext",
-        "enums",        "block_ext",      "proto2",       "proto3",
-        "proto2_ext",
-    };
-    const run_conformance = b.addRunArtifact(conformance_tests);
-    run_conformance.step.dependOn(&extract_descriptors.step);
-    for (conformance_suites) |suite_name| {
-        const extract_suite = b.addSystemCommand(&.{ "go", "run", "." });
-        extract_suite.setCwd(b.path("tools/conformance"));
-        const input = b.fmt("../../.cache/cel-spec/tests/simple/testdata/{s}.textproto", .{suite_name});
-        const output = b.fmt("../../.cache/conformance/{s}.json", .{suite_name});
-        extract_suite.addArgs(&.{ "--input", input, "--output", output });
-        run_conformance.step.dependOn(&extract_suite.step);
-    }
-
     // Fuzz tests
     const fuzz_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -166,8 +148,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(fuzz_tests).step);
     test_step.dependOn(&b.addRunArtifact(perf_regression_tests).step);
 
-    const conformance_step = b.step("test-conformance", "Run conformance suite");
-    conformance_step.dependOn(&run_conformance.step);
+    addConformanceStep(b, target, optimize, cel_mod);
 
     const differential_step = b.step("test-differential", "Run cel-go differential tests");
     differential_step.dependOn(&b.addRunArtifact(differential_tests).step);
@@ -206,4 +187,57 @@ pub fn build(b: *std.Build) void {
 
     const custom_lib_example_step = b.step("example-custom-library", "Run custom library example");
     custom_lib_example_step.dependOn(&b.addRunArtifact(custom_lib_example_exe).step);
+}
+
+/// Adds `test-conformance`, which needs git, Go and protoc: it fetches the
+/// pinned cel-spec, extracts the cases as JSON and runs them.
+fn addConformanceStep(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    cel_mod: *std.Build.Module,
+) void {
+    const step = b.step("test-conformance", "Run conformance suite");
+    const suite = b.option([]const u8, "suite", "The one conformance suite to run");
+    const suites: []const []const u8 = if (suite) |name| b.dupeStrings(&.{name}) else &conformance_suites;
+
+    const fetch = b.addSystemCommand(&.{ "sh", "tools/conformance/fetch.sh", cel_spec_dir, cel_spec_url, cel_spec_commit });
+    fetch.setCwd(b.path("."));
+    // The checkout is outside the build cache, so each build looks at it.
+    fetch.has_side_effects = true;
+    const spec_head = fetch.addOutputFileArg("cel-spec-head");
+
+    const extract = b.addSystemCommand(&.{ "go", "run", "." });
+    extract.setCwd(b.path("tools/conformance"));
+    for ([_][]const u8{ "main.go", "go.mod", "go.sum" }) |name| {
+        extract.addFileInput(b.path(b.fmt("tools/conformance/{s}", .{name})));
+    }
+    // The protos and the Go types of the checkout follow from its commit.
+    extract.addFileInput(spec_head);
+    extract.addArg("--proto");
+    extract.addDirectoryArg(b.path(cel_spec_dir ++ "/proto"));
+    extract.addArg("--out");
+    const data = extract.addOutputDirectoryArg("conformance");
+
+    const runner = b.addExecutable(.{
+        .name = "cel-conformance",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/conformance.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    runner.root_module.addImport("cel", cel_mod);
+    const run = b.addRunArtifact(runner);
+    run.addFileArg(data.path(b, "descriptors.json"));
+    for (suites) |name| {
+        extract.addFileArg(b.path(b.fmt("{s}/tests/simple/testdata/{s}.textproto", .{ cel_spec_dir, name })));
+        run.addFileArg(data.path(b, b.fmt("{s}.json", .{name})));
+    }
+    step.dependOn(&run.step);
+
+    // For tools that run the cases outside this build, such as `make coverage`.
+    const install = b.addInstallDirectory(.{ .source_dir = data, .install_dir = .prefix, .install_subdir = "conformance" });
+    b.step("conformance-data", "Install the conformance cases as JSON").dependOn(&install.step);
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const cpu_time = @import("../util/cpu_time.zig");
 const ast = @import("../parse/ast.zig");
 const check_macro = @import("check_macro.zig");
 const check_overload = @import("check_overload.zig");
@@ -9,6 +10,7 @@ const InlineList = @import("../util/inline_list.zig").InlineList;
 const parser = @import("../parse/parser.zig");
 const repeated = @import("../parse/test_source.zig").repeated;
 const resolve = @import("resolve.zig");
+const scope_mod = @import("../compiler/scope.zig");
 const stdlib = @import("../library/stdlib.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
@@ -39,11 +41,6 @@ pub const BindingRef = compiler_program.BindingRef;
 pub const CallResolution = compiler_program.CallResolution;
 pub const Program = compiler_program.Program;
 pub const PrepareError = compile_prepare.PrepareError;
-pub const bindingRefEql = compiler_program.bindingRefEql;
-
-fn bindingMatchesIdent(binding: BindingRef, id: strings.StringTable.Id) bool {
-    return compiler_program.bindingMatchesIdent(binding, id);
-}
 
 pub fn compile(
     allocator: std.mem.Allocator,
@@ -132,7 +129,7 @@ fn compileParsedMode(
                 .node_types = node_types,
             };
             defer {
-                typed_checker.local_bindings.deinit(analysis_allocator);
+                typed_checker.scope.deinit(analysis_allocator);
                 typed_checker.type_mappings.deinit(analysis_allocator);
             }
             const raw_result = try typed_checker.check(tree.root.?);
@@ -140,14 +137,18 @@ fn compileParsedMode(
             break :blk try typed_checker.substituteType(raw_result, true);
         },
         .unchecked => blk: {
-            var untyped = UncheckedCompiler{
+            var untyped: UncheckedCompiler = .{ .checker = .{
                 .allocator = analysis_allocator,
                 .env = &view,
                 .ast = &tree,
-                .node_types = node_types,
                 .resolutions = resolutions.items,
-            };
-            defer untyped.local_bindings.deinit(analysis_allocator);
+                .operator_resolutions = operator_resolutions.items,
+                .node_types = node_types,
+            } };
+            defer {
+                untyped.checker.scope.deinit(analysis_allocator);
+                untyped.checker.type_mappings.deinit(analysis_allocator);
+            }
             break :blk try untyped.walk(tree.root.?);
         },
     };
@@ -158,7 +159,7 @@ fn compileParsedMode(
     };
     // The program keeps the overlay only when a node type lives in it.
     const keeps_overlay = for (node_types) |ty| {
-        if (@intFromEnum(ty) >= overlay.parent_len) break true;
+        if (@backingInt(ty) >= overlay.parent_len) break true;
     } else false;
     if (!keeps_overlay) overlay.deinit();
     return .{
@@ -193,299 +194,323 @@ fn findDynamicFunction(
     return found;
 }
 
+/// Records what each call runs without rejecting any expression for its types.
+/// Its types are those that the tree shows, `dyn` elsewhere.
 const UncheckedCompiler = struct {
-    allocator: std.mem.Allocator,
-    env: *env.Env,
-    ast: *const ast.Ast,
-    node_types: []types.TypeRef,
-    resolutions: []CallResolution,
-    local_bindings: std.ArrayListUnmanaged(Checker.LocalBinding) = .empty,
+    /// For its scope, its names and its operator rule.
+    checker: Checker,
+
+    /// What `cel.index` and `cel.iterVar` resolve to without their literal
+    /// arguments: no block is that deep, so nothing is found.
+    const no_binding: CallResolution = .{ .block_index = .{ .depth = std.math.maxInt(u32), .index = 0 } };
 
     fn walk(self: *UncheckedCompiler, index: ast.Index) parser.Error!types.TypeRef {
-        const idx = @intFromEnum(index);
         const ty = try self.walkNode(index);
-        self.node_types[idx] = ty;
+        self.checker.node_types[@backingInt(index)] = ty;
         return ty;
     }
 
     fn walkNode(self: *UncheckedCompiler, index: ast.Index) parser.Error!types.TypeRef {
-        const node = self.ast.node(index);
-        return switch (node.data) {
-            .literal_int => self.env.types.builtins.int_type,
-            .literal_uint => self.env.types.builtins.uint_type,
-            .literal_double => self.env.types.builtins.double_type,
-            .literal_string => self.env.types.builtins.string_type,
-            .literal_bytes => self.env.types.builtins.bytes_type,
-            .literal_bool => self.env.types.builtins.bool_type,
-            .literal_null => self.env.types.builtins.null_type,
+        const c = &self.checker;
+        const builtins = &c.env.types.builtins;
+        return switch (c.ast.node(index).data) {
+            .literal_int => builtins.int_type,
+            .literal_uint => builtins.uint_type,
+            .literal_double => builtins.double_type,
+            .literal_string => builtins.string_type,
+            .literal_bytes => builtins.bytes_type,
+            .literal_bool => builtins.bool_type,
+            .literal_null => builtins.null_type,
             .ident => |name_ref| self.walkIdent(name_ref),
             .unary => |unary| blk: {
-                _ = try self.walk(unary.expr);
-                break :blk self.env.types.builtins.dyn_type;
+                const operand = try self.walk(unary.expr);
+                _ = c.unaryType(index, unary.op, operand) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+                break :blk self.operatorResult(index, builtins.dyn_type);
             },
             .binary => |binary| blk: {
-                _ = try self.walk(binary.left);
-                _ = try self.walk(binary.right);
-                break :blk switch (binary.op) {
-                    .logical_and, .logical_or, .less, .less_equal, .greater, .greater_equal, .equal, .not_equal, .in_set => self.env.types.builtins.bool_type,
-                    else => self.env.types.builtins.dyn_type,
-                };
+                const lhs = try self.walk(binary.left);
+                const rhs = try self.walk(binary.right);
+                // The rule tries the host overload that a checked compile
+                // tries. A match of its type parameters ends with the node.
+                const mark = c.type_mappings.mark();
+                defer c.type_mappings.rollback(mark);
+                _ = c.binaryType(index, binary.op, lhs, rhs) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+                break :blk self.operatorResult(index, switch (binary.op) {
+                    .logical_and, .logical_or, .less, .less_equal, .greater, .greater_equal, .equal, .not_equal, .in_set => builtins.bool_type,
+                    .add, .subtract, .multiply, .divide, .remainder => builtins.dyn_type,
+                });
             },
             .conditional => |conditional| blk: {
                 _ = try self.walk(conditional.condition);
                 _ = try self.walk(conditional.then_expr);
                 _ = try self.walk(conditional.else_expr);
-                break :blk self.env.types.builtins.dyn_type;
+                break :blk builtins.dyn_type;
             },
             .list => |range| blk: {
-                for (0..range.len) |i| _ = try self.walk(self.ast.list_items.items[range.start + i].value);
-                break :blk try self.env.types.listOf(self.env.types.builtins.dyn_type);
+                for (0..range.len) |i| _ = try self.walk(c.ast.list_items.items[range.start + i].value);
+                break :blk try c.env.types.listOf(builtins.dyn_type);
             },
             .map => |range| blk: {
                 for (0..range.len) |i| {
-                    const entry = self.ast.map_entries.items[range.start + i];
+                    const entry = c.ast.map_entries.items[range.start + i];
                     _ = try self.walk(entry.key);
                     _ = try self.walk(entry.value);
                 }
-                break :blk try self.env.types.mapOf(self.env.types.builtins.dyn_type, self.env.types.builtins.dyn_type);
+                break :blk try c.env.types.mapOf(builtins.dyn_type, builtins.dyn_type);
             },
             .index => |access| blk: {
                 _ = try self.walk(access.target);
                 _ = try self.walk(access.index);
-                break :blk self.env.types.builtins.dyn_type;
+                break :blk builtins.dyn_type;
             },
             .select => |select| blk: {
                 _ = try self.walk(select.target);
-                break :blk self.env.types.builtins.dyn_type;
+                break :blk builtins.dyn_type;
             },
             .call => |call| self.walkCall(index, call),
             .receiver_call => |call| self.walkReceiverCall(index, call),
-            .message => |msg| blk: {
-                var joined_storage: std.ArrayListUnmanaged(u8) = .empty;
-                defer joined_storage.deinit(self.allocator);
-                var joined_small: [256]u8 = undefined;
-                const joined = try self.joinNameRefInto(msg.name, &joined_storage, joined_small[0..]);
-                for (0..msg.fields.len) |i| {
-                    const field = self.ast.field_inits.items[msg.fields.start + i];
-                    _ = try self.walk(field.value);
-                }
-                if (try self.env.lookupMessageScoped(self.allocator, joined, msg.name.absolute)) |resolved| {
-                    break :blk try self.env.types.messageOf(resolved.name);
-                }
-                break :blk self.env.types.builtins.dyn_type;
-            },
+            .message => |msg| self.walkMessage(msg),
         };
     }
 
-    fn walkIdent(self: *UncheckedCompiler, name_ref: ast.NameRef) parser.Error!types.TypeRef {
-        if (!name_ref.absolute and name_ref.segments.len == 1) {
-            const id = self.ast.name_segments.items[name_ref.segments.start];
-            var i = self.local_bindings.items.len;
-            while (i > 0) {
-                i -= 1;
-                const binding = self.local_bindings.items[i];
-                if (bindingMatchesIdent(binding.name, id)) return binding.ty;
-            }
+    /// The result type of the overload that the operator rule recorded, else
+    /// `otherwise`.
+    fn operatorResult(self: *UncheckedCompiler, index: ast.Index, otherwise: types.TypeRef) types.TypeRef {
+        const ref = self.checker.operator_resolutions[@backingInt(index)] orelse return otherwise;
+        return self.checker.env.overloadAt(ref).result;
+    }
+
+    fn walkMessage(self: *UncheckedCompiler, msg: ast.MessageInit) parser.Error!types.TypeRef {
+        const c = &self.checker;
+        for (0..msg.fields.len) |i| _ = try self.walk(c.ast.field_inits.items[msg.fields.start + i].value);
+        var storage: std.ArrayListUnmanaged(u8) = .empty;
+        defer storage.deinit(c.allocator);
+        var small: [256]u8 = undefined;
+        const name = try resolve.joinNameRefInto(parser.Error, c, msg.name, &storage, small[0..]);
+        if (try c.env.lookupMessageScoped(c.allocator, name, msg.name.absolute)) |resolved| {
+            return c.env.types.messageOf(resolved.name);
         }
-        var joined_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer joined_storage.deinit(self.allocator);
-        var joined_small: [256]u8 = undefined;
-        const joined = try self.joinNameRefInto(name_ref, &joined_storage, joined_small[0..]);
-        return (try self.env.lookupVarScoped(self.allocator, joined, name_ref.absolute)) orelse self.env.types.builtins.dyn_type;
+        return c.env.types.builtins.dyn_type;
+    }
+
+    fn walkIdent(self: *UncheckedCompiler, name_ref: ast.NameRef) parser.Error!types.TypeRef {
+        const c = &self.checker;
+        if (!name_ref.absolute and name_ref.segments.len == 1) {
+            if (c.scope.lookupName(.{ .ident = c.ast.name_segments.items[name_ref.segments.start] })) |ty| return ty;
+        }
+        var storage: std.ArrayListUnmanaged(u8) = .empty;
+        defer storage.deinit(c.allocator);
+        var small: [256]u8 = undefined;
+        const name = try resolve.joinNameRefInto(parser.Error, c, name_ref, &storage, small[0..]);
+        return (try c.env.lookupVarScoped(c.allocator, name, name_ref.absolute)) orelse c.env.types.builtins.dyn_type;
+    }
+
+    /// Records the macro of the node and walks its arguments, each in the
+    /// scope that it is evaluated in. A binder that is no name binds nothing,
+    /// and the macro then fails when it is evaluated.
+    fn walkMacro(self: *UncheckedCompiler, index: ast.Index, macro: MacroCall, range: ast.Range) parser.Error!void {
+        const c = &self.checker;
+        c.resolutions[@backingInt(index)] = .{ .macro = macro };
+        const args = c.ast.expr_ranges.items[range.start..][0..range.len];
+        const shape = compiler_program.macroArguments(macro, args.len);
+
+        // Only `cel.bind` has arguments between the binders and the body, its
+        // value, whose type the bound name has.
+        var bound_ty = c.env.types.builtins.dyn_type;
+        for (args[shape.binders..shape.body]) |arg| bound_ty = try self.walk(arg);
+
+        var bound: usize = 0;
+        defer for (0..bound) |_| {
+            _ = c.scope.popName();
+        };
+        for (args[0..shape.binders]) |arg| {
+            const ref = scope_mod.bindingRefOf(c.ast, arg) orelse continue;
+            try c.scope.pushName(c.allocator, ref, bound_ty);
+            bound += 1;
+        }
+        for (args[shape.body..]) |arg| _ = try self.walk(arg);
+    }
+
+    /// `cel.block`: each slot sees the slots before it.
+    fn walkBlock(self: *UncheckedCompiler, index: ast.Index, range: ast.Range) parser.Error!void {
+        const c = &self.checker;
+        c.resolutions[@backingInt(index)] = .{ .macro = .block };
+        const args = c.ast.expr_ranges.items[range.start..][0..range.len];
+        const slots = switch (c.ast.node(args[0]).data) {
+            .list => |list| list,
+            else => {
+                for (args) |arg| _ = try self.walk(arg);
+                return;
+            },
+        };
+        try c.scope.openFrame(c.allocator);
+        defer c.scope.closeFrame();
+        for (0..slots.len) |i| {
+            const ty = try self.walk(c.ast.list_items.items[slots.start + i].value);
+            try c.scope.appendSlot(c.allocator, ty);
+        }
+        _ = try self.walk(args[1]);
+    }
+
+    /// The type of `cel.bind`, `cel.block`, `cel.index` or `cel.iterVar`: that
+    /// of the slot or binding that a read finds, else `dyn`. Null when the call
+    /// is none of them.
+    fn walkCelMacro(self: *UncheckedCompiler, index: ast.Index, name: []const u8, args: ast.Range) parser.Error!?types.TypeRef {
+        const c = &self.checker;
+        const dyn_type = c.env.types.builtins.dyn_type;
+        const resolution = &c.resolutions[@backingInt(index)];
+        if (std.mem.eql(u8, name, "bind") and args.len == 3) {
+            try self.walkMacro(index, .bind, args);
+        } else if (std.mem.eql(u8, name, "block") and args.len == 2) {
+            try self.walkBlock(index, args);
+        } else if (std.mem.eql(u8, name, "index") and args.len == 1) {
+            const arg = c.ast.expr_ranges.items[args.start];
+            _ = try self.walk(arg);
+            // Without an open block this is depth 0, which nothing has then.
+            const depth = c.scope.depth() -| 1;
+            if (scope_mod.u32Literal(c.ast, arg)) |slot| {
+                resolution.* = .{ .block_index = .{ .depth = depth, .index = slot } };
+                return c.scope.slot(depth, slot) orelse dyn_type;
+            }
+            resolution.* = no_binding;
+        } else if (std.mem.eql(u8, name, "iterVar") and args.len == 2) {
+            for (c.ast.expr_ranges.items[args.start..][0..args.len]) |arg| _ = try self.walk(arg);
+            if (scope_mod.iterVarOf(c.ast, args)) |ref| {
+                resolution.* = .{ .iter_var = ref };
+                return c.scope.lookupName(.{ .iter_var = ref }) orelse dyn_type;
+            }
+            resolution.* = no_binding;
+        } else return null;
+        return dyn_type;
     }
 
     fn walkCall(self: *UncheckedCompiler, index: ast.Index, call: ast.Call) parser.Error!types.TypeRef {
-        for (0..call.args.len) |i| {
-            _ = try self.walk(self.ast.expr_ranges.items[call.args.start + i]);
+        const c = &self.checker;
+        const builtins = &c.env.types.builtins;
+        const simple = c.nameRefText(call.name);
+        if (!call.name.absolute and simple != null and std.mem.eql(u8, simple.?, "has") and call.args.len == 1) {
+            try self.walkMacro(index, .has, call.args);
+            return builtins.bool_type;
+        }
+        var storage: std.ArrayListUnmanaged(u8) = .empty;
+        defer storage.deinit(c.allocator);
+        var small: [256]u8 = undefined;
+        const name = try resolve.joinNameRefInto(parser.Error, c, call.name, &storage, small[0..]);
+        if (!call.name.absolute and std.mem.startsWith(u8, name, "cel.")) {
+            if (try self.walkCelMacro(index, name["cel.".len..], call.args)) |ty| return ty;
         }
 
-        var joined_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer joined_storage.deinit(self.allocator);
-        var joined_small: [256]u8 = undefined;
-        const joined = try self.joinNameRefInto(call.name, &joined_storage, joined_small[0..]);
-        if (!call.name.absolute and call.name.segments.len == 1) {
-            const segment_id = self.ast.name_segments.items[call.name.segments.start];
-            const name = self.ast.strings.get(segment_id);
-            if (std.mem.eql(u8, name, "has") and call.args.len == 1) {
-                self.resolutions[@intFromEnum(index)] = .{ .macro = .has };
-                return self.env.types.builtins.bool_type;
-            }
+        var params = InlineList(types.TypeRef, 8).init(c.allocator);
+        defer params.deinit();
+        try self.walkArgs(call.args, &params);
+        if (try self.enumConstructor(index, name, call.name.absolute, call.args)) |ty| return ty;
+        return try self.resolveFunction(index, name, call.name.absolute, false, params.items()) orelse builtins.dyn_type;
+    }
+
+    fn walkArgs(self: *UncheckedCompiler, range: ast.Range, params: *InlineList(types.TypeRef, 8)) parser.Error!void {
+        for (self.checker.ast.expr_ranges.items[range.start..][0..range.len]) |arg| {
+            try params.append(try self.walk(arg));
         }
-        if (self.env.enum_mode == .strong) {
-            if (try self.env.lookupEnumScoped(self.allocator, joined, call.name.absolute)) |enum_decl| {
-                if (call.args.len == 1) {
-                    self.resolutions[@intFromEnum(index)] = .{ .enum_ctor = enum_decl.ty };
-                    return enum_decl.ty;
-                }
-            }
+    }
+
+    fn enumConstructor(self: *UncheckedCompiler, index: ast.Index, name: []const u8, absolute: bool, args: ast.Range) parser.Error!?types.TypeRef {
+        const c = &self.checker;
+        if (c.env.enum_mode != .strong or args.len != 1) return null;
+        const decl = try c.env.lookupEnumScoped(c.allocator, name, absolute) orelse return null;
+        c.resolutions[@backingInt(index)] = .{ .enum_ctor = decl.ty };
+        return decl.ty;
+    }
+
+    /// Records the function that the call runs and returns its result type. A
+    /// static overload must declare exactly `params`: `dyn` is assignable to
+    /// every type, so the checker's rule would pass a host function a value
+    /// that it did not declare.
+    fn resolveFunction(
+        self: *UncheckedCompiler,
+        index: ast.Index,
+        name: []const u8,
+        absolute: bool,
+        receiver_style: bool,
+        params: []const types.TypeRef,
+    ) parser.Error!?types.TypeRef {
+        const c = &self.checker;
+        // A receiver function has no container scope.
+        const static = if (receiver_style)
+            c.env.findOverload(name, true, params)
+        else
+            try c.env.findOverloadScoped(c.allocator, name, absolute, false, params);
+        if (static) |ref| {
+            c.resolutions[@backingInt(index)] = .{ .custom = .{ .ref = ref, .receiver_style = receiver_style } };
+            return c.env.overloadAt(ref).result;
         }
-        if (!call.name.absolute and std.mem.eql(u8, joined, "cel.bind") and call.args.len == 3) {
-            self.resolutions[@intFromEnum(index)] = .{ .macro = .bind };
-            return self.env.types.builtins.dyn_type;
-        }
-        var args: [8]types.TypeRef = undefined;
-        var dynamic = std.ArrayListUnmanaged(types.TypeRef).empty;
-        defer dynamic.deinit(self.allocator);
-        const arg_types = try self.collectArgTypes(call.args, &args, &dynamic);
-        if (try self.env.findOverloadScoped(self.allocator, joined, call.name.absolute, false, arg_types)) |resolved| {
-            self.resolutions[@intFromEnum(index)] = .{ .custom = .{
-                .ref = resolved,
-                .receiver_style = false,
-            } };
-            return self.env.overloadAt(resolved).result;
-        }
-        if (try findDynamicFunction(self.env, self.allocator, joined, call.name.absolute, false, arg_types)) |resolved| {
-            self.resolutions[@intFromEnum(index)] = .{ .dynamic = .{
-                .ref = resolved.ref,
-                .receiver_style = false,
-            } };
-            return resolved.result;
-        }
-        return self.env.types.builtins.dyn_type;
+        const dynamic = try findDynamicFunction(c.env, c.allocator, name, absolute or receiver_style, receiver_style, params) orelse return null;
+        c.resolutions[@backingInt(index)] = .{ .dynamic = .{ .ref = dynamic.ref, .receiver_style = receiver_style } };
+        return dynamic.result;
     }
 
     fn walkReceiverCall(self: *UncheckedCompiler, index: ast.Index, call: ast.ReceiverCall) parser.Error!types.TypeRef {
-        const name = self.ast.strings.get(call.name);
-        if (self.receiverTargetIsNamespace(call.target, "cel")) {
-            if (std.mem.eql(u8, name, "block") and call.args.len == 2) {
-                _ = try self.walk(self.ast.expr_ranges.items[call.args.start]);
-                _ = try self.walk(self.ast.expr_ranges.items[call.args.start + 1]);
-                self.resolutions[@intFromEnum(index)] = .{ .macro = .block };
-                return self.env.types.builtins.dyn_type;
-            }
-            if (std.mem.eql(u8, name, "index") and call.args.len == 1) {
-                _ = try self.walk(self.ast.expr_ranges.items[call.args.start]);
-                self.resolutions[@intFromEnum(index)] = .{ .block_index = .{
-                    .depth = 0,
-                    .index = 0,
-                } };
-                return self.env.types.builtins.dyn_type;
-            }
-            if (std.mem.eql(u8, name, "iterVar") and call.args.len == 2) {
-                _ = try self.walk(self.ast.expr_ranges.items[call.args.start]);
-                _ = try self.walk(self.ast.expr_ranges.items[call.args.start + 1]);
-                self.resolutions[@intFromEnum(index)] = .{ .iter_var = .{
-                    .depth = 0,
-                    .slot = 0,
-                } };
-                return self.env.types.builtins.dyn_type;
-            }
-        }
-        if (std.mem.eql(u8, name, "bind") and self.receiverTargetIsNamespace(call.target, "cel") and call.args.len == 3) {
-            _ = try self.walk(self.ast.expr_ranges.items[call.args.start + 1]);
-            _ = try self.walk(self.ast.expr_ranges.items[call.args.start + 2]);
-            self.resolutions[@intFromEnum(index)] = .{ .macro = .bind };
-            return self.env.types.builtins.dyn_type;
+        const c = &self.checker;
+        const builtins = &c.env.types.builtins;
+        const name = c.ast.strings.get(call.name);
+        if (c.receiverTargetIsNamespace(call.target, "cel")) {
+            if (try self.walkCelMacro(index, name, call.args)) |ty| return ty;
         }
 
-        _ = try self.walk(call.target);
-        for (0..call.args.len) |i| {
-            _ = try self.walk(self.ast.expr_ranges.items[call.args.start + i]);
+        if (self.receiverMacro(name, call.args.len)) |macro| {
+            const target = try self.walk(call.target);
+            try self.walkMacro(index, macro, call.args);
+            return switch (macro) {
+                .all, .exists, .exists_one => builtins.bool_type,
+                .filter, .map, .map_filter, .transform_list, .transform_list_filter => try c.env.types.listOf(builtins.dyn_type),
+                .opt_map, .opt_flat_map => try c.env.types.optionalOf(builtins.dyn_type),
+                .transform_map, .transform_map_filter, .transform_map_entry, .transform_map_entry_filter => try c.env.types.mapOf(builtins.dyn_type, builtins.dyn_type),
+                .sort_by => target,
+                .has, .bind, .block => unreachable,
+            };
         }
 
-        if ((std.mem.eql(u8, name, "all") or
-            std.mem.eql(u8, name, "exists") or
-            std.mem.eql(u8, name, "exists_one") or
-            std.mem.eql(u8, name, "existsOne")) and (call.args.len == 2 or call.args.len == 3))
-        {
-            self.resolutions[@intFromEnum(index)] = .{ .macro = if (std.mem.eql(u8, name, "all"))
-                .all
-            else if (std.mem.eql(u8, name, "exists"))
-                .exists
-            else
-                .exists_one };
-            return self.env.types.builtins.bool_type;
-        }
-        if (std.mem.eql(u8, name, "filter") and call.args.len == 2) {
-            self.resolutions[@intFromEnum(index)] = .{ .macro = .filter };
-            return try self.env.types.listOf(self.env.types.builtins.dyn_type);
-        }
-        if (std.mem.eql(u8, name, "optMap") and call.args.len == 2) {
-            self.resolutions[@intFromEnum(index)] = .{ .macro = .opt_map };
-            return try self.env.types.optionalOf(self.env.types.builtins.dyn_type);
-        }
-        if (std.mem.eql(u8, name, "optFlatMap") and call.args.len == 2) {
-            self.resolutions[@intFromEnum(index)] = .{ .macro = .opt_flat_map };
-            return try self.env.types.optionalOf(self.env.types.builtins.dyn_type);
-        }
-        if (std.mem.eql(u8, name, "map") and (call.args.len == 2 or call.args.len == 3)) {
-            self.resolutions[@intFromEnum(index)] = .{ .macro = if (call.args.len == 2) .map else .map_filter };
-            return try self.env.types.listOf(self.env.types.builtins.dyn_type);
-        }
-        if (self.env.hasLibrary("cel.lib.ext.lists") and std.mem.eql(u8, name, "sortBy") and call.args.len == 2) {
-            self.resolutions[@intFromEnum(index)] = .{ .macro = .sort_by };
-            return self.node_types[@intFromEnum(call.target)];
-        }
-        if (self.env.hasLibrary("cel.lib.ext.comprev2") and std.mem.eql(u8, name, "transformList") and (call.args.len == 3 or call.args.len == 4)) {
-            self.resolutions[@intFromEnum(index)] = .{ .macro = if (call.args.len == 3) .transform_list else .transform_list_filter };
-            return try self.env.types.listOf(self.env.types.builtins.dyn_type);
-        }
-        if (self.env.hasLibrary("cel.lib.ext.comprev2") and std.mem.eql(u8, name, "transformMap") and (call.args.len == 3 or call.args.len == 4)) {
-            self.resolutions[@intFromEnum(index)] = .{ .macro = if (call.args.len == 3) .transform_map else .transform_map_filter };
-            return try self.env.types.mapOf(self.env.types.builtins.dyn_type, self.env.types.builtins.dyn_type);
-        }
-        if (self.env.hasLibrary("cel.lib.ext.comprev2") and std.mem.eql(u8, name, "transformMapEntry") and (call.args.len == 3 or call.args.len == 4)) {
-            self.resolutions[@intFromEnum(index)] = .{ .macro = if (call.args.len == 3) .transform_map_entry else .transform_map_entry_filter };
-            return try self.env.types.mapOf(self.env.types.builtins.dyn_type, self.env.types.builtins.dyn_type);
+        // Slot 0 takes the target type for the receiver lookup.
+        var params = InlineList(types.TypeRef, 8).init(c.allocator);
+        defer params.deinit();
+        try params.append(builtins.dyn_type);
+        try self.walkArgs(call.args, &params);
+
+        // A target that spells a name can qualify a function, as in
+        // `math.greatest`.
+        if (!c.qualifiedExprShadowedByLocal(call.target)) {
+            if (try resolve.joinQualifiedCallName(parser.Error, c, call.target, call.name)) |qualified| {
+                defer c.allocator.free(qualified.text);
+                if (try self.enumConstructor(index, qualified.text, qualified.absolute, call.args)) |ty| return ty;
+                if (try self.resolveFunction(index, qualified.text, qualified.absolute, false, params.items()[1..])) |result| return result;
+            }
         }
 
-        var small: [8]types.TypeRef = undefined;
-        var dynamic = std.ArrayListUnmanaged(types.TypeRef).empty;
-        defer dynamic.deinit(self.allocator);
-        try dynamic.append(self.allocator, self.node_types[@intFromEnum(call.target)]);
-        const arg_types = try self.collectArgTypes(call.args, small[1..], &dynamic);
-        if (self.env.findOverload(name, true, arg_types)) |resolved| {
-            self.resolutions[@intFromEnum(index)] = .{ .custom = .{
-                .ref = resolved,
-                .receiver_style = true,
-            } };
-            return self.env.overloadAt(resolved).result;
-        }
-        if (try findDynamicFunction(self.env, self.allocator, name, true, true, arg_types)) |resolved| {
-            self.resolutions[@intFromEnum(index)] = .{ .dynamic = .{
-                .ref = resolved.ref,
-                .receiver_style = true,
-            } };
-            return resolved.result;
-        }
-        return self.env.types.builtins.dyn_type;
+        params.itemsMut()[0] = try self.walk(call.target);
+        return try self.resolveFunction(index, name, false, true, params.items()) orelse builtins.dyn_type;
     }
 
-    fn collectArgTypes(
-        self: *UncheckedCompiler,
-        args_range: ast.Range,
-        stack_buffer: []types.TypeRef,
-        scratch: *std.ArrayListUnmanaged(types.TypeRef),
-    ) std.mem.Allocator.Error![]const types.TypeRef {
-        if (args_range.len <= stack_buffer.len) {
-            for (0..args_range.len) |i| {
-                stack_buffer[i] = self.node_types[@intFromEnum(self.ast.expr_ranges.items[args_range.start + i])];
-            }
-            return stack_buffer[0..args_range.len];
+    /// The comprehension or optional macro that a receiver call is.
+    fn receiverMacro(self: *UncheckedCompiler, name: []const u8, args: u32) ?MacroCall {
+        const environment = self.checker.env;
+        const eql = std.mem.eql;
+        if (args == 2 or args == 3) {
+            if (eql(u8, name, "all")) return .all;
+            if (eql(u8, name, "exists")) return .exists;
+            if (eql(u8, name, "exists_one") or eql(u8, name, "existsOne")) return .exists_one;
+            if (eql(u8, name, "map")) return if (args == 2) .map else .map_filter;
         }
-
-        try scratch.resize(self.allocator, args_range.len);
-        for (0..args_range.len) |i| {
-            scratch.items[i] = self.node_types[@intFromEnum(self.ast.expr_ranges.items[args_range.start + i])];
+        if (args == 2) {
+            if (eql(u8, name, "filter")) return .filter;
+            if (eql(u8, name, "optMap")) return .opt_map;
+            if (eql(u8, name, "optFlatMap")) return .opt_flat_map;
+            if (eql(u8, name, "sortBy") and environment.hasLibrary("cel.lib.ext.lists")) return .sort_by;
         }
-        return scratch.items;
-    }
-
-    fn receiverTargetIsNamespace(self: *UncheckedCompiler, target: ast.Index, namespace: []const u8) bool {
-        return check_macro.receiverTargetIsNamespace(self, target, namespace);
-    }
-
-    pub fn extractSimpleIdent(self: *UncheckedCompiler, index: ast.Index) ?strings.StringTable.Id {
-        return resolve.extractSimpleIdent(self, index);
-    }
-
-    fn joinNameRefInto(
-        self: *UncheckedCompiler,
-        name_ref: ast.NameRef,
-        dynamic: *std.ArrayListUnmanaged(u8),
-        fixed: []u8,
-    ) parser.Error![]const u8 {
-        return resolve.joinNameRefInto(parser.Error, self, name_ref, dynamic, fixed);
+        if ((args == 3 or args == 4) and environment.hasLibrary("cel.lib.ext.comprev2")) {
+            if (eql(u8, name, "transformList")) return if (args == 3) .transform_list else .transform_list_filter;
+            if (eql(u8, name, "transformMap")) return if (args == 3) .transform_map else .transform_map_filter;
+            if (eql(u8, name, "transformMapEntry")) return if (args == 3) .transform_map_entry else .transform_map_entry_filter;
+        }
+        return null;
     }
 };
 
@@ -495,16 +520,11 @@ const Checker = struct {
     ast: *const ast.Ast,
     resolutions: []CallResolution,
     operator_resolutions: []?env.ResolutionRef,
-    local_bindings: std.ArrayListUnmanaged(LocalBinding) = .empty,
+    /// The type of each binding.
+    scope: scope_mod.Scope(types.TypeRef) = .{},
     type_mappings: typing.TypeMappings = .{},
     free_type_var_counter: u32 = 0,
-    block_depth: u32 = 0,
     node_types: []types.TypeRef,
-
-    const LocalBinding = struct {
-        name: BindingRef,
-        ty: types.TypeRef,
-    };
 
     pub const TypeMapping = typing.TypeMapping;
 
@@ -534,7 +554,7 @@ const Checker = struct {
             .receiver_call => |call| self.checkReceiverCall(index, call),
             .message => |msg| self.checkMessage(msg),
         };
-        self.node_types[@intFromEnum(index)] = ty;
+        self.node_types[@backingInt(index)] = ty;
         return ty;
     }
 
@@ -557,12 +577,7 @@ const Checker = struct {
     fn checkIdent(self: *Checker, name_ref: ast.NameRef) Error!types.TypeRef {
         if (!name_ref.absolute and name_ref.segments.len == 1) {
             const id = self.ast.name_segments.items[name_ref.segments.start];
-            var i = self.local_bindings.items.len;
-            while (i > 0) {
-                i -= 1;
-                const binding = self.local_bindings.items[i];
-                if (bindingMatchesIdent(binding.name, id)) return binding.ty;
-            }
+            if (self.scope.lookupName(.{ .ident = id })) |ty| return ty;
         }
         var name_storage: std.ArrayListUnmanaged(u8) = .empty;
         defer name_storage.deinit(self.allocator);
@@ -584,19 +599,24 @@ const Checker = struct {
     }
 
     fn checkUnary(self: *Checker, index: ast.Index, unary: ast.Unary) Error!types.TypeRef {
-        const operand_ty = try self.check(unary.expr);
+        return self.unaryType(index, unary.op, try self.check(unary.expr));
+    }
+
+    /// The type of a unary operator on an operand of `operand_ty`. Records the
+    /// overload that it runs when that is a host's.
+    fn unaryType(self: *Checker, index: ast.Index, op: ast.UnaryOp, operand_ty: types.TypeRef) Error!types.TypeRef {
         const operand_base = self.unwrapWrapperType(operand_ty) orelse operand_ty;
-        return switch (unary.op) {
+        return switch (op) {
             .logical_not => if (self.isBoolish(operand_ty))
                 self.env.types.builtins.bool_type
-            else if (try self.resolveUnaryOperator(index, unary.op, operand_ty)) |resolved|
+            else if (try self.resolveUnaryOperator(index, op, operand_ty)) |resolved|
                 resolved
             else
                 Error.InvalidUnaryOperand,
             .negate => switch (self.env.types.spec(operand_base)) {
                 .int, .double => operand_base,
                 .dyn, .type_param => self.env.types.builtins.dyn_type,
-                else => if (try self.resolveUnaryOperator(index, unary.op, operand_ty)) |resolved|
+                else => if (try self.resolveUnaryOperator(index, op, operand_ty)) |resolved|
                     resolved
                 else
                     Error.InvalidUnaryOperand,
@@ -607,6 +627,13 @@ const Checker = struct {
     fn checkBinary(self: *Checker, index: ast.Index, binary: ast.Binary) Error!types.TypeRef {
         const lhs = try self.check(binary.left);
         const rhs = try self.check(binary.right);
+        return self.binaryType(index, binary.op, lhs, rhs);
+    }
+
+    /// The type of a binary operator on operands of these types. Records the
+    /// overload that it runs when that is a host's: one for `==` or `!=`, and
+    /// else one that the built-in rule rejects the operands for.
+    fn binaryType(self: *Checker, index: ast.Index, op: ast.BinaryOp, lhs: types.TypeRef, rhs: types.TypeRef) Error!types.TypeRef {
         const lhs_spec = self.env.types.spec(lhs);
         const rhs_spec = self.env.types.spec(rhs);
         const lhs_base = self.unwrapWrapperType(lhs) orelse lhs;
@@ -614,14 +641,13 @@ const Checker = struct {
         const lhs_base_spec = self.env.types.spec(lhs_base);
         const rhs_base_spec = self.env.types.spec(rhs_base);
 
-        return switch (binary.op) {
+        return switch (op) {
+            // CEL's own: no overload replaces them.
             .logical_or, .logical_and => if (self.isBoolish(lhs) and self.isBoolish(rhs))
                 self.env.types.builtins.bool_type
-            else if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved|
-                resolved
             else
                 Error.InvalidBinaryOperand,
-            .equal, .not_equal => if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved|
+            .equal, .not_equal => if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
                 resolved
             else
                 self.env.types.builtins.bool_type,
@@ -633,7 +659,7 @@ const Checker = struct {
                     break :blk self.env.types.builtins.bool_type;
                 }
                 if (lhs_base_spec == .type_param or rhs_base_spec == .type_param) break :blk self.env.types.builtins.bool_type;
-                if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved| break :blk resolved;
+                if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved| break :blk resolved;
                 break :blk Error.InvalidBinaryOperand;
             },
             .add => blk: {
@@ -655,11 +681,11 @@ const Checker = struct {
                 if (lhs_base == self.env.types.builtins.duration_type and rhs_base == self.env.types.builtins.timestamp_type) break :blk rhs_base;
                 if (lhs_base == self.env.types.builtins.duration_type and rhs_base == self.env.types.builtins.duration_type) break :blk lhs_base;
                 if (lhs_spec == .dyn or rhs_spec == .dyn or lhs_base_spec == .dyn or rhs_base_spec == .dyn) break :blk self.env.types.builtins.dyn_type;
-                if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved| break :blk resolved;
+                if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved| break :blk resolved;
                 break :blk Error.InvalidBinaryOperand;
             },
             .subtract, .multiply, .divide, .remainder => blk: {
-                if (binary.op == .subtract) {
+                if (op == .subtract) {
                     if (lhs_base == self.env.types.builtins.timestamp_type and rhs_base == self.env.types.builtins.timestamp_type) break :blk self.env.types.builtins.duration_type;
                     if (lhs_base == self.env.types.builtins.timestamp_type and rhs_base == self.env.types.builtins.duration_type) break :blk lhs_base;
                     if (lhs_base == self.env.types.builtins.duration_type and rhs_base == self.env.types.builtins.duration_type) break :blk lhs_base;
@@ -668,24 +694,26 @@ const Checker = struct {
                 if (try self.joinMatching(lhs_base, rhs_base, types.TypeProvider.isNumeric)) |joined| break :blk joined;
                 if (lhs_base_spec == .type_param or rhs_base_spec == .type_param) break :blk self.env.types.builtins.dyn_type;
                 if (lhs_spec == .dyn or rhs_spec == .dyn or lhs_base_spec == .dyn or rhs_base_spec == .dyn) break :blk self.env.types.builtins.dyn_type;
-                if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved| break :blk resolved;
+                if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved| break :blk resolved;
                 break :blk Error.InvalidBinaryOperand;
             },
             .in_set => switch (rhs_spec) {
-                .list => |elem_ty| if (lhs == elem_ty or lhs_base == (self.unwrapWrapperType(elem_ty) orelse elem_ty) or lhs_spec == .dyn or self.env.types.spec(elem_ty) == .dyn or self.env.types.spec(elem_ty) == .type_param)
+                .list => |elem_ty| if (lhs == elem_ty or lhs_base == (self.unwrapWrapperType(elem_ty) orelse elem_ty) or lhs_spec == .dyn or lhs_spec == .type_param or self.env.types.spec(elem_ty) == .dyn or self.env.types.spec(elem_ty) == .type_param)
                     self.env.types.builtins.bool_type
-                else if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved|
+                else if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
                     resolved
                 else
                     Error.InvalidBinaryOperand,
-                .map => |m| if (lhs == m.key or lhs_base == (self.unwrapWrapperType(m.key) orelse m.key) or lhs_spec == .dyn or self.env.types.spec(m.key) == .dyn or self.env.types.spec(m.key) == .type_param)
+                .map => |m| if (lhs == m.key or lhs_base == (self.unwrapWrapperType(m.key) orelse m.key) or lhs_spec == .dyn or lhs_spec == .type_param or self.env.types.spec(m.key) == .dyn or self.env.types.spec(m.key) == .type_param)
                     self.env.types.builtins.bool_type
-                else if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved|
+                else if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
                     resolved
                 else
                     Error.InvalidBinaryOperand,
                 .dyn => self.env.types.builtins.bool_type,
-                else => if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved|
+                // A value is no member of itself, whatever its type.
+                .type_param => if (lhs != rhs) self.env.types.builtins.bool_type else Error.InvalidBinaryOperand,
+                else => if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
                     resolved
                 else
                     Error.InvalidBinaryOperand,
@@ -862,7 +890,7 @@ const Checker = struct {
         var args = InlineList(types.TypeRef, 8).init(self.allocator);
         defer args.deinit();
         try self.checkArgs(call.args, &args);
-        return try self.resolveFunction(index, joined_name, call.name.absolute, false, args.items()) orelse Error.InvalidCall;
+        return try self.resolveFunction(index, joined_name, call.name.absolute, false, args.itemsMut()) orelse Error.InvalidCall;
     }
 
     /// A call of a strong enum's name converts its argument to the enum.
@@ -875,7 +903,7 @@ const Checker = struct {
         {
             return Error.InvalidCall;
         }
-        self.resolutions[@intFromEnum(index)] = .{ .enum_ctor = enum_ty };
+        self.resolutions[@backingInt(index)] = .{ .enum_ctor = enum_ty };
         return enum_ty;
     }
 
@@ -893,22 +921,24 @@ const Checker = struct {
         name: []const u8,
         absolute: bool,
         receiver_style: bool,
-        params: []const types.TypeRef,
+        params: []types.TypeRef,
     ) Error!?types.TypeRef {
         const static = if (receiver_style)
             try self.resolveStaticOverload(name, true, params)
         else
             try self.resolveStaticOverloadScoped(name, absolute, false, params);
         if (static) |resolved| {
-            self.resolutions[@intFromEnum(index)] = .{ .custom = .{
+            self.resolutions[@backingInt(index)] = .{ .custom = .{
                 .ref = resolved.ref,
                 .receiver_style = receiver_style,
             } };
             return resolved.result;
         }
+        // A matcher reads what each type is and binds none.
+        for (params) |*param| param.* = try self.boundType(param.*);
         // A receiver function has no container scope.
         if (try findDynamicFunction(self.env, self.allocator, name, absolute or receiver_style, receiver_style, params)) |resolved| {
-            self.resolutions[@intFromEnum(index)] = .{ .dynamic = .{
+            self.resolutions[@backingInt(index)] = .{ .dynamic = .{
                 .ref = resolved.ref,
                 .receiver_style = receiver_style,
             } };
@@ -943,6 +973,9 @@ const Checker = struct {
                 .args = call.args,
             };
             const field_name = self.ast.strings.get(call.name);
+            if (std.mem.eql(u8, field_name, "bind")) {
+                return self.checkBindMacro(index, synthetic);
+            }
             if (std.mem.eql(u8, field_name, "block")) {
                 return self.checkBlockMacro(index, synthetic);
             }
@@ -974,7 +1007,7 @@ const Checker = struct {
                 }
                 try self.checkArgs(call.args, &args);
                 args_checked = true;
-                if (try self.resolveFunction(index, qualified.text, qualified.absolute, false, args.items()[1..])) |result| {
+                if (try self.resolveFunction(index, qualified.text, qualified.absolute, false, args.itemsMut()[1..])) |result| {
                     return result;
                 }
             }
@@ -985,7 +1018,7 @@ const Checker = struct {
         args.itemsMut()[0] = target_ty;
 
         const field_name = self.ast.strings.get(call.name);
-        return try self.resolveFunction(index, field_name, false, true, args.items()) orelse Error.InvalidCall;
+        return try self.resolveFunction(index, field_name, false, true, args.itemsMut()) orelse Error.InvalidCall;
     }
 
     fn checkHasMacro(self: *Checker, index: ast.Index, call: ast.Call) Error!types.TypeRef {
@@ -1099,6 +1132,10 @@ const Checker = struct {
         return typing.joinTypes(Error, self, previous, current);
     }
 
+    pub fn boundType(self: *Checker, ty: types.TypeRef) Error!types.TypeRef {
+        return typing.boundType(Error, self, ty);
+    }
+
     pub fn newTypeVar(self: *Checker) Error!types.TypeRef {
         return typing.newTypeVar(Error, self);
     }
@@ -1123,67 +1160,8 @@ const Checker = struct {
         return typing.isValidMapKey(self, ref);
     }
 
-    pub fn lookupBinding(self: *Checker, name: BindingRef) ?types.TypeRef {
-        var i = self.local_bindings.items.len;
-        while (i > 0) {
-            i -= 1;
-            const binding = self.local_bindings.items[i];
-            if (bindingRefEql(binding.name, name)) return binding.ty;
-        }
-        return null;
-    }
-
     pub fn parseU32LiteralArg(self: *Checker, index: ast.Index) Error!u32 {
-        return switch (self.ast.node(index).data) {
-            .literal_int => |v| blk: {
-                if (v < 0 or v > std.math.maxInt(u32)) return Error.InvalidMacro;
-                break :blk @intCast(v);
-            },
-            else => Error.InvalidMacro,
-        };
-    }
-
-    pub fn extractBindingRef(self: *Checker, index: ast.Index) Error!?BindingRef {
-        if (self.extractSimpleIdent(index)) |id| return .{ .ident = id };
-        return self.extractIterVarBinding(index);
-    }
-
-    fn extractIterVarBinding(self: *Checker, index: ast.Index) Error!?BindingRef {
-        return switch (self.ast.node(index).data) {
-            .call => |call| blk: {
-                if (call.name.absolute or call.args.len != 2) break :blk null;
-                var joined_storage: std.ArrayListUnmanaged(u8) = .empty;
-                defer joined_storage.deinit(self.allocator);
-                var joined_small: [256]u8 = undefined;
-                const joined = try self.joinNameRefInto(call.name, &joined_storage, joined_small[0..]);
-                if (!std.mem.eql(u8, joined, "cel.iterVar")) break :blk null;
-                break :blk self.extractIterVarBindingFromCall(call);
-            },
-            .receiver_call => |call| blk: {
-                if (!self.receiverTargetIsNamespace(call.target, "cel")) break :blk null;
-                if (!std.mem.eql(u8, self.ast.strings.get(call.name), "iterVar")) break :blk null;
-                break :blk self.extractIterVarBindingFromArgs(call.args);
-            },
-            else => null,
-        };
-    }
-
-    pub fn extractIterVarBindingFromCall(self: *Checker, call: ast.Call) ?BindingRef {
-        return self.extractIterVarBindingFromArgs(call.args);
-    }
-
-    fn extractIterVarBindingFromArgs(self: *Checker, args: ast.Range) ?BindingRef {
-        if (args.len != 2) return null;
-        const depth = self.parseU32LiteralArg(self.ast.expr_ranges.items[args.start]) catch return null;
-        const slot = self.parseU32LiteralArg(self.ast.expr_ranges.items[args.start + 1]) catch return null;
-        return .{ .iter_var = .{
-            .depth = depth,
-            .slot = slot,
-        } };
-    }
-
-    pub fn extractSimpleIdent(self: *Checker, index: ast.Index) ?strings.StringTable.Id {
-        return resolve.extractSimpleIdent(self, index);
+        return scope_mod.u32Literal(self.ast, index) orelse Error.InvalidMacro;
     }
 
     fn nameRefText(self: *Checker, name_ref: ast.NameRef) ?[]const u8 {
@@ -1731,10 +1709,10 @@ test "checker checks each node of nested has and receiver calls once" {
         const source = try repeated(trigger[0], trigger[1], trigger[2], 100);
         defer std.testing.allocator.free(source);
 
-        const start = nanoseconds();
+        const start = cpu_time.threadNanoseconds();
         var program = try compile(std.testing.allocator, &environment, source);
         defer program.deinit();
-        try std.testing.expect(nanoseconds() - start < std.time.ns_per_s);
+        try std.testing.expect(cpu_time.threadNanoseconds() - start < std.time.ns_per_s);
     }
 }
 
@@ -1858,13 +1836,6 @@ test "compile returns OutOfMemory for each failed allocation" {
     }
 }
 
-/// The CPU time of this thread, which a loaded host does not stretch.
-fn nanoseconds() u64 {
-    var ts: std.c.timespec = undefined;
-    std.debug.assert(std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts) == 0);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
-}
-
 /// The fastest of three compiles of a list of `elements` empty lists.
 fn emptyListsCompileTime(environment: *env.Env, elements: usize) !u64 {
     var source: std.ArrayListUnmanaged(u8) = .empty;
@@ -1875,9 +1846,9 @@ fn emptyListsCompileTime(environment: *env.Env, elements: usize) !u64 {
 
     var fastest: u64 = std.math.maxInt(u64);
     for (0..3) |_| {
-        const start = nanoseconds();
+        const start = cpu_time.threadNanoseconds();
         var program = try compile(std.testing.allocator, environment, source.items);
-        fastest = @min(fastest, nanoseconds() - start);
+        fastest = @min(fastest, cpu_time.threadNanoseconds() - start);
         program.deinit();
     }
     return fastest;
@@ -2009,10 +1980,10 @@ test "compile widens a type that would nest too deep to dyn" {
     try appendDeepeningChain(&source, "[1]", 190, 240);
     try source.appendSlice(std.testing.allocator, " : ");
     try appendDeepeningChain(&source, "[1u]", 190, 240);
-    const start = nanoseconds();
+    const start = cpu_time.threadNanoseconds();
     var program = try compile(std.testing.allocator, &environment, source.items);
     defer program.deinit();
-    try std.testing.expect(nanoseconds() - start < 20 * std.time.ns_per_s);
+    try std.testing.expect(cpu_time.threadNanoseconds() - start < 20 * std.time.ns_per_s);
     const name = try program.outputType(std.testing.allocator);
     defer std.testing.allocator.free(name);
     try std.testing.expect(name.len <= types.max_derived_type_depth * "list()".len);
@@ -2037,10 +2008,10 @@ test "checker joins deep types in time linear in their depth" {
     for (0..200) |_| try source.appendSlice(std.testing.allocator, "[t, u] == [] || ");
     try source.appendSlice(std.testing.allocator, "true))");
 
-    const start = nanoseconds();
+    const start = cpu_time.threadNanoseconds();
     var program = try compile(std.testing.allocator, &environment, source.items);
     defer program.deinit();
-    try std.testing.expect(nanoseconds() - start < std.time.ns_per_s);
+    try std.testing.expect(cpu_time.threadNanoseconds() - start < std.time.ns_per_s);
 }
 
 /// `pair(x)` has the type `pair(T, T)` for the type `T` of `x`.
@@ -2076,10 +2047,10 @@ test "compile widens a type that doubles at each level" {
     for (0..levels) |_| try source.append(std.testing.allocator, ')');
 
     for ([_][]const u8{ maps, source.items }) |text| {
-        const start = nanoseconds();
+        const start = cpu_time.threadNanoseconds();
         var program = try compile(std.testing.allocator, &environment, text);
         defer program.deinit();
-        try std.testing.expect(nanoseconds() - start < std.time.ns_per_s);
+        try std.testing.expect(cpu_time.threadNanoseconds() - start < std.time.ns_per_s);
         const name = try program.outputType(std.testing.allocator);
         defer std.testing.allocator.free(name);
         try std.testing.expect(name.len <= types.max_derived_type_size * "optional_type".len);

@@ -620,10 +620,11 @@ fn evalGreatestLeast(
     };
 
     var best = items[0];
-    if (!isNumericValue(best)) return value.RuntimeError.TypeMismatch;
+    if (!best.isNumeric()) return value.RuntimeError.TypeMismatch;
     for (items[1..]) |arg| {
-        if (!isNumericValue(arg)) return value.RuntimeError.TypeMismatch;
-        const cmp = compareNumbers(arg, best);
+        if (!arg.isNumeric()) return value.RuntimeError.TypeMismatch;
+        // A NaN has no order, so the best so far stays.
+        const cmp = value.Value.orderNumbers(arg, best) orelse continue;
         if ((mode == .greatest and cmp == .gt) or (mode == .least and cmp == .lt)) {
             best = arg;
         }
@@ -879,8 +880,8 @@ fn appendStringifiedValue(
     arg: value.Value,
 ) cel_env.EvalError!void {
     switch (arg) {
-        .int => try appendFormat(out, allocator,"{d}", .{arg.int}),
-        .uint => try appendFormat(out, allocator,"{d}", .{arg.uint}),
+        .int => try appendFormat(out, allocator, "{d}", .{arg.int}),
+        .uint => try appendFormat(out, allocator, "{d}", .{arg.uint}),
         .double => {
             if (std.math.isNan(arg.double)) {
                 try out.appendSlice(allocator, "NaN");
@@ -889,7 +890,7 @@ fn appendStringifiedValue(
             } else if (std.math.isNegativeInf(arg.double)) {
                 try out.appendSlice(allocator, "-Infinity");
             } else {
-                try appendFormat(out, allocator,"{d}", .{arg.double});
+                try appendFormat(out, allocator, "{d}", .{arg.double});
             }
         },
         .bool => try out.appendSlice(allocator, if (arg.bool) "true" else "false"),
@@ -908,7 +909,7 @@ fn appendStringifiedValue(
             defer allocator.free(text);
             try out.appendSlice(allocator, text);
         },
-        .enum_value => try appendFormat(out, allocator,"{d}", .{arg.enum_value.value}),
+        .enum_value => try appendFormat(out, allocator, "{d}", .{arg.enum_value.value}),
         .host => return value.RuntimeError.TypeMismatch,
         .null => try out.appendSlice(allocator, "null"),
         .unknown => return value.RuntimeError.TypeMismatch,
@@ -958,8 +959,8 @@ fn appendDecimalValue(
     arg: value.Value,
 ) cel_env.EvalError!void {
     switch (arg) {
-        .int => try appendFormat(out, allocator,"{d}", .{arg.int}),
-        .uint => try appendFormat(out, allocator,"{d}", .{arg.uint}),
+        .int => try appendFormat(out, allocator, "{d}", .{arg.int}),
+        .uint => try appendFormat(out, allocator, "{d}", .{arg.uint}),
         .double => {
             if (std.math.isNan(arg.double)) {
                 try out.appendSlice(allocator, "NaN");
@@ -981,8 +982,8 @@ fn appendBinaryValue(
     arg: value.Value,
 ) cel_env.EvalError!void {
     switch (arg) {
-        .int => try appendFormat(out, allocator,"{b}", .{arg.int}),
-        .uint => try appendFormat(out, allocator,"{b}", .{arg.uint}),
+        .int => try appendFormat(out, allocator, "{b}", .{arg.int}),
+        .uint => try appendFormat(out, allocator, "{b}", .{arg.uint}),
         .bool => try out.appendSlice(allocator, if (arg.bool) "1" else "0"),
         else => return value.RuntimeError.TypeMismatch,
     }
@@ -994,8 +995,8 @@ fn appendOctalValue(
     arg: value.Value,
 ) cel_env.EvalError!void {
     switch (arg) {
-        .int => try appendFormat(out, allocator,"{o}", .{arg.int}),
-        .uint => try appendFormat(out, allocator,"{o}", .{arg.uint}),
+        .int => try appendFormat(out, allocator, "{o}", .{arg.int}),
+        .uint => try appendFormat(out, allocator, "{o}", .{arg.uint}),
         else => return value.RuntimeError.TypeMismatch,
     }
 }
@@ -1008,13 +1009,13 @@ fn appendHexValue(
 ) cel_env.EvalError!void {
     switch (arg) {
         .int => if (uppercase)
-            try appendFormat(out, allocator,"{X}", .{arg.int})
+            try appendFormat(out, allocator, "{X}", .{arg.int})
         else
-            try appendFormat(out, allocator,"{x}", .{arg.int}),
+            try appendFormat(out, allocator, "{x}", .{arg.int}),
         .uint => if (uppercase)
-            try appendFormat(out, allocator,"{X}", .{arg.uint})
+            try appendFormat(out, allocator, "{X}", .{arg.uint})
         else
-            try appendFormat(out, allocator,"{x}", .{arg.uint}),
+            try appendFormat(out, allocator, "{x}", .{arg.uint}),
         .string => try appendHexBytes(allocator, out, uppercase, arg.string),
         .bytes => try appendHexBytes(allocator, out, uppercase, arg.bytes),
         else => return value.RuntimeError.TypeMismatch,
@@ -1153,43 +1154,6 @@ fn isTrimSpace(cp: u21) bool {
         0x0009...0x000d, 0x0020, 0x0085, 0x00a0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => true,
         else => false,
     };
-}
-
-fn isNumericValue(v: value.Value) bool {
-    return switch (v) {
-        .int, .uint, .double => true,
-        else => false,
-    };
-}
-
-fn compareNumbers(lhs: value.Value, rhs: value.Value) std.math.Order {
-    return switch (lhs) {
-        .int => |left| switch (rhs) {
-            .int => std.math.order(left, rhs.int),
-            .uint => if (left < 0) .lt else std.math.order(@as(u64, @intCast(left)), rhs.uint),
-            .double => orderFloat(@as(f64, @floatFromInt(left)), rhs.double),
-            else => unreachable,
-        },
-        .uint => |left| switch (rhs) {
-            .int => if (rhs.int < 0) .gt else std.math.order(left, @as(u64, @intCast(rhs.int))),
-            .uint => std.math.order(left, rhs.uint),
-            .double => orderFloat(@as(f64, @floatFromInt(left)), rhs.double),
-            else => unreachable,
-        },
-        .double => |left| switch (rhs) {
-            .int => orderFloat(left, @as(f64, @floatFromInt(rhs.int))),
-            .uint => orderFloat(left, @as(f64, @floatFromInt(rhs.uint))),
-            .double => orderFloat(left, rhs.double),
-            else => unreachable,
-        },
-        else => unreachable,
-    };
-}
-
-fn orderFloat(lhs: f64, rhs: f64) std.math.Order {
-    if (lhs < rhs) return .lt;
-    if (lhs > rhs) return .gt;
-    return .eq;
 }
 
 test "string and math extension libraries install and run" {

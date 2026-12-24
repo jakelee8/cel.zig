@@ -393,5 +393,5 @@ test "isBase64 routes through caller's allocator and matches std.base64" {
     try std.testing.expect(!try isBase64(alloc, "ab~d")); // out-of-alphabet char
     try std.testing.expect(!try isBase64(alloc, "ab cd")); // whitespace
     try std.testing.expect(!try isBase64(alloc, "%")); // matches the existing
-                                                   // validateFormat case
+    // validateFormat case
 }

@@ -25,10 +25,10 @@ fn installListLibrary(environment: *cel_env.Env) !void {
     _ = try environment.addDynamicFunction("reverse", true, matchReverse, evalReverse);
     _ = try environment.addDynamicFunction("first", true, matchFirstLast, evalFirst);
     _ = try environment.addDynamicFunction("last", true, matchFirstLast, evalLast);
-    _ = try environment.addDynamicFunction("isSorted", true, matchListComparableUnary, evalListIsSorted);
+    _ = try environment.addDynamicFunction("isSorted", true, matchIsSorted, evalListIsSorted);
     _ = try environment.addDynamicFunction("sum", true, matchListSumUnary, evalListSum);
-    _ = try environment.addDynamicFunction("min", true, matchListComparableUnary, evalListMin);
-    _ = try environment.addDynamicFunction("max", true, matchListComparableUnary, evalListMax);
+    _ = try environment.addDynamicFunction("min", true, matchComparableElement, evalListMin);
+    _ = try environment.addDynamicFunction("max", true, matchComparableElement, evalListMax);
     _ = try environment.addDynamicFunction("indexOf", true, matchListIndexOf, evalListIndexOf);
     _ = try environment.addDynamicFunction("lastIndexOf", true, matchListIndexOf, evalListLastIndexOf);
     _ = try environment.addDynamicFunction("lists.setAtIndex", false, matchListSetAtIndex, evalListSetAtIndex);
@@ -46,15 +46,24 @@ fn matchSort(environment: *const cel_env.Env, params: []const types.TypeRef) ?ty
     if (params.len != 1) return null;
     const t = environment.types.builtins;
     return switch (environment.types.spec(params[0])) {
-        .list => |elem_ty| if (environment.types.isSimpleComparable(elem_ty) or
-            environment.types.spec(elem_ty) == .dyn or
-            environment.types.spec(elem_ty) == .type_param)
-            params[0]
-        else
-            null,
+        .list => |elem_ty| if (elementsHaveOrder(environment, elem_ty)) params[0] else null,
         .dyn => t.dyn_type,
         else => null,
     };
+}
+
+/// A type parameter is the element type of `[]`.
+fn elementsHaveOrder(environment: *const cel_env.Env, elem_ty: types.TypeRef) bool {
+    return environment.types.isSimpleComparable(elem_ty) or switch (environment.types.spec(elem_ty)) {
+        .dyn, .type_param => true,
+        else => false,
+    };
+}
+
+/// The result type of a function that returns an element of its list: dyn for
+/// `[]`, which has no element type.
+fn elementResult(environment: *const cel_env.Env, elem_ty: types.TypeRef) types.TypeRef {
+    return if (environment.types.spec(elem_ty) == .type_param) environment.types.builtins.dyn_type else elem_ty;
 }
 
 fn matchFlatten(environment: *const cel_env.Env, params: []const types.TypeRef) ?types.TypeRef {
@@ -81,27 +90,30 @@ fn matchFirstLast(environment: *const cel_env.Env, params: []const types.TypeRef
     };
 }
 
-fn matchListComparableUnary(environment: *const cel_env.Env, params: []const types.TypeRef) ?types.TypeRef {
+/// The result type of `min` and `max`: the element of the one list parameter
+/// when its elements have an order, and dyn for a dyn parameter.
+fn matchComparableElement(environment: *const cel_env.Env, params: []const types.TypeRef) ?types.TypeRef {
     if (params.len != 1) return null;
     const t = environment.types.builtins;
     return switch (environment.types.spec(params[0])) {
-        .list => |elem_ty| if (environment.types.isSimpleComparable(elem_ty) or environment.types.spec(elem_ty) == .dyn)
-            params[0]
-        else
-            null,
+        .list => |elem_ty| if (elementsHaveOrder(environment, elem_ty)) elementResult(environment, elem_ty) else null,
         .dyn => t.dyn_type,
         else => null,
     };
+}
+
+fn matchIsSorted(environment: *const cel_env.Env, params: []const types.TypeRef) ?types.TypeRef {
+    return if (matchComparableElement(environment, params) != null) environment.types.builtins.bool_type else null;
 }
 
 fn matchListSumUnary(environment: *const cel_env.Env, params: []const types.TypeRef) ?types.TypeRef {
     if (params.len != 1) return null;
     const t = environment.types.builtins;
     return switch (environment.types.spec(params[0])) {
-        .list => |elem_ty| if (environment.types.isNumeric(elem_ty) or environment.types.isDurationType(elem_ty) or environment.types.spec(elem_ty) == .dyn)
-            elem_ty
-        else
-            null,
+        .list => |elem_ty| switch (environment.types.spec(elem_ty)) {
+            .int, .uint, .double, .dyn, .type_param => elementResult(environment, elem_ty),
+            else => if (environment.types.isDurationType(elem_ty)) elem_ty else null,
+        },
         .dyn => t.dyn_type,
         else => null,
     };
@@ -111,7 +123,8 @@ fn matchListIndexOf(environment: *const cel_env.Env, params: []const types.TypeR
     if (params.len != 2) return null;
     const t = environment.types.builtins;
     return switch (environment.types.spec(params[0])) {
-        .list => |elem_ty| if (elem_ty == params[1] or environment.types.spec(elem_ty) == .dyn or environment.types.spec(params[1]) == .dyn)
+        .list => |elem_ty| if (elem_ty == params[1] or environment.types.spec(elem_ty) == .dyn or
+            environment.types.spec(elem_ty) == .type_param or environment.types.spec(params[1]) == .dyn)
             t.int_type
         else
             null,
@@ -382,7 +395,7 @@ fn evalListLastIndexOf(allocator: std.mem.Allocator, args: []const value.Value) 
     var i = args[0].list.items.len;
     while (i > 0) {
         i -= 1;
-        if (try value.Value.equal(.rounded, allocator, args[0].list.items[i], args[1])) return .{ .int = @intCast(i) };
+        if (try value.Value.equal(allocator, args[0].list.items[i], args[1])) return .{ .int = @intCast(i) };
     }
     return .{ .int = -1 };
 }
@@ -440,25 +453,10 @@ fn evalListRemoveAtIndex(allocator: std.mem.Allocator, args: []const value.Value
     return out;
 }
 
+/// The order for isSorted, min and max.
 fn compareOrderedValues(lhs: value.Value, rhs: value.Value) value.RuntimeError!std.math.Order {
-    if (isNumericValue(lhs) and isNumericValue(rhs)) return compareNumericValues(lhs, rhs);
-    if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs)) return value.RuntimeError.TypeMismatch;
-    return switch (lhs) {
-        .bool => std.math.order(@intFromBool(lhs.bool), @intFromBool(rhs.bool)),
-        .string => std.mem.order(u8, lhs.string, rhs.string),
-        .bytes => std.mem.order(u8, lhs.bytes, rhs.bytes),
-        .timestamp => blk: {
-            const sec_order = std.math.order(lhs.timestamp.seconds, rhs.timestamp.seconds);
-            if (sec_order != .eq) break :blk sec_order;
-            break :blk std.math.order(lhs.timestamp.nanos, rhs.timestamp.nanos);
-        },
-        .duration => blk: {
-            const sec_order = std.math.order(lhs.duration.seconds, rhs.duration.seconds);
-            if (sec_order != .eq) break :blk sec_order;
-            break :blk std.math.order(lhs.duration.nanos, rhs.duration.nanos);
-        },
-        else => value.RuntimeError.TypeMismatch,
-    };
+    // NaN has no order, so it is an error here and not false.
+    return try value.Value.order(lhs, rhs) orelse value.RuntimeError.TypeMismatch;
 }
 
 fn addSummableValues(lhs: value.Value, rhs: value.Value) value.RuntimeError!value.Value {
@@ -468,42 +466,6 @@ fn addSummableValues(lhs: value.Value, rhs: value.Value) value.RuntimeError!valu
         .uint => .{ .uint = std.math.add(u64, lhs.uint, rhs.uint) catch return value.RuntimeError.Overflow },
         .double => .{ .double = lhs.double + rhs.double },
         .duration => .{ .duration = cel_time.addDurations(lhs.duration, rhs.duration) catch return value.RuntimeError.Overflow },
-        else => value.RuntimeError.TypeMismatch,
-    };
-}
-
-fn isNumericValue(v: value.Value) bool {
-    return switch (v) {
-        .int, .uint, .double => true,
-        else => false,
-    };
-}
-
-fn compareNumericValues(lhs: value.Value, rhs: value.Value) value.RuntimeError!std.math.Order {
-    // NaN has no ordering; surface as TypeMismatch so callers (sort/min/max)
-    // turn it into a CEL runtime error rather than tripping std.math.order's
-    // unreachable.
-    if (lhs == .double and std.math.isNan(lhs.double)) return value.RuntimeError.TypeMismatch;
-    if (rhs == .double and std.math.isNan(rhs.double)) return value.RuntimeError.TypeMismatch;
-    return switch (lhs) {
-        .int => |left| switch (rhs) {
-            .int => std.math.order(left, rhs.int),
-            .uint => if (left < 0) .lt else std.math.order(@as(u64, @intCast(left)), rhs.uint),
-            .double => std.math.order(@as(f64, @floatFromInt(left)), rhs.double),
-            else => value.RuntimeError.TypeMismatch,
-        },
-        .uint => |left| switch (rhs) {
-            .int => if (rhs.int < 0) .gt else std.math.order(left, @as(u64, @intCast(rhs.int))),
-            .uint => std.math.order(left, rhs.uint),
-            .double => std.math.order(@as(f64, @floatFromInt(left)), rhs.double),
-            else => value.RuntimeError.TypeMismatch,
-        },
-        .double => |left| switch (rhs) {
-            .int => std.math.order(left, @as(f64, @floatFromInt(rhs.int))),
-            .uint => std.math.order(left, @as(f64, @floatFromInt(rhs.uint))),
-            .double => std.math.order(left, rhs.double),
-            else => value.RuntimeError.TypeMismatch,
-        },
         else => value.RuntimeError.TypeMismatch,
     };
 }
@@ -824,6 +786,38 @@ test "list.reverse reverses list" {
             try std.testing.expectEqual(exp, result.list.items[i].int);
         }
     }
+}
+
+test "isSorted is a bool, and min and max are an element" {
+    try @import("../util/eval_check.zig").expectAllTrue(list_library, &.{
+        "![2, 1].isSorted()",
+        "[1, 3].min() + 1 == 2",
+        "[1.5, 3.0].max() * 2.0 == 6.0",
+    });
+}
+
+test "each list function takes the empty literal" {
+    try @import("../util/eval_check.zig").expectAllTrue(list_library, &.{
+        "[].isSorted()",
+        "[].sort().isSorted()",
+        "[].sum() == 0",
+        "[].sum() + 1 == 1",
+        "[].indexOf(1) == -1",
+        "[].lastIndexOf('a') == -1",
+        "true || [].min() + 1 == 0",
+        "true || [].max() == 'a'",
+    });
+}
+
+test "list functions compare numbers for equality as == does" {
+    // 2^53 + 1 rounds to the double 2^53.
+    try @import("../util/eval_check.zig").expectAllTrue(list_library, &.{
+        "dyn(9007199254740993) != 9007199254740992.0",
+        "!(dyn(9007199254740993) in [9007199254740992.0])",
+        "[dyn(9007199254740992.0)].indexOf(9007199254740993) == -1",
+        "[dyn(9007199254740992.0)].lastIndexOf(9007199254740993) == -1",
+        "[dyn(9007199254740992.0), 9007199254740993].distinct().size() == 2",
+    });
 }
 
 test "list ext covers sortedness aggregates and search" {

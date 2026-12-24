@@ -315,8 +315,6 @@ pub fn subDurationFromTimestamp(ts: Timestamp, duration: Duration) Error!Timesta
 pub fn diffTimestamps(lhs: Timestamp, rhs: Timestamp) Error!Duration {
     const seconds = std.math.sub(i64, lhs.seconds, rhs.seconds) catch return Error.Overflow;
     const nanos = @as(i64, lhs.nanos) - @as(i64, rhs.nanos);
-    const total_nanos = std.math.add(i128, @as(i128, seconds) * nanos_per_second, nanos) catch return Error.Overflow;
-    _ = std.math.cast(i64, total_nanos) orelse return Error.Overflow;
     return Duration.fromComponents(seconds, nanos) catch |err| switch (err) {
         Error.InvalidDuration => Error.Overflow,
         else => err,
@@ -631,18 +629,13 @@ fn normalizeTimestampComponents(seconds: i64, nanos: i64) Error!struct {
     };
 }
 
-fn isValidDuration(seconds: i64, nanos: i64) bool {
+/// Whether the two fields are a duration as they stand. The bounds of the
+/// seconds include the nanos: the longest duration is the maximum of both.
+pub fn isValidDuration(seconds: i64, nanos: i64) bool {
     if (nanos <= -nanos_per_second or nanos >= nanos_per_second) return false;
     if (seconds > 0 and nanos < 0) return false;
     if (seconds < 0 and nanos > 0) return false;
-
-    const abs_seconds: u64 = if (seconds < 0)
-        @intCast(-(@as(i128, seconds)))
-    else
-        @intCast(seconds);
-    if (abs_seconds > max_duration_seconds) return false;
-    if (abs_seconds == max_duration_seconds and nanos != 0) return false;
-    return true;
+    return seconds >= -max_duration_seconds and seconds <= max_duration_seconds;
 }
 
 const CivilDate = struct {
@@ -740,6 +733,23 @@ test "duration parsing and formatting work with full range semantics" {
     try std.testing.expectEqualStrings("60.001s", text);
 
     try std.testing.expectError(Error.InvalidDuration, parseDuration("320000000000s"));
+}
+
+test "duration bounds include the nanos, and hold the difference of any two timestamps" {
+    for ([_][]const u8{ "315576000000.999999999s", "-315576000000.999999999s" }) |text| {
+        const duration = try parseDuration(text);
+        const formatted = try formatDuration(std.testing.allocator, duration);
+        defer std.testing.allocator.free(formatted);
+        try std.testing.expectEqualStrings(text, formatted);
+    }
+    for ([_][]const u8{ "315576000001s", "-315576000001s" }) |text| {
+        try std.testing.expectError(Error.InvalidDuration, parseDuration(text));
+    }
+    const first = try parseTimestamp("0001-01-01T00:00:00Z");
+    const last = try parseTimestamp("9999-12-31T23:59:59.999999999Z");
+    const span = timestamp_max_seconds - timestamp_min_seconds;
+    try std.testing.expectEqual(Duration{ .seconds = span, .nanos = 999_999_999 }, try diffTimestamps(last, first));
+    try std.testing.expectEqual(Duration{ .seconds = -span, .nanos = -999_999_999 }, try diffTimestamps(first, last));
 }
 
 test "timestamp parsing and accessors work in utc and fixed offsets" {
@@ -874,7 +884,7 @@ test "timestamp parsing rejects invalid inputs" {
         "2023-01-01T24:00:00Z", // hour 24
         "2023-01-01T00:60:00Z", // minute 60
         "2023-01-01T00:00:60Z", // second 60
-        "2023-01-01T00:00:00",  // missing timezone
+        "2023-01-01T00:00:00", // missing timezone
         "2023-01-01t00:00:00Z", // lowercase 't' separator (cel-go strict)
         "2023-01-01T00:00:00z", // lowercase 'z' suffix
         "2023-01-01T00:00:0005:30", // unsigned offset, missing separator and sign

@@ -64,7 +64,7 @@ pub const TraceCollector = struct {
     fn afterEval(ctx: *anyopaque, node_index: ast.Index, result: value.Value) void {
         const self: *TraceCollector = @ptrCast(@alignCast(ctx));
         self.entries.append(self.allocator, .{
-            .node_index = @intFromEnum(node_index),
+            .node_index = @backingInt(node_index),
             .result_tag = std.meta.activeTag(result),
         }) catch {};
     }

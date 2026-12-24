@@ -90,10 +90,21 @@ pub fn comprehensionDepthValidatorWithLimit(
 
 fn isComprehensionMacro(macro: MacroCall) bool {
     return switch (macro) {
-        .all, .exists, .exists_one, .filter, .map, .map_filter, .sort_by,
-        .transform_list, .transform_list_filter, .transform_map,
-        .transform_map_filter, .transform_map_entry, .transform_map_entry_filter,
-        .opt_map, .opt_flat_map,
+        .all,
+        .exists,
+        .exists_one,
+        .filter,
+        .map,
+        .map_filter,
+        .sort_by,
+        .transform_list,
+        .transform_list_filter,
+        .transform_map,
+        .transform_map_filter,
+        .transform_map_entry,
+        .transform_map_entry_filter,
+        .opt_map,
+        .opt_flat_map,
         => true,
         .has, .bind, .block => false,
     };
@@ -107,7 +118,7 @@ fn walkComprehensionDepth(
     current_depth: u32,
     max_depth: u32,
 ) anyerror!void {
-    const idx = @intFromEnum(index);
+    const idx = @backingInt(index);
     const node = program.ast.node(index);
 
     // Check if this node is a comprehension macro.
@@ -184,8 +195,14 @@ fn walkComprehensionDepth(
             }
         },
         // Leaf nodes — no children.
-        .ident, .literal_int, .literal_uint, .literal_double,
-        .literal_string, .literal_bytes, .literal_bool, .literal_null,
+        .ident,
+        .literal_int,
+        .literal_uint,
+        .literal_double,
+        .literal_string,
+        .literal_bytes,
+        .literal_bool,
+        .literal_null,
         => {},
     }
 }

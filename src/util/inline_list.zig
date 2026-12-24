@@ -80,10 +80,10 @@ pub fn InlineList(comptime T: type, comptime inline_capacity: usize) type {
 test "inline list append and spill behavior" {
     // Cases: (capacity, values_to_add, expect_dynamic)
     const cases = .{
-        .{ 4, &[_]u32{ 10, 20, 30 }, false },       // within capacity
-        .{ 2, &[_]u32{ 1, 2 }, false },              // exactly at capacity
-        .{ 2, &[_]u32{ 1, 2, 3 }, true },            // spills
-        .{ 1, &[_]u32{ 1, 2, 3, 4, 5 }, true },     // spills with many
+        .{ 4, &[_]u32{ 10, 20, 30 }, false }, // within capacity
+        .{ 2, &[_]u32{ 1, 2 }, false }, // exactly at capacity
+        .{ 2, &[_]u32{ 1, 2, 3 }, true }, // spills
+        .{ 1, &[_]u32{ 1, 2, 3, 4, 5 }, true }, // spills with many
     };
     inline for (cases) |case| {
         var list = InlineList(u32, case[0]).init(std.testing.allocator);

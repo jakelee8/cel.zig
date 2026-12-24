@@ -565,10 +565,11 @@ test "lex operators and punctuation" {
     defer toks.deinit(std.testing.allocator);
 
     const expected = [_]token.Tag{
-        .logical_and, .logical_or, .equal_equal, .bang_equal, .less_equal,
-        .greater_equal, .less, .greater, .plus, .minus, .star, .slash,
-        .percent, .bang, .question, .colon, .comma, .dot, .l_paren,
-        .r_paren, .l_bracket, .r_bracket, .l_brace, .r_brace, .eof,
+        .logical_and,   .logical_or, .equal_equal, .bang_equal, .less_equal,
+        .greater_equal, .less,       .greater,     .plus,       .minus,
+        .star,          .slash,      .percent,     .bang,       .question,
+        .colon,         .comma,      .dot,         .l_paren,    .r_paren,
+        .l_bracket,     .r_bracket,  .l_brace,     .r_brace,    .eof,
     };
     try std.testing.expectEqual(expected.len, toks.items.len);
     for (expected, toks.items) |want, got| {

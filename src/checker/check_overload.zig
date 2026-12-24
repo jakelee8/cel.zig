@@ -114,13 +114,13 @@ pub fn instantiateType(comptime ErrorType: type, self: anytype, ty: types.TypeRe
 
 pub fn resolveUnaryOperator(self: anytype, index: ast.Index, op: ast.UnaryOp, operand: types.TypeRef) ?types.TypeRef {
     const overload_ref = self.env.findOverload(env.unaryOperatorName(op), false, &.{operand}) orelse return null;
-    self.operator_resolutions[@intFromEnum(index)] = overload_ref;
+    self.operator_resolutions[@backingInt(index)] = overload_ref;
     return self.env.overloadAt(overload_ref).result;
 }
 
 pub fn resolveBinaryOperator(self: anytype, index: ast.Index, op: ast.BinaryOp, lhs: types.TypeRef, rhs: types.TypeRef) ?types.TypeRef {
     const overload_ref = self.env.findOverload(env.binaryOperatorName(op), false, &.{ lhs, rhs }) orelse return null;
-    self.operator_resolutions[@intFromEnum(index)] = overload_ref;
+    self.operator_resolutions[@backingInt(index)] = overload_ref;
     return self.env.overloadAt(overload_ref).result;
 }
 
@@ -311,5 +311,20 @@ test "stdlib overloads resolve for standard operations" {
         var program = try checker.compile(std.testing.allocator, &environment, case.expr);
         defer program.deinit();
         try std.testing.expectEqual(case.expected, program.result_type);
+    }
+}
+
+test "a host cannot declare && or ||" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+
+    for ([_]ast.BinaryOp{ .logical_and, .logical_or }) |op| {
+        try std.testing.expectError(error.InvalidOperator, environment.addBinaryOperator(op, b.int_type, b.int_type, b.bool_type, dummyImpl));
+        // A function under the operator's name is not taken for the operator.
+        _ = try environment.addFunction(env.binaryOperatorName(op), false, &.{ b.int_type, b.int_type }, b.bool_type, dummyImpl);
+    }
+    for ([_][]const u8{ "1 && 2", "1 || 2" }) |source| {
+        try std.testing.expectError(error.InvalidBinaryOperand, checker.compile(std.testing.allocator, &environment, source));
     }
 }
