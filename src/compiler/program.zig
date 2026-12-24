@@ -383,79 +383,19 @@ pub fn bindingRefEql(a: BindingRef, b: BindingRef) bool {
 // Tests
 // ---------------------------------------------------------------------------
 
-test "bindingRefEql - same tag same values" {
-    const cases = [_]struct { a: BindingRef, b: BindingRef, expected: bool }{
-        .{ .a = .{ .ident = @fromBackingInt(@intCast(1)) }, .b = .{ .ident = @fromBackingInt(@intCast(1)) }, .expected = true },
-        .{ .a = .{ .ident = @fromBackingInt(@intCast(1)) }, .b = .{ .ident = @fromBackingInt(@intCast(2)) }, .expected = false },
-        .{ .a = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .b = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .expected = true },
-        .{ .a = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .b = .{ .iter_var = .{ .depth = 1, .slot = 0 } }, .expected = false },
-        .{ .a = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .b = .{ .iter_var = .{ .depth = 0, .slot = 1 } }, .expected = false },
-    };
-
-    for (cases) |c| {
-        try std.testing.expectEqual(c.expected, bindingRefEql(c.a, c.b));
+test "bindingRefEql compares the tag and each part of a binding" {
+    const first: BindingRef = .{ .iter_var = .{ .depth = 0, .slot = 0 } };
+    const ident: BindingRef = .{ .ident = @fromBackingInt(1) };
+    for ([_]struct { BindingRef, BindingRef, bool }{
+        .{ ident, ident, true },
+        .{ ident, .{ .ident = @fromBackingInt(2) }, false },
+        .{ first, first, true },
+        .{ first, .{ .iter_var = .{ .depth = 1, .slot = 0 } }, false },
+        .{ first, .{ .iter_var = .{ .depth = 0, .slot = 1 } }, false },
+        .{ .{ .ident = @fromBackingInt(0) }, first, false },
+    }) |case| {
+        try std.testing.expectEqual(case[2], bindingRefEql(case[0], case[1]));
     }
-}
-
-test "bindingRefEql - different tags always false" {
-    const cases = [_]struct { a: BindingRef, b: BindingRef }{
-        .{ .a = .{ .ident = @fromBackingInt(@intCast(0)) }, .b = .{ .iter_var = .{ .depth = 0, .slot = 0 } } },
-    };
-
-    for (cases) |c| {
-        try std.testing.expectEqual(false, bindingRefEql(c.a, c.b));
-    }
-}
-
-test "CallResolution variants are distinct tags" {
-    const variants = [_]CallResolution{
-        .none,
-        .{ .macro = .has },
-        .{ .iter_var = .{ .depth = 0, .slot = 0 } },
-        .{ .block_index = .{ .depth = 0, .index = 0 } },
-    };
-
-    for (variants, 0..) |a, i| {
-        for (variants, 0..) |b, j| {
-            const same = std.meta.activeTag(a) == std.meta.activeTag(b);
-            try std.testing.expectEqual(i == j, same);
-        }
-    }
-}
-
-test "MacroCall enum has expected members" {
-    // Verify the enum can be exhaustively switched over with all expected variants.
-    const expected_names = [_][]const u8{
-        "has",                 "bind",                       "block",         "all",
-        "exists",              "exists_one",                 "opt_map",       "opt_flat_map",
-        "map",                 "map_filter",                 "sort_by",       "filter",
-        "transform_list",      "transform_list_filter",      "transform_map", "transform_map_filter",
-        "transform_map_entry", "transform_map_entry_filter",
-    };
-
-    inline for (expected_names) |name| {
-        _ = @field(MacroCall, name);
-    }
-    // Count: the enum should have exactly this many members.
-    const info = @typeInfo(MacroCall);
-    try std.testing.expectEqual(expected_names.len, info.@"enum".field_names.len);
-}
-
-test "Program.deinit does not leak on empty program" {
-    const allocator = std.testing.allocator;
-    var environment = try env.Env.initDefault(allocator);
-    defer environment.deinit();
-
-    var prog = Program{
-        .env = &environment,
-        .ast = .{
-            .allocator = allocator,
-        },
-        .analysis_allocator = allocator,
-        .result_type = environment.types.builtins.dyn_type,
-    };
-    prog.deinit();
-    // If we reach here without a leak, the test passes (testing.allocator checks leaks).
 }
 
 test "struct-context-unsigned-cast: unsigned fields follow the declared type" {

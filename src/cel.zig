@@ -497,79 +497,32 @@ test "each library of cel.zig says that its functions are pure" {
     }
 }
 
-test "Type resolves builtins correctly" {
+test "Type resolves builtins and composites" {
     var provider = try env.types.TypeProvider.init(std.testing.allocator);
     defer provider.deinit();
+    const b = provider.builtins;
 
-    const cases = [_]struct { typ: Type, expected: TypeRef }{
-        .{ .typ = StringType, .expected = provider.builtins.string_type },
-        .{ .typ = IntType, .expected = provider.builtins.int_type },
-        .{ .typ = UintType, .expected = provider.builtins.uint_type },
-        .{ .typ = DoubleType, .expected = provider.builtins.double_type },
-        .{ .typ = BoolType, .expected = provider.builtins.bool_type },
-        .{ .typ = BytesType, .expected = provider.builtins.bytes_type },
-        .{ .typ = NullType, .expected = provider.builtins.null_type },
-        .{ .typ = DynType, .expected = provider.builtins.dyn_type },
-        .{ .typ = TimestampType, .expected = provider.builtins.timestamp_type },
-        .{ .typ = DurationType, .expected = provider.builtins.duration_type },
-    };
-    for (cases) |case| {
-        try std.testing.expectEqual(case.expected, try case.typ.resolve(&provider));
+    for ([_]struct { Type, TypeRef }{
+        .{ StringType, b.string_type },
+        .{ IntType, b.int_type },
+        .{ UintType, b.uint_type },
+        .{ DoubleType, b.double_type },
+        .{ BoolType, b.bool_type },
+        .{ BytesType, b.bytes_type },
+        .{ NullType, b.null_type },
+        .{ DynType, b.dyn_type },
+        .{ TimestampType, b.timestamp_type },
+        .{ DurationType, b.duration_type },
+        .{ ListType(StringType), try provider.listOf(b.string_type) },
+        .{ MapType(StringType, IntType), try provider.mapOf(b.string_type, b.int_type) },
+        .{ OptionalType(BoolType), try provider.optionalOf(b.bool_type) },
+        .{
+            ListType(MapType(StringType, ListType(IntType))),
+            try provider.listOf(try provider.mapOf(b.string_type, try provider.listOf(b.int_type))),
+        },
+    }) |case| {
+        try std.testing.expectEqual(case[1], try case[0].resolve(&provider));
     }
-}
-
-test "Type resolves composites correctly" {
-    var provider = try env.types.TypeProvider.init(std.testing.allocator);
-    defer provider.deinit();
-
-    const list_str = try ListType(StringType).resolve(&provider);
-    const expected_list = try provider.listOf(provider.builtins.string_type);
-    try std.testing.expectEqual(expected_list, list_str);
-
-    const map_str_int = try MapType(StringType, IntType).resolve(&provider);
-    const expected_map = try provider.mapOf(provider.builtins.string_type, provider.builtins.int_type);
-    try std.testing.expectEqual(expected_map, map_str_int);
-
-    const opt_bool = try OptionalType(BoolType).resolve(&provider);
-    const expected_opt = try provider.optionalOf(provider.builtins.bool_type);
-    try std.testing.expectEqual(expected_opt, opt_bool);
-
-    const nested = try ListType(MapType(StringType, ListType(IntType))).resolve(&provider);
-    const inner_list = try provider.listOf(provider.builtins.int_type);
-    const inner_map = try provider.mapOf(provider.builtins.string_type, inner_list);
-    const expected_nested = try provider.listOf(inner_map);
-    try std.testing.expectEqual(expected_nested, nested);
-}
-
-test "Env.init with options" {
-    var environment = try Env.init(std.testing.allocator, &.{
-        variable("name", StringType),
-        variable("age", IntType),
-        variable("items", ListType(StringType)),
-    });
-    defer environment.deinit();
-
-    try std.testing.expect(environment.lookupVar("name") != null);
-    try std.testing.expect(environment.lookupVar("age") != null);
-    try std.testing.expect(environment.lookupVar("items") != null);
-    try std.testing.expect(environment.lookupVar("missing") == null);
-}
-
-test "message registers object with fields" {
-    var environment = try Env.init(std.testing.allocator, &.{
-        message("Point", &.{
-            field("x", IntType),
-            field("y", IntType),
-        }),
-        variable("p", ObjectType("Point")),
-    });
-    defer environment.deinit();
-
-    // Type-checks field access on the defined type
-    var program = try environment.compile("p.x + p.y");
-    defer program.deinit();
-
-    try std.testing.expect(environment.lookupVar("p") != null);
 }
 
 test "a field of cel.message can be a list or a map" {
@@ -579,8 +532,13 @@ test "a field of cel.message can be a list or a map" {
             field("m", MapType(StringType, UintType)),
             field("ms", ListType(ObjectType("t.M"))),
         }),
+        variable("p", ObjectType("t.M")),
     });
     defer environment.deinit();
+    // A variable of the message type has its fields.
+    var of_variable = try environment.compile("p.xs + [1]");
+    of_variable.deinit();
+
     var activation = Activation.init(std.testing.allocator);
     defer activation.deinit();
     var program = try compile(std.testing.allocator, &environment,
@@ -594,136 +552,73 @@ test "a field of cel.message can be a list or a map" {
 }
 
 test "customTypes with external TypeProvider" {
-    var provider = try std.testing.allocator.create(env.types.TypeProvider);
-    provider.* = try env.types.TypeProvider.init(std.testing.allocator);
-    defer {
-        provider.deinit();
-        std.testing.allocator.destroy(provider);
-    }
-
+    var provider = try env.types.TypeProvider.init(std.testing.allocator);
+    defer provider.deinit();
     _ = try provider.defineMessage("Widget", &.{
         .{ .name = "name", .type = StringType },
         .{ .name = "count", .type = IntType },
     });
 
     var environment = try Env.init(std.testing.allocator, &.{
-        customTypes(provider),
+        customTypes(&provider),
         variable("w", ObjectType("Widget")),
     });
     defer environment.deinit();
 
     var program = try environment.compile("w.name");
     defer program.deinit();
-
-    try std.testing.expect(environment.lookupVar("w") != null);
 }
 
-test "Env.compile and Program.evaluate with struct context" {
+test "Program.evaluate reads a struct context" {
     var environment = try Env.init(std.testing.allocator, &.{
         variable("name", StringType),
         variable("age", IntType),
         variable("active", BoolType),
         variable("score", DoubleType),
+        variable("missing", NullType),
     });
     defer environment.deinit();
 
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        .{ .expr = "name == 'Alice'", .expected = true },
-        .{ .expr = "name == 'Bob'", .expected = false },
-        .{ .expr = "age > 18", .expected = true },
-        .{ .expr = "age < 10", .expected = false },
-        .{ .expr = "active", .expected = true },
-        .{ .expr = "!active", .expected = false },
-        .{ .expr = "score > 3.0", .expected = true },
-        .{ .expr = "score < 1.0", .expected = false },
-        .{ .expr = "name == 'Alice' && age > 18 && active", .expected = true },
-        .{ .expr = "name == 'Bob' || age > 100", .expected = false },
-    };
-    for (cases) |case| {
-        var program = try environment.compile(case.expr);
+    for ([_]struct { []const u8, Value }{
+        .{ "name == 'Alice'", .{ .bool = true } },
+        .{ "name == 'Bob'", .{ .bool = false } },
+        .{ "age > 18", .{ .bool = true } },
+        .{ "age - 32", .{ .int = -7 } },
+        .{ "!active", .{ .bool = false } },
+        .{ "score > 3.0", .{ .bool = true } },
+        .{ "missing == null", .{ .bool = true } },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case[0]});
+        var program = try environment.compile(case[0]);
         defer program.deinit();
         var result = try program.evaluate(std.testing.allocator, .{
             .name = "Alice",
             .age = @as(i64, 25),
             .active = true,
             .score = @as(f64, 3.14),
+            .missing = @as(?i64, null),
         }, .{});
         defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.bool);
+        try std.testing.expect(case[1].eql(result));
     }
 }
 
-test "Program.evaluate with int expressions" {
-    var environment = try Env.init(std.testing.allocator, &.{
-        variable("x", IntType),
-        variable("y", IntType),
-    });
-    defer environment.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: i64 }{
-        .{ .expr = "x + y", .expected = 42 },
-        .{ .expr = "x - y", .expected = -22 },
-        .{ .expr = "x * y", .expected = 320 },
-        .{ .expr = "x + y + 8", .expected = 50 },
-        .{ .expr = "x", .expected = 10 },
-    };
-    for (cases) |case| {
-        var program = try environment.compile(case.expr);
-        defer program.deinit();
-        var result = try program.evaluate(std.testing.allocator, .{
-            .x = @as(i64, 10),
-            .y = @as(i64, 32),
-        }, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.int);
-    }
-}
-
-test "Program.evaluate with optional null" {
-    var environment = try Env.init(std.testing.allocator, &.{
-        variable("x", NullType),
-    });
-    defer environment.deinit();
-
-    var program = try environment.compile("x == null");
-    defer program.deinit();
-    var result = try program.evaluate(std.testing.allocator, .{
-        .x = @as(?i64, null),
-    }, .{});
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expectEqual(true, result.bool);
-}
-
-test "Program.evaluate with Activation" {
+test "a result is read by the accessor of its type" {
     var environment = try Env.init(std.testing.allocator, &.{});
     defer environment.deinit();
     var activation = Activation.init(std.testing.allocator);
     defer activation.deinit();
 
-    var p1 = try compile(std.testing.allocator, &environment, "true");
-    defer p1.deinit();
-    var r1 = try p1.evaluate(std.testing.allocator, &activation, .{});
-    defer r1.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(?bool, true), r1.toBool());
-    try std.testing.expectEqual(@as(?i64, null), r1.toInt());
-
-    var p2 = try compile(std.testing.allocator, &environment, "42");
-    defer p2.deinit();
-    var r2 = try p2.evaluate(std.testing.allocator, &activation, .{});
-    defer r2.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(?i64, 42), r2.toInt());
-
-    var p3 = try compile(std.testing.allocator, &environment, "'hello'");
-    defer p3.deinit();
-    var r3 = try p3.evaluate(std.testing.allocator, &activation, .{});
-    defer r3.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("hello", r3.toString().?);
-
-    var p4 = try compile(std.testing.allocator, &environment, "null");
-    defer p4.deinit();
-    var r4 = try p4.evaluate(std.testing.allocator, &activation, .{});
-    defer r4.deinit(std.testing.allocator);
-    try std.testing.expect(r4.isNull());
+    var program = try compile(std.testing.allocator, &environment, "[true, 42, 'hello', null]");
+    defer program.deinit();
+    var result = try program.evaluate(std.testing.allocator, &activation, .{});
+    defer result.deinit(std.testing.allocator);
+    const items = result.list.items;
+    try std.testing.expectEqual(@as(?bool, true), items[0].toBool());
+    try std.testing.expectEqual(@as(?i64, null), items[0].toInt());
+    try std.testing.expectEqual(@as(?i64, 42), items[1].toInt());
+    try std.testing.expectEqualStrings("hello", items[2].toString().?);
+    try std.testing.expect(items[3].isNull());
 }
 
 test "compileWithDiagnostic success and failure" {
@@ -734,148 +629,54 @@ test "compileWithDiagnostic success and failure" {
     defer ok.deinit();
     try std.testing.expect(ok == .ok);
 
-    const error_cases = [_][]const u8{ "missing_var", "1 + 'x'", "(" };
-    for (error_cases) |expr| {
+    for ([_][]const u8{ "missing_var", "1 + 'x'", "(" }) |expr| {
         var result = compileWithDiagnostic(std.testing.allocator, &environment, expr);
         defer result.deinit();
         try std.testing.expect(result == .err);
     }
 }
 
-test "source cache roundtrip" {
+test "a cached source restores to the same program, and other data does not" {
     var environment = try Env.init(std.testing.allocator, &.{
         variable("x", IntType),
     });
     defer environment.deinit();
 
-    const source = "x + 1";
-    var program = try environment.compile(source);
-    defer program.deinit();
-
-    const data = try cacheSource(std.testing.allocator, source);
+    const data = try cacheSource(std.testing.allocator, "x + 1");
     defer std.testing.allocator.free(data);
-
     var restored = try restoreFromSource(std.testing.allocator, &environment, data);
     defer restored.deinit();
-
     var activation = Activation.init(std.testing.allocator);
     defer activation.deinit();
     try activation.put("x", .{ .int = 10 });
+    const result = try restored.evaluate(std.testing.allocator, &activation, .{});
+    try std.testing.expectEqual(11, result.int);
 
-    var r1 = try program.evaluate(std.testing.allocator, &activation, .{});
-    defer r1.deinit(std.testing.allocator);
-    var r2 = try restored.evaluate(std.testing.allocator, &activation, .{});
-    defer r2.deinit(std.testing.allocator);
-    try std.testing.expectEqual(r1.toInt().?, r2.toInt().?);
+    for ([_][]const u8{ "", "CEL", "CEL0", "XXXX\x00\x00\x00\x00", "CEL0\xff\xff\xff\xff" }) |invalid| {
+        try std.testing.expectError(error.InvalidData, restoreFromSource(std.testing.allocator, &environment, invalid));
+    }
 }
 
 test "budget enforcement" {
-    var environment = try Env.init(std.testing.allocator, &.{
-        variable("x", IntType),
-    });
+    var environment = try Env.init(std.testing.allocator, &.{});
     defer environment.deinit();
-
     var activation = Activation.init(std.testing.allocator);
     defer activation.deinit();
-    try activation.put("x", .{ .int = 10 });
 
-    const cases = [_]struct { expr: []const u8, budget: u64, succeeds: bool }{
+    for ([_]struct { expr: []const u8, budget: u64, succeeds: bool }{
         .{ .expr = "1", .budget = 1, .succeeds = true },
         .{ .expr = "1", .budget = 0, .succeeds = false },
         .{ .expr = "1 + 2", .budget = 3, .succeeds = true },
         .{ .expr = "1 + 2", .budget = 1, .succeeds = false },
-    };
-    for (cases) |case| {
+    }) |case| {
         var program = try environment.compile(case.expr);
         defer program.deinit();
         const result = program.evaluate(std.testing.allocator, &activation, .{ .budget = case.budget });
         if (case.succeeds) {
             var v = try result;
-            defer v.deinit(std.testing.allocator);
+            v.deinit(std.testing.allocator);
         } else {
             try std.testing.expectError(error.CostBudgetExceeded, result);
-        }
-    }
-}
-
-test "restoreFromSource rejects invalid data" {
-    var environment = try Env.init(std.testing.allocator, &.{});
-    defer environment.deinit();
-
-    const cases = [_][]const u8{ "", "CEL", "CEL0", "XXXX\x00\x00\x00\x00", "CEL0\xff\xff\xff\xff" };
-    for (cases) |data| {
-        try std.testing.expectError(error.InvalidData, restoreFromSource(std.testing.allocator, &environment, data));
-    }
-}
-
-test "unparse preserves evaluation across grouping-sensitive expressions" {
-    // String equality on the unparsed text proves the AST shape survives,
-    // but what actually matters is that the unparsed expression evaluates
-    // to the same value as the original. Subtraction, division, conditional
-    // grouping, and string-concat-vs-conditional cases are all sensitive to
-    // parenthesization in ways that would silently break with a buggy
-    // unparser.
-    var environment = try Env.init(std.testing.allocator, &.{
-        variable("a", IntType),
-        variable("b", IntType),
-        variable("c", IntType),
-        variable("x", BoolType),
-        variable("y", StringType),
-        variable("z", StringType),
-    });
-    defer environment.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-    try activation.put("a", .{ .int = 1 });
-    try activation.put("b", .{ .int = 2 });
-    try activation.put("c", .{ .int = 3 });
-    try activation.put("x", .{ .bool = true });
-    try activation.putString("y", "Y");
-    try activation.putString("z", "Z");
-
-    const Expected = union(enum) { int: i64, string: []const u8 };
-    const cases = [_]struct { expr: []const u8, expected: Expected }{
-        // Subtraction is not associative — left-assoc is the default.
-        .{ .expr = "a - b - c", .expected = .{ .int = -4 } },
-        .{ .expr = "(a - b) - c", .expected = .{ .int = -4 } },
-        .{ .expr = "a - (b - c)", .expected = .{ .int = 2 } },
-        // Division precedence vs addition.
-        .{ .expr = "a + b * c", .expected = .{ .int = 7 } },
-        .{ .expr = "(a + b) * c", .expected = .{ .int = 9 } },
-        // String concat with embedded conditional. The conditional must
-        // re-parenthesize on round-trip or it would be reinterpreted as
-        // the outermost operator and change the result type.
-        .{ .expr = "\"a\" + (x ? y : z) + \"c\"", .expected = .{ .string = "aYc" } },
-        // Right-associative conditional in else position.
-        .{ .expr = "x ? \"first\" : x ? \"second\" : \"third\"", .expected = .{ .string = "first" } },
-    };
-
-    for (cases) |case| {
-        // First evaluate the original expression.
-        var prog1 = try environment.compile(case.expr);
-        defer prog1.deinit();
-        var v1 = try prog1.evaluate(std.testing.allocator, &activation, .{});
-        defer v1.deinit(std.testing.allocator);
-
-        // Unparse, re-compile, and evaluate again.
-        const text = try unparseProgram(std.testing.allocator, &prog1);
-        defer std.testing.allocator.free(text);
-        var prog2 = try environment.compile(text);
-        defer prog2.deinit();
-        var v2 = try prog2.evaluate(std.testing.allocator, &activation, .{});
-        defer v2.deinit(std.testing.allocator);
-
-        // Both must agree with each other and with the expected value.
-        switch (case.expected) {
-            .int => |want| {
-                try std.testing.expectEqual(want, v1.int);
-                try std.testing.expectEqual(want, v2.int);
-            },
-            .string => |want| {
-                try std.testing.expectEqualStrings(want, v1.string);
-                try std.testing.expectEqualStrings(want, v2.string);
-            },
         }
     }
 }

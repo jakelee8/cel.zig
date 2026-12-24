@@ -388,121 +388,23 @@ fn isIdentifierContinue(ch: u8) bool {
 
 const parser = @import("parser.zig");
 
-test "unparse roundtrip preserves expression semantics" {
-    const cases = [_][]const u8{
-        "1",
-        "true",
-        "null",
-        "\"hello\"",
-        "3.14",
-        "42u",
-        "x",
-        "!x",
-        "-x",
-        "a + b",
-        "a + b * c",
-        "(a + b) * c",
-        "a ? b : c",
-        "a || b && c",
-        "a.b",
-        "a[0]",
-        "a.b(c, d)",
-        "f(x, y)",
-        "[1, 2, 3]",
-        "{\"a\": 1, \"b\": 2}",
-        "a > 0 && b < 10",
-        "a == 1 || b != 2",
-        "a in [1, 2, 3]",
-    };
-    for (cases) |expr| {
-        var tree = try parser.parse(std.testing.allocator, expr);
-        defer tree.deinit();
-        const result = try unparse(std.testing.allocator, &tree);
-        defer std.testing.allocator.free(result);
-        // Re-parse the unparsed output to verify it's valid CEL
-        var reparsed = try parser.parse(std.testing.allocator, result);
-        reparsed.deinit();
-    }
-}
-
-test "unparse produces expected output" {
-    const cases = [_]struct { input: []const u8, expected: []const u8 }{
-        .{ .input = "1 + 2", .expected = "1 + 2" },
-        .{ .input = "a  +  b", .expected = "a + b" },
-        .{ .input = "( a + b ) * c", .expected = "(a + b) * c" },
-        .{ .input = "a + b * c", .expected = "a + b * c" },
-        .{ .input = "a || b && c", .expected = "a || b && c" },
-        .{ .input = "!true", .expected = "!true" },
-        .{ .input = "-1", .expected = "-1" },
-        .{ .input = "a ? b : c", .expected = "a ? b : c" },
-        .{ .input = "[1, 2, 3]", .expected = "[1, 2, 3]" },
-        .{ .input = "{1: 2}", .expected = "{1: 2}" },
-        // Left-assoc grouping must be preserved when the right child is a
-        // same-precedence expression, otherwise overflow semantics differ.
-        .{ .input = "a + (b + c)", .expected = "a + (b + c)" },
-        .{ .input = "(a + b) + c", .expected = "a + b + c" },
-        .{ .input = "\"a\" + (\"c\" + \"d\") + \"e\"", .expected = "\"a\" + (\"c\" + \"d\") + \"e\"" },
-        // Redundant parens in source are stripped at parse time and not
-        // recreated — the result is semantically identical.
-        .{ .input = "(((((1 + 2)))))", .expected = "1 + 2" },
-        // Right-associative conditional: nested else needs no parens.
-        .{ .input = "a ? b : c ? d : e", .expected = "a ? b : c ? d : e" },
-        // The CEL grammar forbids naked conditionals in the condition and
-        // then positions, so a parenthesized form must be preserved.
-        .{ .input = "(a ? b : c) ? d : e", .expected = "(a ? b : c) ? d : e" },
-        .{ .input = "a ? (b ? c : d) : e", .expected = "a ? (b ? c : d) : e" },
-        // `+` binds tighter than `?:`, so this groups as
-        // `("a" + x) ? y : (z + "c")`. The unparser must preserve the
-        // shape without inserting redundant parens.
-        .{ .input = "\"a\" + x ? y : z + \"c\"", .expected = "\"a\" + x ? y : z + \"c\"" },
-        // Inverse case: a parenthesized conditional embedded inside a `+`
-        // chain. The conditional has lower precedence than `+`, so the
-        // parens around it are mandatory and must be preserved.
-        .{ .input = "\"a\" + (x ? y : z) + \"c\"", .expected = "\"a\" + (x ? y : z) + \"c\"" },
-    };
-    for (cases) |case| {
-        var tree = try parser.parse(std.testing.allocator, case.input);
-        defer tree.deinit();
-        const result = try unparse(std.testing.allocator, &tree);
-        defer std.testing.allocator.free(result);
-        try std.testing.expectEqualStrings(case.expected, result);
-    }
-}
-
-test "unparse output reparses to an equivalent AST" {
-    // Each input is parsed, unparsed, reparsed, and the second unparse must
-    // match the first — proving the round-trip is a fixed point.
-    const cases = [_][]const u8{
-        "a + b + c",
-        "a + (b + c)",
-        "(a + b) * (c + d)",
-        "\"a\" + (\"c\" + \"d\") + \"e\"",
-        "(((((1 + 2)))))",
-        "a ? b : c ? d : e",
-        "(a ? b : c) ? d : e",
-        "a ? (b ? c : d) : e",
-        "1 - 2 - 3",
-        "1 - (2 - 3)",
-        "\"a\" + x ? y : z + \"c\"",
-        "\"a\" + (x ? y : z) + \"c\"",
-    };
-    for (cases) |expr| {
-        var tree1 = try parser.parse(std.testing.allocator, expr);
-        defer tree1.deinit();
-        const text1 = try unparse(std.testing.allocator, &tree1);
-        defer std.testing.allocator.free(text1);
-
-        var tree2 = try parser.parse(std.testing.allocator, text1);
-        defer tree2.deinit();
-        const text2 = try unparse(std.testing.allocator, &tree2);
-        defer std.testing.allocator.free(text2);
-
-        try std.testing.expectEqualStrings(text1, text2);
-    }
-}
-
-test "unparse keeps strings that are not ASCII and quotes names that need it" {
+test "unparse writes a text that parses to the tree it came from" {
     for ([_][2][]const u8{
+        .{ "a  +  b", "a + b" },
+        // A right operand of the same precedence keeps its parentheses: the
+        // overflows of the other grouping differ.
+        .{ "a + (b + c)", "a + (b + c)" },
+        .{ "(a + b) + c", "a + b + c" },
+        .{ "1 - (2 - 3)", "1 - (2 - 3)" },
+        .{ "(a + b) * (c + d)", "(a + b) * (c + d)" },
+        .{ "(((((1 + 2)))))", "1 + 2" },
+        // The grammar takes no bare conditional as a condition or a then
+        // branch, and `?:` binds less than `+`.
+        .{ "(a ? b : c) ? d : e", "(a ? b : c) ? d : e" },
+        .{ "a ? (b ? c : d) : e", "a ? (b ? c : d) : e" },
+        .{ "'a' + x ? y : z + 'c'", "\"a\" + x ? y : z + \"c\"" },
+        .{ "'a' + (x ? y : z) + 'c'", "\"a\" + (x ? y : z) + \"c\"" },
+        // Strings that are not ASCII, and names that need quotes.
         .{ "user != 'é✓'", "user != \"é✓\"" },
         .{ "'a\\x00b\\x1bc\\x7f\\u0085d\\u00a0'", "\"a\\x00b\\x1Bc\\x7F\\u0085d\u{a0}\"" },
         .{ "b'é'", "b\"\\xC3\\xA9\"" },

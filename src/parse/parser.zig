@@ -7,6 +7,7 @@ const token = @import("token.zig");
 const strings = @import("string_table.zig");
 const InlineList = @import("../util/inline_list.zig").InlineList;
 const repeated = @import("test_source.zig").repeated;
+const unparse = @import("unparse.zig").unparse;
 
 pub const Error = std.mem.Allocator.Error ||
     std.fmt.ParseIntError ||
@@ -1097,418 +1098,67 @@ fn mergeSpans(a: span.Span, b: span.Span) span.Span {
     };
 }
 
-test "parse precedence and conditional" {
-    var tree = try parse(std.testing.allocator, "a || b && c ? d : e");
-    defer tree.deinit();
-
-    const root = tree.node(tree.root.?);
-    try std.testing.expectEqual(ast.Tag.conditional, root.tag());
-}
-
-test "parse select index and receiver call" {
-    var tree = try parse(std.testing.allocator, "account.emails[1].size()");
-    defer tree.deinit();
-
-    const root = tree.node(tree.root.?);
-    try std.testing.expectEqual(ast.Tag.receiver_call, root.tag());
-}
-
-test "parse message literal and equality" {
-    var tree = try parse(std.testing.allocator, "Account{user_id: 'Pokemon'}.user_id == 'Pokemon'");
-    defer tree.deinit();
-
-    const root = tree.node(tree.root.?);
-    try std.testing.expectEqual(ast.Tag.binary, root.tag());
-}
-
-test "parse spec minimum repetition and recursion depths" {
-    var expr: std.ArrayListUnmanaged(u8) = .empty;
-    defer expr.deinit(std.testing.allocator);
-
-    try expr.appendSlice(std.testing.allocator, "f(");
-    for (0..32) |i| {
-        if (i > 0) try expr.appendSlice(std.testing.allocator, ", ");
-        try @import("../util/fmt.zig").appendFormat(&expr, std.testing.allocator, "{d}", .{i});
-    }
-    try expr.append(std.testing.allocator, ')');
-
-    var call_tree = try parse(std.testing.allocator, expr.items);
-    defer call_tree.deinit();
-    try std.testing.expectEqual(ast.Tag.call, call_tree.node(call_tree.root.?).tag());
-
-    expr.clearRetainingCapacity();
-    try expr.appendSlice(std.testing.allocator, "root");
-    for (0..12) |i| {
-        _ = i;
-        try expr.appendSlice(std.testing.allocator, ".child");
-    }
-    var select_tree = try parse(std.testing.allocator, expr.items);
-    defer select_tree.deinit();
-    try std.testing.expectEqual(ast.Tag.select, select_tree.node(select_tree.root.?).tag());
-
-    expr.clearRetainingCapacity();
-    try expr.appendSlice(std.testing.allocator, "root");
-    for (0..12) |_| {
-        try expr.appendSlice(std.testing.allocator, "[0]");
-    }
-    var index_tree = try parse(std.testing.allocator, expr.items);
-    defer index_tree.deinit();
-    try std.testing.expectEqual(ast.Tag.index, index_tree.node(index_tree.root.?).tag());
-}
-
-test "parse optionals syntax and literal elision markers" {
-    var tree = try parse(
-        std.testing.allocator,
-        "TestAllTypes{?field: {'k': 1}[?'k']}.?field[?0]",
-    );
-    defer tree.deinit();
-
-    const root = tree.node(tree.root.?);
-    try std.testing.expectEqual(ast.Tag.index, root.tag());
-    try std.testing.expect(root.data.index.optional);
-
-    const select_node = tree.node(root.data.index.target);
-    try std.testing.expectEqual(ast.Tag.select, select_node.tag());
-    try std.testing.expect(select_node.data.select.optional);
-
-    const message_node = tree.node(select_node.data.select.target);
-    try std.testing.expectEqual(ast.Tag.message, message_node.tag());
-    const field_init = tree.field_inits.items[message_node.data.message.fields.start];
-    try std.testing.expect(field_init.optional);
-
-    const field_value = tree.node(field_init.value);
-    try std.testing.expectEqual(ast.Tag.index, field_value.tag());
-    try std.testing.expect(field_value.data.index.optional);
-}
-
-test "parse literal expressions" {
-    // Literals that parse to a specific tag (no data check needed beyond tag)
-    const tag_cases = [_]struct { expr: []const u8, expected_tag: ast.Tag }{
-        .{ .expr = "42", .expected_tag = .literal_int },
-        .{ .expr = "0", .expected_tag = .literal_int },
-        .{ .expr = "42u", .expected_tag = .literal_uint },
-        .{ .expr = "0u", .expected_tag = .literal_uint },
-        .{ .expr = "3.14", .expected_tag = .literal_double },
-        .{ .expr = "0.0", .expected_tag = .literal_double },
-        .{ .expr = ".5", .expected_tag = .literal_double },
-        .{ .expr = "null", .expected_tag = .literal_null },
-        .{ .expr = "foo", .expected_tag = .ident },
-    };
-    for (tag_cases) |case| {
-        var tree = try parse(std.testing.allocator, case.expr);
-        defer tree.deinit();
-        const root = tree.node(tree.root.?);
-        try std.testing.expectEqual(case.expected_tag, root.tag());
-    }
-
-    // Int value checks
-    {
-        var tree = try parse(std.testing.allocator, "42");
-        defer tree.deinit();
-        try std.testing.expectEqual(@as(i64, 42), tree.node(tree.root.?).data.literal_int);
-    }
-
-    // Uint value check
-    {
-        var tree = try parse(std.testing.allocator, "42u");
-        defer tree.deinit();
-        try std.testing.expectEqual(@as(u64, 42), tree.node(tree.root.?).data.literal_uint);
-    }
-
-    // Float value check
-    {
-        var tree = try parse(std.testing.allocator, "3.14");
-        defer tree.deinit();
-        try std.testing.expectEqual(@as(f64, 3.14), tree.node(tree.root.?).data.literal_double);
-    }
-
-    // String value check
-    {
-        var tree = try parse(std.testing.allocator, "'hello'");
-        defer tree.deinit();
-        const root = tree.node(tree.root.?);
-        try std.testing.expectEqual(ast.Tag.literal_string, root.tag());
-        try std.testing.expectEqualStrings("hello", tree.strings.get(root.data.literal_string));
-    }
-
-    // Bytes value check
-    {
-        var tree = try parse(std.testing.allocator, "b'data'");
-        defer tree.deinit();
-        const root = tree.node(tree.root.?);
-        try std.testing.expectEqual(ast.Tag.literal_bytes, root.tag());
-        try std.testing.expectEqualStrings("data", tree.strings.get(root.data.literal_bytes));
-    }
-
-    // Bool values
-    {
-        var tree = try parse(std.testing.allocator, "true");
-        defer tree.deinit();
-        const root = tree.node(tree.root.?);
-        try std.testing.expectEqual(ast.Tag.literal_bool, root.tag());
-        try std.testing.expect(root.data.literal_bool);
-    }
-    {
-        var tree = try parse(std.testing.allocator, "false");
-        defer tree.deinit();
-        const root = tree.node(tree.root.?);
-        try std.testing.expectEqual(ast.Tag.literal_bool, root.tag());
-        try std.testing.expect(!root.data.literal_bool);
-    }
-}
-
-test "parse unary operators" {
-    const cases = [_]struct { expr: []const u8, expected_op: ast.UnaryOp }{
-        .{ .expr = "!true", .expected_op = .logical_not },
-        .{ .expr = "!false", .expected_op = .logical_not },
-        .{ .expr = "-5", .expected_op = .negate },
-        .{ .expr = "-x", .expected_op = .negate },
+test "parse builds the tree of the grammar" {
+    // The root of each tree, and the tree as text, which has parentheses only
+    // where the tree needs them.
+    const cases = [_]struct { []const u8, ast.Tag, []const u8 }{
+        .{ "42", .literal_int, "42" },
+        .{ "-9223372036854775808", .literal_int, "-9223372036854775808" },
+        .{ "42u", .literal_uint, "42u" },
+        .{ "3.14", .literal_double, "3.14" },
+        .{ ".5", .literal_double, "0.5" },
+        .{ "true", .literal_bool, "true" },
+        .{ "false", .literal_bool, "false" },
+        .{ "null", .literal_null, "null" },
+        .{ "'hello'", .literal_string, "\"hello\"" },
+        .{ "b'data'", .literal_bytes, "b\"data\"" },
+        .{ "foo", .ident, "foo" },
+        .{ "((1))", .literal_int, "1" },
+        .{ "!!x", .unary, "!!x" },
+        .{ "-5", .unary, "-5" },
+        .{ "-x", .unary, "-x" },
+        .{ "a - b", .binary, "a - b" },
+        .{ "a < b", .binary, "a < b" },
+        .{ "a <= b", .binary, "a <= b" },
+        .{ "a > b", .binary, "a > b" },
+        .{ "a >= b", .binary, "a >= b" },
+        .{ "a == b", .binary, "a == b" },
+        .{ "a != b", .binary, "a != b" },
+        .{ "a in b", .binary, "a in b" },
+        .{ "1 + 2 * 3", .binary, "1 + 2 * 3" },
+        .{ "(1 + 2) * 3", .binary, "(1 + 2) * 3" },
+        .{ "10 / 3 % 2", .binary, "10 / 3 % 2" },
+        .{ "a < b && c > d", .binary, "a < b && c > d" },
+        .{ "a || b && c", .binary, "a || b && c" },
+        .{ "x.size() > 0 && x[0] == 'a'", .binary, "x.size() > 0 && x[0] == \"a\"" },
+        .{ "a || b && c ? d : e", .conditional, "a || b && c ? d : e" },
+        .{ "a ? b : c ? d : e", .conditional, "a ? b : c ? d : e" },
+        .{ "f()", .call, "f()" },
+        .{ "f(1, 2, 3)", .call, "f(1, 2, 3)" },
+        .{ "x.f()", .receiver_call, "x.f()" },
+        .{ "account.emails[1].size()", .receiver_call, "account.emails[1].size()" },
+        .{ "x.a.b.c", .select, "x.a.b.c" },
+        .{ "a.b[0].c", .select, "a.b[0].c" },
+        .{ "x.?field", .select, "x.?field" },
+        .{ "x[y]", .index, "x[y]" },
+        .{ "x[?0]", .index, "x[?0]" },
+        .{ "[]", .list, "[]" },
+        .{ "[1, 2,]", .list, "[1, 2]" },
+        .{ "{}", .map, "{}" },
+        .{ "{'a': 1, 'b': 2,}", .map, "{\"a\": 1, \"b\": 2}" },
+        .{ "Msg{}", .message, "Msg{}" },
+        .{ "pkg.Msg{a: 1, b: 2}", .message, "pkg.Msg{a: 1, b: 2}" },
+        .{ "Account{user_id: 'x'}.user_id == 'x'", .binary, "Account{user_id: \"x\"}.user_id == \"x\"" },
+        .{ "M{?f: {'k': 1}[?'k']}.?f[?0]", .index, "M{?f: {\"k\": 1}[?\"k\"]}.?f[?0]" },
     };
     for (cases) |case| {
-        var tree = try parse(std.testing.allocator, case.expr);
+        errdefer std.debug.print("expression: {s}\n", .{case[0]});
+        var tree = try parse(std.testing.allocator, case[0]);
         defer tree.deinit();
-        const root = tree.node(tree.root.?);
-        try std.testing.expectEqual(ast.Tag.unary, root.tag());
-        try std.testing.expectEqual(case.expected_op, root.data.unary.op);
-    }
-
-    // Double negation: !!x -> unary(not, unary(not, x))
-    {
-        var tree = try parse(std.testing.allocator, "!!x");
-        defer tree.deinit();
-        const root = tree.node(tree.root.?);
-        try std.testing.expectEqual(ast.Tag.unary, root.tag());
-        try std.testing.expectEqual(ast.UnaryOp.logical_not, root.data.unary.op);
-        const inner = tree.node(root.data.unary.expr);
-        try std.testing.expectEqual(ast.Tag.unary, inner.tag());
-        try std.testing.expectEqual(ast.UnaryOp.logical_not, inner.data.unary.op);
-    }
-}
-
-test "parse binary operators" {
-    const cases = [_]struct { expr: []const u8, expected_op: ast.BinaryOp }{
-        .{ .expr = "1 + 2", .expected_op = .add },
-        .{ .expr = "a - b", .expected_op = .subtract },
-        .{ .expr = "a < b", .expected_op = .less },
-        .{ .expr = "a <= b", .expected_op = .less_equal },
-        .{ .expr = "a > b", .expected_op = .greater },
-        .{ .expr = "a >= b", .expected_op = .greater_equal },
-        .{ .expr = "a == b", .expected_op = .equal },
-        .{ .expr = "a != b", .expected_op = .not_equal },
-        .{ .expr = "a in b", .expected_op = .in_set },
-    };
-    for (cases) |case| {
-        var tree = try parse(std.testing.allocator, case.expr);
-        defer tree.deinit();
-        const root = tree.node(tree.root.?);
-        try std.testing.expectEqual(ast.Tag.binary, root.tag());
-        try std.testing.expectEqual(case.expected_op, root.data.binary.op);
-    }
-}
-
-test "parse multiplication has higher precedence than addition" {
-    var tree = try parse(std.testing.allocator, "1 + 2 * 3");
-    defer tree.deinit();
-    const root = tree.node(tree.root.?);
-    try std.testing.expectEqual(ast.Tag.binary, root.tag());
-    try std.testing.expectEqual(ast.BinaryOp.add, root.data.binary.op);
-    const right = tree.node(root.data.binary.right);
-    try std.testing.expectEqual(ast.Tag.binary, right.tag());
-    try std.testing.expectEqual(ast.BinaryOp.multiply, right.data.binary.op);
-}
-
-test "parse division and remainder" {
-    var tree = try parse(std.testing.allocator, "10 / 3 % 2");
-    defer tree.deinit();
-    const root = tree.node(tree.root.?);
-    try std.testing.expectEqual(ast.Tag.binary, root.tag());
-    try std.testing.expectEqual(ast.BinaryOp.remainder, root.data.binary.op);
-    const left = tree.node(root.data.binary.left);
-    try std.testing.expectEqual(ast.BinaryOp.divide, left.data.binary.op);
-}
-
-test "parse logical and has lower precedence than comparison" {
-    var tree = try parse(std.testing.allocator, "a < b && c > d");
-    defer tree.deinit();
-    const root = tree.node(tree.root.?);
-    try std.testing.expectEqual(ast.BinaryOp.logical_and, root.data.binary.op);
-    const left = tree.node(root.data.binary.left);
-    try std.testing.expectEqual(ast.BinaryOp.less, left.data.binary.op);
-    const right = tree.node(root.data.binary.right);
-    try std.testing.expectEqual(ast.BinaryOp.greater, right.data.binary.op);
-}
-
-test "parse logical or has lower precedence than logical and" {
-    var tree = try parse(std.testing.allocator, "a || b && c");
-    defer tree.deinit();
-    const root = tree.node(tree.root.?);
-    try std.testing.expectEqual(ast.BinaryOp.logical_or, root.data.binary.op);
-    const right = tree.node(root.data.binary.right);
-    try std.testing.expectEqual(ast.BinaryOp.logical_and, right.data.binary.op);
-}
-
-test "parse nested parentheses" {
-    var tree = try parse(std.testing.allocator, "((1))");
-    defer tree.deinit();
-    const root = tree.node(tree.root.?);
-    try std.testing.expectEqual(ast.Tag.literal_int, root.tag());
-    try std.testing.expectEqual(@as(i64, 1), root.data.literal_int);
-}
-
-test "parse parentheses override precedence" {
-    var tree = try parse(std.testing.allocator, "(1 + 2) * 3");
-    defer tree.deinit();
-    const root = tree.node(tree.root.?);
-    try std.testing.expectEqual(ast.BinaryOp.multiply, root.data.binary.op);
-    const left = tree.node(root.data.binary.left);
-    try std.testing.expectEqual(ast.BinaryOp.add, left.data.binary.op);
-}
-
-test "parse function and receiver calls" {
-    // function calls
-    {
-        const call_cases = [_]struct { expr: []const u8, expected_args: u32 }{
-            .{ .expr = "f()", .expected_args = 0 },
-            .{ .expr = "f(1)", .expected_args = 1 },
-            .{ .expr = "f(1, 2, 3)", .expected_args = 3 },
-            .{ .expr = "f(a, b, c, d)", .expected_args = 4 },
-        };
-        for (call_cases) |case| {
-            var tree = try parse(std.testing.allocator, case.expr);
-            defer tree.deinit();
-            const root = tree.node(tree.root.?);
-            try std.testing.expectEqual(ast.Tag.call, root.tag());
-            try std.testing.expectEqual(case.expected_args, root.data.call.args.len);
-        }
-    }
-
-    // receiver calls
-    {
-        const rcv_cases = [_]struct { expr: []const u8, expected_args: u32 }{
-            .{ .expr = "x.f()", .expected_args = 0 },
-            .{ .expr = "x.f(a, b)", .expected_args = 2 },
-            .{ .expr = "x.f(1, 2, 3)", .expected_args = 3 },
-        };
-        for (rcv_cases) |case| {
-            var tree = try parse(std.testing.allocator, case.expr);
-            defer tree.deinit();
-            const root = tree.node(tree.root.?);
-            try std.testing.expectEqual(ast.Tag.receiver_call, root.tag());
-            try std.testing.expectEqual(case.expected_args, root.data.receiver_call.args.len);
-        }
-    }
-}
-
-test "parse select and index expressions" {
-    // select
-    {
-        const select_cases = [_]struct { expr: []const u8, optional: bool }{
-            .{ .expr = "x.field", .optional = false },
-            .{ .expr = "x.?field", .optional = true },
-            .{ .expr = "x.a", .optional = false },
-        };
-        for (select_cases) |case| {
-            var tree = try parse(std.testing.allocator, case.expr);
-            defer tree.deinit();
-            const root = tree.node(tree.root.?);
-            try std.testing.expectEqual(ast.Tag.select, root.tag());
-            try std.testing.expectEqual(case.optional, root.data.select.optional);
-        }
-    }
-
-    // nested select
-    {
-        var tree = try parse(std.testing.allocator, "x.a.b.c");
-        defer tree.deinit();
-        const root = tree.node(tree.root.?);
-        try std.testing.expectEqual(ast.Tag.select, root.tag());
-        const mid = tree.node(root.data.select.target);
-        try std.testing.expectEqual(ast.Tag.select, mid.tag());
-    }
-
-    // index
-    {
-        const index_cases = [_]struct { expr: []const u8, optional: bool }{
-            .{ .expr = "x[0]", .optional = false },
-            .{ .expr = "x[y]", .optional = false },
-            .{ .expr = "x[?0]", .optional = true },
-        };
-        for (index_cases) |case| {
-            var tree = try parse(std.testing.allocator, case.expr);
-            defer tree.deinit();
-            const root = tree.node(tree.root.?);
-            try std.testing.expectEqual(ast.Tag.index, root.tag());
-            try std.testing.expectEqual(case.optional, root.data.index.optional);
-        }
-    }
-}
-
-test "parse list literals" {
-    const cases = [_]struct { expr: []const u8, expected_len: u32 }{
-        .{ .expr = "[]", .expected_len = 0 },
-        .{ .expr = "[1]", .expected_len = 1 },
-        .{ .expr = "[1, 2, 3]", .expected_len = 3 },
-        .{ .expr = "[1, 2,]", .expected_len = 2 },
-        .{ .expr = "[1, 2, 3, 4, 5]", .expected_len = 5 },
-    };
-    for (cases) |case| {
-        var tree = try parse(std.testing.allocator, case.expr);
-        defer tree.deinit();
-        const root = tree.node(tree.root.?);
-        try std.testing.expectEqual(ast.Tag.list, root.tag());
-        try std.testing.expectEqual(case.expected_len, root.data.list.len);
-    }
-}
-
-test "parse map literals" {
-    const cases = [_]struct { expr: []const u8, expected_len: u32 }{
-        .{ .expr = "{}", .expected_len = 0 },
-        .{ .expr = "{'a': 1}", .expected_len = 1 },
-        .{ .expr = "{'a': 1, 'b': 2}", .expected_len = 2 },
-        .{ .expr = "{'a': 1,}", .expected_len = 1 },
-        .{ .expr = "{'a': 1, 'b': 2, 'c': 3}", .expected_len = 3 },
-    };
-    for (cases) |case| {
-        var tree = try parse(std.testing.allocator, case.expr);
-        defer tree.deinit();
-        const root = tree.node(tree.root.?);
-        try std.testing.expectEqual(ast.Tag.map, root.tag());
-        try std.testing.expectEqual(case.expected_len, root.data.map.len);
-    }
-}
-
-test "parse message construction" {
-    const cases = [_]struct { expr: []const u8, expected_fields: u32 }{
-        .{ .expr = "Msg{}", .expected_fields = 0 },
-        .{ .expr = "Msg{field: 1}", .expected_fields = 1 },
-        .{ .expr = "Msg{a: 1, b: 2, c: 3}", .expected_fields = 3 },
-    };
-    for (cases) |case| {
-        var tree = try parse(std.testing.allocator, case.expr);
-        defer tree.deinit();
-        const root = tree.node(tree.root.?);
-        try std.testing.expectEqual(ast.Tag.message, root.tag());
-        try std.testing.expectEqual(case.expected_fields, root.data.message.fields.len);
-    }
-}
-
-test "parse ternary conditional" {
-    // Simple ternary
-    {
-        var tree = try parse(std.testing.allocator, "a ? b : c");
-        defer tree.deinit();
-        const root = tree.node(tree.root.?);
-        try std.testing.expectEqual(ast.Tag.conditional, root.tag());
-    }
-
-    // Nested conditional in else branch
-    {
-        var tree = try parse(std.testing.allocator, "a ? b : c ? d : e");
-        defer tree.deinit();
-        const root = tree.node(tree.root.?);
-        try std.testing.expectEqual(ast.Tag.conditional, root.tag());
-        const else_expr = tree.node(root.data.conditional.else_expr);
-        try std.testing.expectEqual(ast.Tag.conditional, else_expr.tag());
+        try std.testing.expectEqual(case[1], tree.node(tree.root.?).tag());
+        const text = try unparse(std.testing.allocator, &tree);
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqualStrings(case[2], text);
     }
 }
 
@@ -1527,92 +1177,42 @@ test "parse error cases" {
     }
 }
 
-test "parse chained member and index" {
-    var tree = try parse(std.testing.allocator, "a.b[0].c");
-    defer tree.deinit();
-    const root = tree.node(tree.root.?);
-    try std.testing.expectEqual(ast.Tag.select, root.tag());
-}
+test "parse bounds the nesting of an expression" {
+    // The expression itself is one level, and each `(` or `!` one more.
+    for ([_][2][]const u8{ .{ "(", ")" }, .{ "!", "" } }) |level| {
+        const fits = try repeated(level[0], "1", level[1], max_nesting_depth - 1);
+        defer std.testing.allocator.free(fits);
+        var tree = try parse(std.testing.allocator, fits);
+        tree.deinit();
 
-test "parse negative min int" {
-    var tree = try parse(std.testing.allocator, "-9223372036854775808");
-    defer tree.deinit();
-    const root = tree.node(tree.root.?);
-    try std.testing.expectEqual(ast.Tag.literal_int, root.tag());
-    try std.testing.expectEqual(std.math.minInt(i64), root.data.literal_int);
-}
-
-test "parse complex expression" {
-    var tree = try parse(std.testing.allocator, "x.size() > 0 && x[0] == 'a'");
-    defer tree.deinit();
-    const root = tree.node(tree.root.?);
-    try std.testing.expectEqual(ast.Tag.binary, root.tag());
-    try std.testing.expectEqual(ast.BinaryOp.logical_and, root.data.binary.op);
-}
-
-test "parse qualified message name" {
-    var tree = try parse(std.testing.allocator, "pkg.Msg{a: 1}");
-    defer tree.deinit();
-    const root = tree.node(tree.root.?);
-    try std.testing.expectEqual(ast.Tag.message, root.tag());
-    try std.testing.expectEqual(@as(u32, 2), root.data.message.name.segments.len);
-}
-
-test "parse rejects expressions exceeding max nesting depth" {
-    // Build a deeply nested expression: (((((...(1)...))))
-    var expr: std.ArrayListUnmanaged(u8) = .empty;
-    defer expr.deinit(std.testing.allocator);
-    for (0..max_nesting_depth + 1) |_| {
-        try expr.append(std.testing.allocator, '(');
+        const source = try repeated(level[0], "1", level[1], max_nesting_depth);
+        defer std.testing.allocator.free(source);
+        try std.testing.expectError(Error.ExpressionNestingExceeded, parse(std.testing.allocator, source));
     }
-    try expr.append(std.testing.allocator, '1');
-    for (0..max_nesting_depth + 1) |_| {
-        try expr.append(std.testing.allocator, ')');
-    }
-    try std.testing.expectError(Error.ExpressionNestingExceeded, parse(std.testing.allocator, expr.items));
-
-    // Build deeply nested unary: !!!...!true
-    var unary_expr: std.ArrayListUnmanaged(u8) = .empty;
-    defer unary_expr.deinit(std.testing.allocator);
-    for (0..max_nesting_depth + 1) |_| {
-        try unary_expr.append(std.testing.allocator, '!');
-    }
-    try unary_expr.appendSlice(std.testing.allocator, "true");
-    try std.testing.expectError(Error.ExpressionNestingExceeded, parse(std.testing.allocator, unary_expr.items));
-}
-
-test "parse accepts expressions at exactly max nesting depth" {
-    // Nesting depth of exactly max_nesting_depth should succeed
-    var expr: std.ArrayListUnmanaged(u8) = .empty;
-    defer expr.deinit(std.testing.allocator);
-    for (0..max_nesting_depth - 1) |_| {
-        try expr.append(std.testing.allocator, '(');
-    }
-    try expr.append(std.testing.allocator, '1');
-    for (0..max_nesting_depth - 1) |_| {
-        try expr.append(std.testing.allocator, ')');
-    }
-    var tree = try parse(std.testing.allocator, expr.items);
-    tree.deinit();
 }
 
 test "parse rejects chains that are too tall for the stack" {
-    const chains = [_][2][]const u8{
-        .{ "1", "+1" },
-        .{ "1", "-1" },
-        .{ "1", "*1" },
-        .{ "true", "==true" },
-        .{ "x", ".a" },
-        .{ "x", "[0]" },
-        .{ "x", ".f()" },
-        .{ "x", ".map(a, a)" },
+    const chains = [_]struct { []const u8, []const u8, StackKind }{
+        .{ "1", "+1", .arithmetic },
+        .{ "1", "-1", .arithmetic },
+        .{ "1", "*1", .arithmetic },
+        .{ "true", "==true", .comparison },
+        .{ "x", ".a", .select },
+        .{ "x", "[0]", .index },
+        .{ "x", ".f()", .receiver_call },
+        .{ "x", ".map(a, a)", .map_macro },
     };
     for (chains) |chain| {
-        for ([_]usize{ 10_000, 200_000 }) |terms| {
-            const source = try repeated("", chain[0], chain[1], terms);
-            defer std.testing.allocator.free(source);
-            try std.testing.expectError(Error.ExpressionNestingExceeded, parse(std.testing.allocator, source));
-        }
+        errdefer std.debug.print("link: {s}\n", .{chain[1]});
+        const fitting = max_stack_weight / stackWeight(chain[2]);
+        const tallest = try repeated("", chain[0], chain[1], fitting);
+        defer std.testing.allocator.free(tallest);
+        var tree = try parse(std.testing.allocator, tallest);
+        tree.deinit();
+
+        const source = try repeated("", chain[0], chain[1], fitting + 1);
+        defer std.testing.allocator.free(source);
+        try std.testing.expectError(Error.ExpressionNestingExceeded, parse(std.testing.allocator, source));
     }
 }
 

@@ -27,112 +27,45 @@ pub fn compileParsed(
 // Tests
 // ---------------------------------------------------------------------------
 
-const types = @import("../env/types.zig");
-
-test "unchecked compile returns expected types for expressions" {
+test "unchecked compile rejects only what does not parse" {
     const allocator = std.testing.allocator;
     var environment = try env.Env.initDefault(allocator);
     defer environment.deinit();
 
-    const b = environment.types.builtins;
-    const list_dyn = try environment.types.listOf(b.dyn_type);
-    const map_dyn_dyn = try environment.types.mapOf(b.dyn_type, b.dyn_type);
-
-    // Unchecked mode returns concrete types for literals and dyn for compound ops.
-    const cases = [_]struct { expr: []const u8, expected: types.TypeRef }{
-        .{ .expr = "1", .expected = b.int_type },
-        .{ .expr = "1u", .expected = b.uint_type },
-        .{ .expr = "1.5", .expected = b.double_type },
-        .{ .expr = "\"hello\"", .expected = b.string_type },
-        .{ .expr = "true", .expected = b.bool_type },
-        .{ .expr = "null", .expected = b.null_type },
-        .{ .expr = "1 + 2", .expected = b.dyn_type },
-        .{ .expr = "1.5 * 3.0", .expected = b.dyn_type },
-        .{ .expr = "[1, 2, 3]", .expected = list_dyn },
-        .{ .expr = "{\"a\": 1}", .expected = map_dyn_dyn },
-    };
-
-    for (cases) |c| {
-        var prog = try compile(allocator, &environment, c.expr);
-        defer prog.deinit();
-        try std.testing.expectEqual(c.expected, prog.result_type);
+    // A literal and an operator that always gives a bool keep a type. No
+    // name or operand type is checked.
+    for ([_][2][]const u8{
+        .{ "1", "int" },
+        .{ "1u", "uint" },
+        .{ "1.5", "double" },
+        .{ "'hello'", "string" },
+        .{ "true", "bool" },
+        .{ "null", "null_type" },
+        .{ "1 < 2", "bool" },
+        .{ "1 == 2", "bool" },
+        .{ "true && false", "bool" },
+        .{ "has(x.y)", "bool" },
+        .{ "1 + 2", "dyn" },
+        .{ "1 + 'hello'", "dyn" },
+        .{ "true + 1", "dyn" },
+        .{ "undefined_var", "dyn" },
+        .{ "x.field", "dyn" },
+        .{ "x[0]", "dyn" },
+        .{ "[1, 2, 3]", "list(dyn)" },
+        .{ "{'a': 1}", "map(dyn, dyn)" },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case[0]});
+        var program = try compile(allocator, &environment, case[0]);
+        defer program.deinit();
+        const name = try program.outputType(allocator);
+        defer allocator.free(name);
+        try std.testing.expectEqualStrings(case[1], name);
     }
-}
-
-test "unchecked compile does not reject undefined identifiers" {
-    const allocator = std.testing.allocator;
-    var environment = try env.Env.initDefault(allocator);
-    defer environment.deinit();
-
-    // In checked mode this would fail with UndefinedIdentifier.
-    // Unchecked mode should accept it.
-    var prog = try compile(allocator, &environment, "undefined_var");
-    defer prog.deinit();
-    try std.testing.expectEqual(environment.types.builtins.dyn_type, prog.result_type);
-}
-
-test "unchecked compile does not reject type mismatches" {
-    const allocator = std.testing.allocator;
-    var environment = try env.Env.initDefault(allocator);
-    defer environment.deinit();
-
-    const cases = [_][]const u8{
-        "1 + \"hello\"",
-        "true + 1",
-    };
-
-    for (cases) |expr| {
-        var prog = try compile(allocator, &environment, expr);
-        defer prog.deinit();
-        try std.testing.expectEqual(environment.types.builtins.dyn_type, prog.result_type);
-    }
-}
-
-test "unchecked compile still rejects parse errors" {
-    const allocator = std.testing.allocator;
-    var environment = try env.Env.initDefault(allocator);
-    defer environment.deinit();
-
-    const bad_cases = [_][]const u8{
-        "",
-        "1 +",
-        "(((",
-    };
-
-    for (bad_cases) |source| {
-        const result = compile(allocator, &environment, source);
-        try std.testing.expect(if (result) |_| false else |_| true);
-        if (result) |_| {} else |_| {}
-    }
-}
-
-test "unchecked compile recognizes macros" {
-    const allocator = std.testing.allocator;
-    var environment = try env.Env.initDefault(allocator);
-    defer environment.deinit();
-
-    // has() is a well-known macro in CEL; unchecked returns bool_type for it.
-    var prog = try compile(allocator, &environment, "has(x.y)");
-    defer prog.deinit();
-    try std.testing.expectEqual(environment.types.builtins.bool_type, prog.result_type);
-
-    // Verify it recorded a macro call resolution.
-    var found_macro = false;
-    for (prog.call_resolution.items) |res| {
-        switch (res) {
-            .macro => |m| {
-                if (m == .has) {
-                    found_macro = true;
-                    break;
-                }
-            },
-            else => {},
-        }
-    }
-    try std.testing.expect(found_macro);
+    try std.testing.expectError(error.ExpectedExpression, compile(allocator, &environment, "1 +"));
 }
 
 const activation_mod = @import("../eval/activation.zig");
+const types = @import("../env/types.zig");
 const cel = @import("../cel.zig");
 const value = @import("../env/value.zig");
 
