@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -286,10 +287,87 @@ func networkTable() {
 	t.write("network", "What cel-go gives for address and CIDR texts.")
 }
 
+// The functions of Kubernetes, as its library of URLs reads a text.
+func parseURL(s string) (*url.URL, error) {
+	u, err := url.ParseRequestURI(s)
+	if err != nil {
+		return nil, err
+	}
+	if !u.IsAbs() && !strings.HasPrefix(s, "/") {
+		return nil, url.InvalidHostError("")
+	}
+	return u, nil
+}
+
+func urlFunction(name string, result *cel.Type, f func(*url.URL) any) cel.EnvOption {
+	return cel.Function(name, cel.Overload(name+"_string", []*cel.Type{cel.StringType}, result, cel.UnaryBinding(func(v ref.Val) ref.Val {
+		u, err := parseURL(string(v.(types.String)))
+		if f == nil {
+			return types.Bool(err == nil)
+		}
+		if err != nil {
+			return types.WrapErr(err)
+		}
+		return types.DefaultTypeAdapter.NativeToValue(f(u))
+	})))
+}
+
+func urlTable() {
+	t := newTable(
+		urlFunction("isURL", cel.BoolType, nil),
+		urlFunction("getScheme", cel.StringType, func(u *url.URL) any { return u.Scheme }),
+		urlFunction("getHost", cel.StringType, func(u *url.URL) any { return u.Host }),
+		urlFunction("getHostname", cel.StringType, func(u *url.URL) any { return u.Hostname() }),
+		urlFunction("getPort", cel.StringType, func(u *url.URL) any { return u.Port() }),
+		urlFunction("getEscapedPath", cel.StringType, func(u *url.URL) any { return u.EscapedPath() }),
+		urlFunction("getQuery", cel.DynType, func(u *url.URL) any { return map[string][]string(u.Query()) }),
+	)
+	seeds := []string{"http://good.com/a/b?x=1&y=2#f", "https://user:pw@evil.com:80/p", "http://[::1]:80/", "http://[fe80::1%25en0]/x", "/path?q=a+b", "http://good.com", "https://evil.com/?role=user&role=admin", "http://evil.com\\.good.com/", "http://a.b/%2e%2e/c", "mailto:a@b", "http:///x", "HTTP://H/", "//h/p", "*", "http://h?", "ftp://a:1:2/", "http://[1.2.3.4]/", "x:", "https://h/a b/\"c\"", "http://h/(a)[b]!'*", "a/b", "1http://x", "http://héllo.com/ü"}
+	pieces := []string{"/", "\\", "@", ":", "#", "?", "%2f", "%00", "%40", "%5c", "%", "[", "]", " ", "\t", "\n", "..", ".", "a", "%C3%A9", "é", ":80", ":8_0", ":+80", "::1", "%25", "&", "=", "+", ";", "//", "%+1", "%-0", "http:", "0", "\"", "<", "{", "|", "^"}
+	for _, s := range texts(seeds, pieces, 400) {
+		q := quote(s)
+		t.add("isURL(" + q + ")")
+		u, err := parseURL(s)
+		if err != nil {
+			t.errors = append(t.errors, "url("+q+")")
+			continue
+		}
+		for _, name := range []string{"getScheme", "getHost", "getHostname", "getPort", "getEscapedPath"} {
+			out, ok := t.eval(name + "(" + q + ")")
+			// Go spells the whole path again when it holds a byte that a path
+			// cannot hold. Here each escape of the text stays.
+			if name == "getEscapedPath" && u.RawPath != "" && u.EscapedPath() != u.RawPath && strings.ContainsAny(u.RawPath, "%!'()*[]") {
+				continue
+			}
+			if !ok || !utf8.ValidString(string(out.(types.String))) {
+				continue
+			}
+			t.trues = append(t.trues, "url("+q+")."+name+"() == "+literal(out))
+		}
+		// A query with an invalid escape stays text here, and a value of
+		// bytes that are no UTF-8 has no literal.
+		if values, err := url.ParseQuery(u.RawQuery); err == nil && validQuery(values) {
+			out, _ := t.eval("getQuery(" + q + ")")
+			t.trues = append(t.trues, "url("+q+").getQuery() == "+literal(out))
+		}
+	}
+	t.write("url", "What net/url of Go, with which Kubernetes reads a URL, gives for URL texts.")
+}
+
+func validQuery(values url.Values) bool {
+	for key, list := range values {
+		if !utf8.ValidString(key) || !utf8.ValidString(strings.Join(list, "")) {
+			return false
+		}
+	}
+	return true
+}
+
 func main() {
 	tables := map[string]func(){
 		"semver":  semverTable,
 		"network": networkTable,
+		"url":     urlTable,
 	}
 	if len(os.Args) != 2 || tables[os.Args[1]] == nil {
 		fmt.Fprintln(os.Stderr, "usage: parser_corpus NAME")

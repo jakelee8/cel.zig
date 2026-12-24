@@ -1,6 +1,7 @@
 const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const value = @import("../env/value.zig");
+const network_ext = @import("network_ext.zig");
 
 pub const urls_library = cel_env.Library{
     .name = "cel.lib.ext.urls",
@@ -12,11 +13,38 @@ const url_vtable = value.HostValueVTable{
     .clone = cloneUrlValue,
     .deinit = deinitUrlValue,
     .eql = eqlUrlValue,
+    .size = sizeUrlValue,
 };
 
+/// A URL, parsed once: the text, then the parts that the getters give which the
+/// text does not hold in that form.
 const UrlValue = struct {
-    raw: []u8,
-    uri: std.Uri,
+    /// The text, the scheme in lower case, the host and the escaped path, one
+    /// after the other.
+    buffer: []u8,
+    text_len: usize,
+    scheme_end: usize,
+    host_end: usize,
+    /// What follows the `?`, in the text.
+    query_start: usize,
+    query_end: usize,
+
+    fn text(self: UrlValue) []const u8 {
+        return self.buffer[0..self.text_len];
+    }
+    fn scheme(self: UrlValue) []const u8 {
+        return self.buffer[self.text_len..self.scheme_end];
+    }
+    /// The host with its port, decoded, an IPv6 address in brackets.
+    fn host(self: UrlValue) []const u8 {
+        return self.buffer[self.scheme_end..self.host_end];
+    }
+    fn escapedPath(self: UrlValue) []const u8 {
+        return self.buffer[self.host_end..];
+    }
+    fn query(self: UrlValue) []const u8 {
+        return self.buffer[self.query_start..self.query_end];
+    }
 };
 
 fn installUrlsLibrary(environment: *cel_env.Env) !void {
@@ -36,94 +64,74 @@ fn installUrlsLibrary(environment: *cel_env.Env) !void {
 
 fn evalUrl(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1 or args[0] != .string) return value.RuntimeError.TypeMismatch;
-    return wrapUrl(allocator, try parseUrlText(allocator, args[0].string));
+    return wrapUrl(allocator, try parseUrl(allocator, args[0].string));
 }
 
 fn evalIsUrl(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1 or args[0] != .string) return value.RuntimeError.TypeMismatch;
-    const parsed = parseUrlText(allocator, args[0].string) catch |err| switch (err) {
+    return .{ .bool = try isUrl(allocator, args[0].string) };
+}
+
+/// Whether `url` accepts `text`. `gpa` holds no memory after the call.
+pub fn isUrl(gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!bool {
+    const parsed = parseUrl(gpa, text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .bool = false },
+        error.TypeMismatch => return false,
     };
-    allocator.free(parsed.raw);
-    return .{ .bool = true };
+    gpa.free(parsed.buffer);
+    return true;
 }
 
 fn evalUrlGetScheme(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    const url = try extractUrl(args);
-    return value.string(allocator, url.uri.scheme);
+    return value.string(allocator, (try extractUrl(args)).scheme());
 }
 
 fn evalUrlGetHost(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    const url = try extractUrl(args);
-    if (url.uri.host) |component| {
-        if (url.uri.port) |port| {
-            return .{ .string = try std.fmt.allocPrint(allocator, "{f}:{d}", .{
-                std.fmt.alt(component, .formatRaw),
-                port,
-            }) };
-        }
-        return .{ .string = try std.fmt.allocPrint(allocator, "{f}", .{std.fmt.alt(component, .formatRaw)}) };
-    }
-    return value.string(allocator, "");
+    return value.string(allocator, (try extractUrl(args)).host());
 }
 
 fn evalUrlGetHostname(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    const url = try extractUrl(args);
-    if (url.uri.host) |component| {
-        const host = try std.fmt.allocPrint(allocator, "{f}", .{std.fmt.alt(component, .formatRaw)});
-        if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
-            defer allocator.free(host);
-            return value.string(allocator, host[1 .. host.len - 1]);
-        }
-        return .{ .string = host };
-    }
-    return value.string(allocator, "");
+    return value.string(allocator, splitHostPort((try extractUrl(args)).host()).hostname);
 }
 
 fn evalUrlGetPort(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    const url = try extractUrl(args);
-    if (url.uri.port) |port| return .{ .string = try std.fmt.allocPrint(allocator, "{d}", .{port}) };
-    return value.string(allocator, "");
+    return value.string(allocator, splitHostPort((try extractUrl(args)).host()).port);
 }
 
 fn evalUrlGetEscapedPath(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    const url = try extractUrl(args);
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-    writeEscapedPath(&out.writer, encodedText(url.uri.path)) catch return error.OutOfMemory;
-    return .{ .string = try out.toOwnedSlice() };
+    return value.string(allocator, (try extractUrl(args)).escapedPath());
 }
 
-/// Writes `path` as the URL spells it: each `%XX` stays, so that `%2F` does not
-/// become a separator. Bytes that a path cannot hold are escaped.
-fn writeEscapedPath(writer: *std.Io.Writer, path: []const u8) std.Io.Writer.Error!void {
-    var start: usize = 0;
-    var i: usize = 0;
-    while (i + 2 < path.len) : (i += 1) {
-        if (path[i] != '%' or !std.ascii.isHex(path[i + 1]) or !std.ascii.isHex(path[i + 2])) continue;
-        try (std.Uri.Component{ .raw = path[start..i] }).formatPath(writer);
-        try writer.writeAll(path[i..][0..3]);
-        start = i + 3;
-        i += 2;
+/// `url.Hostname` and `url.Port` of Go.
+fn splitHostPort(host: []const u8) struct { hostname: []const u8, port: []const u8 } {
+    var hostname = host;
+    var port: []const u8 = "";
+    if (std.mem.lastIndexOfScalar(u8, host, ':')) |colon| {
+        if (isOptionalPort(host[colon..])) {
+            hostname = host[0..colon];
+            port = host[colon + 1 ..];
+        }
     }
-    try (std.Uri.Component{ .raw = path[start..] }).formatPath(writer);
+    if (std.mem.startsWith(u8, hostname, "[") and std.mem.endsWith(u8, hostname, "]")) {
+        hostname = hostname[1 .. hostname.len - 1];
+    }
+    return .{ .hostname = hostname, .port = port };
 }
 
-/// The text of a component as it stands in the URL. `parseUri` leaves every
-/// component encoded.
-fn encodedText(component: std.Uri.Component) []const u8 {
-    return switch (component) {
-        .raw, .percent_encoded => |text| text,
-    };
+/// Nothing, or a colon and digits.
+fn isOptionalPort(port: []const u8) bool {
+    if (port.len == 0) return true;
+    if (port[0] != ':') return false;
+    for (port[1..]) |byte| {
+        if (!std.ascii.isDigit(byte)) return false;
+    }
+    return true;
 }
 
 fn evalUrlGetQuery(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     const url = try extractUrl(args);
     var out: value.Value = .{ .map = .empty };
     errdefer out.deinit(allocator);
-
-    const query_component = url.uri.query orelse return out;
 
     // Split the encoded text, then decode each part: an escaped `&` or `=` is
     // part of a key or a value.
@@ -135,9 +143,10 @@ fn evalUrlGetQuery(allocator: std.mem.Allocator, args: []const value.Value) cel_
         }
         pairs.deinit(allocator);
     }
-    var it = std.mem.splitScalar(u8, encodedText(query_component), '&');
+    var it = std.mem.splitScalar(u8, url.query(), '&');
     while (it.next()) |segment| {
-        if (segment.len == 0) continue;
+        // As Go, which drops a segment with a semicolon.
+        if (segment.len == 0 or std.mem.indexOfScalar(u8, segment, ';') != null) continue;
         const eq_idx = std.mem.indexOfScalar(u8, segment, '=') orelse segment.len;
         const raw_value = if (eq_idx < segment.len) segment[eq_idx + 1 ..] else "";
         try pairs.ensureUnusedCapacity(allocator, 1);
@@ -178,45 +187,182 @@ const QueryPair = struct {
     }
 };
 
-pub fn parseUrlText(allocator: std.mem.Allocator, text: []const u8) cel_env.EvalError!UrlValue {
-    if (text.len == 0) return value.RuntimeError.TypeMismatch;
-    const raw = try allocator.dupe(u8, text);
-    errdefer allocator.free(raw);
-    return .{ .raw = raw, .uri = try parseUri(raw) };
-}
+const ParseError = std.mem.Allocator.Error || error{TypeMismatch};
 
-/// The result borrows `raw`.
-fn parseUri(raw: []const u8) value.RuntimeError!std.Uri {
-    if (std.mem.startsWith(u8, raw, "/") and !std.mem.startsWith(u8, raw, "//")) {
-        var path_end = raw.len;
-        var fragment: ?std.Uri.Component = null;
-        if (std.mem.indexOfScalar(u8, raw, '#')) |fragment_idx| {
-            fragment = .{ .percent_encoded = raw[fragment_idx + 1 ..] };
-            path_end = fragment_idx;
-        }
-
-        var query: ?std.Uri.Component = null;
-        if (std.mem.indexOfScalar(u8, raw[0..path_end], '?')) |query_idx| {
-            query = .{ .percent_encoded = raw[query_idx + 1 .. path_end] };
-            path_end = query_idx;
-        }
-
-        return .{
-            .scheme = "",
-            .path = .{ .percent_encoded = raw[0..path_end] },
-            .query = query,
-            .fragment = fragment,
-        };
+/// A URL as Kubernetes reads it, with `url.ParseRequestURI` of Go: an
+/// absolute URL or a path that starts with `/`. A `#` is no fragment.
+fn parseUrl(allocator: std.mem.Allocator, text: []const u8) ParseError!UrlValue {
+    if (text.len == 0) return error.TypeMismatch;
+    for (text) |byte| {
+        if (byte < ' ' or byte == 0x7f) return error.TypeMismatch;
     }
-    const uri = std.Uri.parse(raw) catch return value.RuntimeError.TypeMismatch;
-    // A path without a scheme took the branch above.
-    if (uri.scheme.len == 0) return value.RuntimeError.TypeMismatch;
-    return uri;
+    const scheme_len = try schemeLength(text);
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, text);
+    _ = std.ascii.lowerString(try out.addManyAsSlice(allocator, scheme_len), text[0..scheme_len]);
+    const scheme_end = out.items.len;
+
+    const after_scheme = if (scheme_len == 0) 0 else scheme_len + 1;
+    const query_mark = std.mem.indexOfScalarPos(u8, text, after_scheme, '?');
+    const rest = text[after_scheme .. query_mark orelse text.len];
+
+    var path: []const u8 = rest;
+    if (!std.mem.startsWith(u8, rest, "/")) {
+        // Without a slash, what follows a scheme is opaque: no host, no path.
+        if (scheme_len == 0) return error.TypeMismatch;
+        path = "";
+    } else if (scheme_len != 0 and std.mem.startsWith(u8, rest, "//")) {
+        const authority_end = std.mem.indexOfScalarPos(u8, rest, 2, '/') orelse rest.len;
+        path = rest[authority_end..];
+        const authority = rest[2..authority_end];
+        const at = std.mem.lastIndexOfScalar(u8, authority, '@');
+        const lower = out.items[text.len..scheme_end];
+        const strict = std.mem.eql(u8, lower, "http") or std.mem.eql(u8, lower, "https");
+        try appendHost(allocator, &out, if (at) |i| authority[i + 1 ..] else authority, strict);
+        if (at) |i| try checkUserinfo(authority[0..i]);
+    }
+    const host_end = out.items.len;
+    try appendEscapedPath(allocator, &out, path);
+
+    return .{
+        .buffer = try out.toOwnedSlice(allocator),
+        .text_len = text.len,
+        .scheme_end = scheme_end,
+        .host_end = host_end,
+        .query_start = if (query_mark) |i| i + 1 else text.len,
+        .query_end = text.len,
+    };
 }
 
-/// Takes ownership of `url.raw`, also when it fails.
+/// The length of the scheme before the first `:`, or 0 when there is none.
+fn schemeLength(text: []const u8) error{TypeMismatch}!usize {
+    for (text, 0..) |byte, i| {
+        switch (byte) {
+            'a'...'z', 'A'...'Z' => {},
+            '0'...'9', '+', '-', '.' => if (i == 0) return 0,
+            ':' => return if (i == 0) error.TypeMismatch else i,
+            else => return 0,
+        }
+    }
+    return 0;
+}
+
+/// Where a byte or an escape stands, which decides what is allowed.
+const Part = enum { host, zone };
+
+/// The bytes that a host may hold as they are.
+fn isHostByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or std.mem.indexOfScalar(u8, "!$&'()*+,;=:[]<>\"-_.~", byte) != null;
+}
+
+/// The byte of the escape `%XX` at the start of `text`.
+fn escapedByte(text: []const u8) ?u8 {
+    if (text.len < 3 or !std.ascii.isHex(text[1]) or !std.ascii.isHex(text[2])) return null;
+    return (std.fmt.charToDigit(text[1], 16) catch unreachable) << 4 |
+        (std.fmt.charToDigit(text[2], 16) catch unreachable);
+}
+
+/// Appends a part of a host, decoded. An ASCII byte of a name may not be
+/// escaped, except `%25`. A zone may hold escapes of the bytes that it could
+/// hold as they are, and of a space.
+fn appendDecoded(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    text: []const u8,
+    part: Part,
+) ParseError!void {
+    var i: usize = 0;
+    while (i < text.len) {
+        var byte = text[i];
+        if (byte == '%') {
+            byte = escapedByte(text[i..]) orelse return error.TypeMismatch;
+            const is_percent = std.mem.eql(u8, text[i..][0..3], "%25");
+            switch (part) {
+                .host => if (byte < 0x80 and !is_percent) return error.TypeMismatch,
+                .zone => if (!is_percent and byte != ' ' and !isHostByte(byte)) return error.TypeMismatch,
+            }
+            i += 3;
+        } else {
+            if (byte < 0x80 and !isHostByte(byte)) return error.TypeMismatch;
+            i += 1;
+        }
+        try out.append(allocator, byte);
+    }
+}
+
+/// Appends `host[:port]`, decoded, as `parseHost` of Go checks it. With
+/// `strict`, as for http, a name holds one colon at most.
+fn appendHost(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    host: []const u8,
+    strict: bool,
+) ParseError!void {
+    const open = std.mem.lastIndexOfScalar(u8, host, '[') orelse {
+        if (std.mem.indexOfScalar(u8, host, ':')) |first| {
+            const last = std.mem.lastIndexOfScalar(u8, host, ':').?;
+            if (!isOptionalPort(host[if (strict) first else last..])) return error.TypeMismatch;
+        }
+        return appendDecoded(allocator, out, host, .host);
+    };
+    // Brackets hold an IPv6 address, with a zone after `%25`.
+    if (open != 0) return error.TypeMismatch;
+    const close = std.mem.lastIndexOfScalar(u8, host, ']') orelse return error.TypeMismatch;
+    const port = host[close + 1 ..];
+    if (!isOptionalPort(port)) return error.TypeMismatch;
+    const literal = host[1..close];
+    const zone = std.mem.indexOf(u8, literal, "%25") orelse literal.len;
+
+    try out.append(allocator, '[');
+    const start = out.items.len;
+    try appendDecoded(allocator, out, literal[0..zone], .host);
+    try appendDecoded(allocator, out, literal[zone..], .zone);
+    var address: []const u8 = out.items[start..];
+    if (std.mem.indexOfScalar(u8, address, '%')) |percent| {
+        if (percent + 1 == address.len) return error.TypeMismatch;
+        address = address[0..percent];
+    }
+    if (network_ext.parseIPv6(address) == null) return error.TypeMismatch;
+    try out.append(allocator, ']');
+    try out.appendSlice(allocator, port);
+}
+
+/// The user and password, which no getter gives.
+fn checkUserinfo(userinfo: []const u8) error{TypeMismatch}!void {
+    for (userinfo, 0..) |byte, i| {
+        if (byte == '%') {
+            if (escapedByte(userinfo[i..]) == null) return error.TypeMismatch;
+        } else if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "-._:~!$&'()*+,;=@", byte) == null) {
+            return error.TypeMismatch;
+        }
+    }
+}
+
+/// Appends `path` as the URL spells it: each `%XX` stays, so that `%2F` does
+/// not become a separator, and each byte that a path cannot hold is escaped. A
+/// `%` that starts no escape is an error, as in Go.
+fn appendEscapedPath(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    path: []const u8,
+) ParseError!void {
+    for (path, 0..) |byte, i| {
+        if (byte == '%') {
+            if (escapedByte(path[i..]) == null) return error.TypeMismatch;
+        } else if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "-_.~$&+,/:;=@!'()*[]", byte) == null) {
+            const hex = "0123456789ABCDEF";
+            try out.appendSlice(allocator, &.{ '%', hex[byte >> 4], hex[byte & 0xf] });
+            continue;
+        }
+        try out.append(allocator, byte);
+    }
+}
+
+/// Takes ownership of `url.buffer`, also when it fails.
 fn wrapUrl(allocator: std.mem.Allocator, url: UrlValue) std.mem.Allocator.Error!value.Value {
-    errdefer allocator.free(url.raw);
+    errdefer allocator.free(url.buffer);
     const ptr = try allocator.create(UrlValue);
     ptr.* = url;
     return value.hostValue(ptr, &url_vtable);
@@ -231,32 +377,48 @@ fn cloneUrlValue(allocator: std.mem.Allocator, ptr: *const anyopaque) std.mem.Al
     const typed: *const UrlValue = @ptrCast(@alignCast(ptr));
     const out = try allocator.create(UrlValue);
     errdefer allocator.destroy(out);
-    const raw = try allocator.dupe(u8, typed.raw);
-    // `raw` is a copy of a URL that parsed.
-    out.* = .{ .raw = raw, .uri = parseUri(raw) catch unreachable };
+    out.* = typed.*;
+    out.buffer = try allocator.dupe(u8, typed.buffer);
     return out;
 }
 
 fn deinitUrlValue(allocator: std.mem.Allocator, ptr: *anyopaque) void {
     const typed: *UrlValue = @ptrCast(@alignCast(ptr));
-    allocator.free(typed.raw);
+    allocator.free(typed.buffer);
     allocator.destroy(typed);
 }
 
 fn eqlUrlValue(lhs: *const anyopaque, rhs: *const anyopaque) bool {
     const left: *const UrlValue = @ptrCast(@alignCast(lhs));
     const right: *const UrlValue = @ptrCast(@alignCast(rhs));
-    return std.mem.eql(u8, left.raw, right.raw);
+    return std.mem.eql(u8, left.text(), right.text());
 }
 
-/// Decodes a query key or value: `+` is a space, and `%XX` is a byte.
+fn sizeUrlValue(ptr: *const anyopaque) usize {
+    const typed: *const UrlValue = @ptrCast(@alignCast(ptr));
+    return typed.buffer.len;
+}
+
+/// Decodes a query key or value: `+` is a space, and `%XX` is a byte. A `%`
+/// that starts no escape stays.
 fn decodeQueryText(allocator: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]u8 {
-    const out = try allocator.dupe(u8, text);
+    const out = try allocator.alloc(u8, text.len);
     errdefer allocator.free(out);
-    std.mem.replaceScalar(u8, out, '+', ' ');
-    const decoded = std.Uri.percentDecodeInPlace(out);
-    std.mem.copyForwards(u8, out, decoded);
-    return allocator.realloc(out, decoded.len);
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        var byte = text[i];
+        if (byte == '+') byte = ' ';
+        if (byte == '%') {
+            if (escapedByte(text[i..])) |escaped| {
+                byte = escaped;
+                i += 2;
+            }
+        }
+        out[len] = byte;
+        len += 1;
+    }
+    return allocator.realloc(out, len);
 }
 
 test "urls library exposes parsed components" {
@@ -270,21 +432,32 @@ test "urls library exposes parsed components" {
     });
 }
 
-test "url parsing accepts absolute paths and rejects protocol-relative text" {
-    const parsed = try parseUrlText(std.testing.allocator, "/apis/v1/widgets");
-    defer std.testing.allocator.free(parsed.raw);
-    try std.testing.expectEqual(@as(usize, 0), parsed.uri.scheme.len);
-    try std.testing.expectError(value.RuntimeError.TypeMismatch, parseUrlText(std.testing.allocator, "//example.com"));
+test "a host that no URL library reads is refused, and the scheme is lower case" {
+    try expectAllTrue(urls_library, &.{
+        "!isURL(r'http://evil.com\\.good.com/')",
+        "!isURL('http://evil.com%2f.good.com/')",
+        "!isURL('http://a.com:8:80/')",
+        "!isURL('http://good.com:8_0/')",
+        "!isURL('http://h:+80/')",
+        "url('HTTP://H/').getScheme() == 'http'",
+        "url('/?a=%-0').getQuery() == {'a': ['%-0']}",
+        "isURL('//example.com') && url('//example.com').getHostname() == ''",
+    });
+}
+
+test "URLs are read as Go reads them" {
+    try expectAllTrue(urls_library, &go_url.trues);
+    try expectAllFail(urls_library, &go_url.errors);
 }
 
 test "url helpers decode queries and expose empty hosts" {
-    var path_only = try wrapUrl(std.testing.allocator, try parseUrlText(std.testing.allocator, "/namespaces/default"));
+    var path_only = try wrapUrl(std.testing.allocator, try parseUrl(std.testing.allocator, "/namespaces/default"));
     defer path_only.deinit(std.testing.allocator);
     var host = try evalUrlGetHost(std.testing.allocator, &.{path_only});
     defer host.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("", host.string);
 
-    var wrapped = try wrapUrl(std.testing.allocator, try parseUrlText(std.testing.allocator, "https://example.com/search?q=a+b&empty&k=1&k=2"));
+    var wrapped = try wrapUrl(std.testing.allocator, try parseUrl(std.testing.allocator, "https://example.com/search?q=a+b&empty&k=1&k=2"));
     defer wrapped.deinit(std.testing.allocator);
     var query = try evalUrlGetQuery(std.testing.allocator, &.{wrapped});
     defer query.deinit(std.testing.allocator);
@@ -321,8 +494,9 @@ test "url-decode-before-split: escaped separators stay inside their part" {
         "url('/p?x=1%26approved=true').getQuery() == {'x': ['1&approved=true']}",
         "url('/p?role=%61dmin&a%3Db=c').getQuery() == {'role': ['admin'], 'a=b': ['c']}",
         "url('https://h/?q=a+b%2Bc&q=%zz').getQuery() == {'q': ['a b+c', '%zz']}",
-        "url('https://h/a%2Fb/c d/%zz').getEscapedPath() == '/a%2Fb/c%20d/%25zz'",
-        "url('/a%2Fb/c d/%zz?x=1#f').getEscapedPath() == '/a%2Fb/c%20d/%25zz'",
+        "url('https://h/a%2Fb/c d').getEscapedPath() == '/a%2Fb/c%20d'",
+        "url('/a%2Fb/c d?x=1#f').getEscapedPath() == '/a%2Fb/c%20d'",
+        "!isURL('https://h/%zz')",
     });
 }
 
@@ -342,6 +516,8 @@ test "allocation-failure-double-free: url values report OutOfMemory" {
     }
 }
 
+const go_url = @import("go_url.zig");
 const expectAllTrue = @import("../util/eval_check.zig").expectAllTrue;
+const expectAllFail = @import("../util/eval_check.zig").expectAllFail;
 const callAndFree = @import("../util/alloc_check.zig").callAndFree;
 const cloneAndFree = @import("../util/alloc_check.zig").cloneAndFree;
