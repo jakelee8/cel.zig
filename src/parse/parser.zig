@@ -107,8 +107,11 @@ pub const StackKind = enum {
 
 /// The largest stack weight of an expression. The weight is the Debug stack,
 /// in bytes, that checking, optimizing, evaluating, estimating, validating,
-/// unparsing, freeing and the copy of a macro's argument recurse through, so
-/// this leaves a quarter of the 8 MiB default stack of a main thread.
+/// unparsing, freeing and the copy of a macro's argument recurse through. A
+/// value of up to 256 levels recurses below the deepest node, so a thread of a
+/// Debug build needs `Limits.stack_bytes` and 2 MiB: the 8 MiB default stack of
+/// a main thread with the default. In ReleaseSafe 6 MiB are enough with it. A
+/// host whose threads are smaller lowers `stack_bytes`.
 pub const max_stack_weight: u32 = 6 * 1024 * 1024;
 
 /// The Debug stack, in bytes, that one node of `kind` adds to the recursion

@@ -388,6 +388,8 @@ test "the values of the arguments pick the overload" {
         "string(dyn(timestamp(0))) == '1970-01-01T00:00:00Z'",
         "string(dyn(ip('1.2.3.4'))) == '1.2.3.4'",
         "optional.of(1).value() == 1",
+        // The type of this argument is still free when the overloads are matched.
+        "string(dyn(optional.of('abc')).value()) == 'abc'",
     }) |source| try expectEitherWay(&environment, &activation, source, true);
 
     // Candidates that disagree give `dyn`; an overload that always fits hides

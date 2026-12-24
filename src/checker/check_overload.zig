@@ -49,12 +49,15 @@ pub fn collectStaticOverloads(comptime ErrorType: type, self: anytype, name: []c
                 if (overload.params.len != params.len) continue;
                 if (!std.mem.eql(u8, overload.name, full)) continue;
                 if (!self.env.admitsOverload(current.types, overload)) continue;
+                // Asked in the state of the mappings on entry: the match
+                // binds a free type to that of the parameter.
+                const fits = try alwaysFits(ErrorType, self, current, overload, params);
                 const mark = self.type_mappings.mark();
                 defer self.type_mappings.rollback(mark);
                 const ref: env.ResolutionRef = .{ .depth = depth, .index = @intCast(i) };
                 const resolved = try matchOverload(ErrorType, self, ref, params, arguments) orelse continue;
                 try out.append(resolved);
-                if (try alwaysFits(ErrorType, self, current, overload, params)) return true;
+                if (fits) return true;
             }
         }
     }
