@@ -296,24 +296,23 @@ func networkTable() {
 	t.write("network", "What cel-go gives for address and CIDR texts.")
 }
 
-// The functions of Kubernetes, as its library of URLs reads a text.
+// The URL of a text as the library of URLs of Kubernetes reads it: it checks
+// the text with ParseRequestURI, and reads its parts with Parse, which takes a
+// fragment off.
 func parseURL(s string) (*url.URL, error) {
-	u, err := url.ParseRequestURI(s)
-	if err != nil {
+	if _, err := url.ParseRequestURI(s); err != nil {
 		return nil, err
 	}
-	if !u.IsAbs() && !strings.HasPrefix(s, "/") {
-		return nil, url.InvalidHostError("")
-	}
-	return u, nil
+	return url.Parse(s)
 }
 
 func urlFunction(name string, result *cel.Type, f func(*url.URL) any) cel.EnvOption {
 	return cel.Function(name, cel.Overload(name+"_string", []*cel.Type{cel.StringType}, result, cel.UnaryBinding(func(v ref.Val) ref.Val {
-		u, err := parseURL(string(v.(types.String)))
 		if f == nil {
+			_, err := url.ParseRequestURI(string(v.(types.String)))
 			return types.Bool(err == nil)
 		}
+		u, err := parseURL(string(v.(types.String)))
 		if err != nil {
 			return types.WrapErr(err)
 		}
@@ -331,7 +330,7 @@ func urlTable() {
 		urlFunction("getEscapedPath", cel.StringType, func(u *url.URL) any { return u.EscapedPath() }),
 		urlFunction("getQuery", cel.DynType, func(u *url.URL) any { return map[string][]string(u.Query()) }),
 	)
-	seeds := []string{"http://good.com/a/b?x=1&y=2#f", "https://user:pw@evil.com:80/p", "http://[::1]:80/", "http://[fe80::1%25en0]/x", "/path?q=a+b", "http://good.com", "https://evil.com/?role=user&role=admin", "http://evil.com\\.good.com/", "http://a.b/%2e%2e/c", "mailto:a@b", "http:///x", "HTTP://H/", "//h/p", "*", "http://h?", "ftp://a:1:2/", "http://[1.2.3.4]/", "x:", "https://h/a b/\"c\"", "http://h/(a)[b]!'*", "a/b", "1http://x", "http://héllo.com/ü"}
+	seeds := []string{"http://good.com/a/b?x=1&y=2#f", "https://user:pw@evil.com:80/p", "http://[::1]:80/", "http://[fe80::1%25en0]/x", "/path?q=a+b", "http://good.com", "https://evil.com/?role=user&role=admin", "http://evil.com\\.good.com/", "http://a.b/%2e%2e/c", "mailto:a@b", "http:///x", "HTTP://H/", "//h/p", "*", "*#x", "*?x", "//h/p#f", "//a b", "///h", "/p?x#%zz", "/p?role=user#x", "http://h/a#b?role=admin", "x:y#%41", "http://h?", "ftp://a:1:2/", "http://[1.2.3.4]/", "x:", "https://h/a b/\"c\"", "http://h/(a)[b]!'*", "a/b", "1http://x", "http://héllo.com/ü"}
 	pieces := []string{"/", "\\", "@", ":", "#", "?", "%2f", "%00", "%40", "%5c", "%", "[", "]", " ", "\t", "\n", "..", ".", "a", "%C3%A9", "é", ":80", ":8_0", ":+80", "::1", "%25", "&", "=", "+", ";", "//", "%+1", "%-0", "http:", "0", "\"", "<", "{", "|", "^"}
 	for _, s := range texts(seeds, pieces, 400) {
 		q := quote(s)
@@ -672,7 +671,7 @@ func protobufTable() {
 		record("size("+x+".inners)", "size(m.inners)")
 		record(x+".inners.map(i, [i.a, i.b])", "m.inners.map(i, [i.a, i.b])")
 	}
-	// The reproductions of the review.
+	// Fields that occur twice, that have another wire type, and packed ones.
 	for _, d := range []string{"\x0a\x04user\x18\x07\x0a\x05admin", "\x1a\x09\x0a\x01k\x12\x04user\x1a\x0a\x0a\x01k\x12\x05admin", "\x12\x02\x08\x01\x12\x02\x10\x02", "\x22\x02\x01\x02", "\x28\x81\x80\x80\x80\x10", "\x0a\x01\xff", "\x12\x01\x08\x12\x01\x01"} {
 		user([]byte(d))
 	}

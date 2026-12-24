@@ -870,14 +870,11 @@ fn decodePlainMessage(
                     .list => |inner| inner,
                     else => environment.types.builtins.dyn_type,
                 } };
-                const idx = try ensureAggregateField(allocator, &out.message, field.name, .{ .list = .empty });
-                const target = &out.message.fields.items[idx].value.list;
                 switch (repeated.element) {
                     .message => |name| {
                         if (wire.value != .bytes) continue;
-                        try target.ensureUnusedCapacity(allocator, 1);
                         const decoded = try decodeMessageAt(allocator, environment, name, &.{wire.value.bytes}, depth + 1);
-                        target.appendAssumeCapacity(try adaptDecodedValueToType(allocator, elem_ty, decoded));
+                        try appendElement(allocator, &out.message, field.name, elem_ty, decoded);
                     },
                     // Numbers may stand packed in one field or one by one,
                     // whatever the field declares.
@@ -885,14 +882,12 @@ fn decodePlainMessage(
                         var cursor: usize = 0;
                         while (cursor < wire.value.bytes.len) {
                             const element = try readWire(wire.value.bytes, &cursor, .{ .field_number = wire.number, .wire_type = wireType(scalar) }, 0);
-                            try target.ensureUnusedCapacity(allocator, 1);
                             const decoded = (try decodeScalar(allocator, scalar, element)).?;
-                            target.appendAssumeCapacity(try adaptDecodedValueToType(allocator, elem_ty, decoded));
+                            try appendElement(allocator, &out.message, field.name, elem_ty, decoded);
                         }
                     } else {
-                        try target.ensureUnusedCapacity(allocator, 1);
                         const decoded = try decodeScalar(allocator, scalar, wire.value) orelse continue;
-                        target.appendAssumeCapacity(try adaptDecodedValueToType(allocator, elem_ty, decoded));
+                        try appendElement(allocator, &out.message, field.name, elem_ty, decoded);
                     },
                 }
             },
@@ -930,6 +925,21 @@ fn ensureAggregateField(
     if (findFieldIndex(out.fields.items, name)) |idx| return idx;
     try appendField(allocator, out, name, empty);
     return out.fields.items.len - 1;
+}
+
+/// Appends to the repeated field `name`, which its first element makes
+/// present. Takes ownership of `element`, also when it fails.
+fn appendElement(
+    allocator: std.mem.Allocator,
+    out: *value.DynamicMessage,
+    name: []const u8,
+    ty: FieldType,
+    element: value.Value,
+) DecodeError!void {
+    var typed = try adaptDecodedValueToType(allocator, ty, element);
+    errdefer typed.deinit(allocator);
+    const at = try ensureAggregateField(allocator, out, name, .{ .list = .empty });
+    try out.fields.items[at].value.list.append(allocator, typed);
 }
 
 /// One entry of a map field, a message of a key and a value.
@@ -1993,3 +2003,12 @@ test "messages on the wire are read as protobuf reads them" {
 }
 
 const go_protobuf = @import("go_protobuf.zig");
+
+test "a repeated field without an element is absent" {
+    const corpus: env.Library = .{ .name = "test.corpus", .install = installCorpusTypes };
+    try @import("../util/eval_check.zig").expectAllTrue(corpus, &.{
+        // An empty packed field, and a fixed64 on a list of numbers.
+        "dyn(google.protobuf.Any{type_url: 'type.googleapis.com/t.User', value: b'\\x22\\x00'}) == t.User{}",
+        "dyn(google.protobuf.Any{type_url: 'type.googleapis.com/t.User', value: b'\\x21\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00'}) == t.User{}",
+    });
+}

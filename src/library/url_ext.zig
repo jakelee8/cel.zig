@@ -72,9 +72,9 @@ fn evalIsUrl(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Ev
     return .{ .bool = try isUrl(allocator, args[0].string) };
 }
 
-/// Whether `url` accepts `text`. `gpa` holds no memory after the call.
+/// What `isURL` says of `text`. `gpa` holds no memory after the call.
 pub fn isUrl(gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!bool {
-    const parsed = parseUrl(gpa, text) catch |err| switch (err) {
+    const parsed = readUrl(gpa, text, .request) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TypeMismatch => return false,
     };
@@ -189,14 +189,38 @@ const QueryPair = struct {
 
 const ParseError = std.mem.Allocator.Error || error{TypeMismatch};
 
-/// A URL as Kubernetes reads it, with `url.ParseRequestURI` of Go: an
-/// absolute URL or a path that starts with `/`. A `#` is no fragment.
+/// A URL as Kubernetes reads it: `url.ParseRequestURI` of Go says whether the
+/// text is one, and `url.Parse`, which takes a fragment off, reads its parts.
 fn parseUrl(allocator: std.mem.Allocator, text: []const u8) ParseError!UrlValue {
+    if (!try isUrl(allocator, text)) return error.TypeMismatch;
+    return readUrl(allocator, text, .reference);
+}
+
+/// The function of Go that reads a text.
+const Reading = enum {
+    /// `url.ParseRequestURI`: an absolute URL, a path that starts with `/`,
+    /// or `*`. A `#` is part of the path or the query.
+    request,
+    /// `url.Parse`, here only of a text that `request` accepts: what follows a
+    /// `#` is a fragment, and `//` without a scheme starts a host.
+    reference,
+};
+
+fn readUrl(allocator: std.mem.Allocator, text: []const u8, reading: Reading) ParseError!UrlValue {
     if (text.len == 0) return error.TypeMismatch;
     for (text) |byte| {
         if (byte < ' ' or byte == 0x7f) return error.TypeMismatch;
     }
-    const scheme_len = try schemeLength(text);
+    const end = switch (reading) {
+        .request => text.len,
+        .reference => std.mem.indexOfScalar(u8, text, '#') orelse text.len,
+    };
+    // No getter gives the fragment, but an escape in it must be one.
+    var fragment = end;
+    while (std.mem.indexOfScalarPos(u8, text, fragment, '%')) |percent| : (fragment = percent + 1) {
+        if (escapedByte(text[percent..]) == null) return error.TypeMismatch;
+    }
+    const scheme_len = try schemeLength(text[0..end]);
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -205,15 +229,17 @@ fn parseUrl(allocator: std.mem.Allocator, text: []const u8) ParseError!UrlValue 
     const scheme_end = out.items.len;
 
     const after_scheme = if (scheme_len == 0) 0 else scheme_len + 1;
-    const query_mark = std.mem.indexOfScalarPos(u8, text, after_scheme, '?');
-    const rest = text[after_scheme .. query_mark orelse text.len];
+    const query_mark = std.mem.indexOfScalarPos(u8, text[0..end], after_scheme, '?');
+    const rest = text[after_scheme .. query_mark orelse end];
 
     var path: []const u8 = rest;
     if (!std.mem.startsWith(u8, rest, "/")) {
         // Without a slash, what follows a scheme is opaque: no host, no path.
-        if (scheme_len == 0) return error.TypeMismatch;
-        path = "";
-    } else if (scheme_len != 0 and std.mem.startsWith(u8, rest, "//")) {
+        if (scheme_len == 0 and !std.mem.eql(u8, text, "*")) return error.TypeMismatch;
+        if (scheme_len != 0) path = "";
+    } else if (std.mem.startsWith(u8, rest, "//") and
+        (scheme_len != 0 or (reading == .reference and !std.mem.startsWith(u8, rest, "///"))))
+    {
         const authority_end = std.mem.indexOfScalarPos(u8, rest, 2, '/') orelse rest.len;
         path = rest[authority_end..];
         const authority = rest[2..authority_end];
@@ -231,8 +257,8 @@ fn parseUrl(allocator: std.mem.Allocator, text: []const u8) ParseError!UrlValue 
         .text_len = text.len,
         .scheme_end = scheme_end,
         .host_end = host_end,
-        .query_start = if (query_mark) |i| i + 1 else text.len,
-        .query_end = text.len,
+        .query_start = if (query_mark) |i| i + 1 else end,
+        .query_end = end,
     };
 }
 
@@ -441,8 +467,20 @@ test "a host that no URL library reads is refused, and the scheme is lower case"
         "!isURL('http://h:+80/')",
         "url('HTTP://H/').getScheme() == 'http'",
         "url('/?a=%-0').getQuery() == {'a': ['%-0']}",
-        "isURL('//example.com') && url('//example.com').getHostname() == ''",
+        "url('//example.com').getHostname() == 'example.com'",
+        "isURL('*') && url('*').getEscapedPath() == '*'",
     });
+}
+
+test "a fragment is no part of the path or the query" {
+    try expectAllTrue(urls_library, &.{
+        "url('http://good.com/a/b?x=1&y=2#f').getQuery() == {'x': ['1'], 'y': ['2']}",
+        "url('/p?role=user#x').getQuery() == {'role': ['user']}",
+        "url('http://h/a#b?role=admin').getEscapedPath() == '/a'",
+        "url('http://h/a#b?role=admin').getQuery() == {}",
+        "isURL('/p?x#%zz')",
+    });
+    try expectAllFail(urls_library, &.{"url('/p?x#%zz')"});
 }
 
 test "URLs are read as Go reads them" {

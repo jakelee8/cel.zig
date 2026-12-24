@@ -344,7 +344,7 @@ test "allocation-failure-double-free: semver values report OutOfMemory" {
 }
 
 test "a prerelease number beyond a u64 is no version" {
-    // Comparing this version panicked.
+    // It is text where it has a letter, and no version where it has none.
     try expectAllTrue(semver_library, &.{
         "!isSemver('1.0.0-99999999999999999999a') || semver('1.0.0-99999999999999999999a').isLessThan(semver('1.0.0-b'))",
         "!isSemver('1.0.0-99999999999999999999')",

@@ -568,7 +568,7 @@ The types are `bool`, `int`, `uint`, `double`, `string`, `bytes`, `null_type`, `
 
 The strings functions and the conversions follow cel-go. `string` of a double writes it as `%g` of Go, with an exponent below 1e-4 and from 1e6 on, and as `NaN`, `+Inf` or `-Inf`, so `double()` reads it back. `format` writes its own text, `Infinity` for one. `indexOf` and `lastIndexOf` with an offset beyond the end are an error, as cel-spec requires, where cel-go gives -1.
 
-The strings of an activation are not checked for UTF-8. `strings.quote`, the replacement of `regex.replace` and `json.parse` write U+FFFD for a byte that is no UTF-8, as cel-go does. Of the other functions, `size`, `charAt`, `indexOf`, `lastIndexOf` and `substring` reject such a string, and `lowerAscii`, `upperAscii` and `reverse` keep its bytes, where cel-go reads each as U+FFFD.
+The strings of an activation are not checked for UTF-8. `strings.quote`, the replacement of `regex.replace` and `json.parse` write U+FFFD for a byte that is no UTF-8, as cel-go does. Of the other functions, `size`, `charAt`, `indexOf`, `lastIndexOf` and `substring` reject such a text, and `indexOf` and `lastIndexOf` search an argument that is not UTF-8 as bytes, and `lowerAscii`, `upperAscii` and `reverse` keep its bytes, where cel-go reads each as U+FFFD.
 
 ## Time zones
 
@@ -576,7 +576,7 @@ A timestamp accessor takes `UTC`, an offset such as `-05:30` or `1:00`, or the n
 
 ## URLs
 
-`url` and `isURL` read a text as Kubernetes does, with `url.ParseRequestURI` of Go: an absolute URL or a path that starts with `/`. `format.uri` accepts the same texts. A `#` starts no fragment, and the scheme is given in lower case.
+`url` and `isURL` read a text as Kubernetes does. `url.ParseRequestURI` of Go says whether it is a URL: an absolute URL, a path that starts with `/`, or `*`. `url.Parse` of Go then reads the parts for `url`, so what follows a `#` is no part of the path or the query, and `//` without a scheme starts a host. `url` is an error for the few texts that only the first of the two accepts, such as `/p#%zz`. `format.uri` accepts the texts of `isURL`, and the scheme is given in lower case.
 
 Two results differ from Go. `getEscapedPath` keeps each `%XX` of the text, so that `%2F` does not become a separator, where Go spells the whole path again when it holds a byte that a path cannot hold. `getQuery` keeps an invalid escape as text, where Go drops the pair. It drops a pair with `;`, as Go does, and has no limit on the number of pairs.
 
