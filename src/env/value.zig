@@ -532,6 +532,15 @@ pub fn optionalSomeOwned(allocator: std.mem.Allocator, owned: Value) std.mem.All
     return optionalSome(allocator, inner);
 }
 
+/// The first of `items` that equals `needle`, with the numeric rule of
+/// `Value.eql`.
+pub fn indexOfEqual(allocator: std.mem.Allocator, items: []const Value, needle: Value) limits.Error!?usize {
+    for (items, 0..) |item, i| {
+        if (try Value.equal(.rounded, allocator, item, needle)) return i;
+    }
+    return null;
+}
+
 /// The order of two byte strings, charged as `Value.equal` charges.
 pub fn orderBytes(allocator: std.mem.Allocator, a: []const u8, b: []const u8) limits.Error!std.math.Order {
     if (limits.Meter.of(allocator)) |meter| try meter.spend(limits.step +| @min(a.len, b.len));

@@ -571,7 +571,7 @@ fn evalGetSeconds(allocator: std.mem.Allocator, args: []const value.Value) cel_e
 }
 
 /// The units of a named time zone, which is read from a file on each call.
-const time_zone_read_cost = 36;
+const time_zone_read_cost = 100;
 
 fn evalTimestampAccessor(
     allocator: std.mem.Allocator,

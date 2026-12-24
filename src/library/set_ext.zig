@@ -56,23 +56,16 @@ fn evalSetsEquivalent(allocator: std.mem.Allocator, args: []const value.Value) c
 fn evalSetsIntersects(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 2 or args[0] != .list or args[1] != .list) return value.RuntimeError.TypeMismatch;
     for (args[0].list.items) |item| {
-        if (try contains(allocator, args[1].list.items, item)) return .{ .bool = true };
+        if (try value.indexOfEqual(allocator, args[1].list.items, item) != null) return .{ .bool = true };
     }
     return .{ .bool = false };
 }
 
 fn containsAll(allocator: std.mem.Allocator, haystack: []const value.Value, needles: []const value.Value) limits.Error!bool {
     for (needles) |needle| {
-        if (!try contains(allocator, haystack, needle)) return false;
+        if (try value.indexOfEqual(allocator, haystack, needle) == null) return false;
     }
     return true;
-}
-
-fn contains(allocator: std.mem.Allocator, haystack: []const value.Value, needle: value.Value) limits.Error!bool {
-    for (haystack) |item| {
-        if (try value.Value.equal(.rounded, allocator, needle, item)) return true;
-    }
-    return false;
 }
 
 // ===========================================================================

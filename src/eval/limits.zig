@@ -9,12 +9,15 @@ const std = @import("std");
 
 pub const Error = error{ CostBudgetExceeded, DeadlineExceeded };
 
-// The meter counts in bytes. A unit of the budget costs about the time of one
-// evaluated node: in ReleaseFast a node takes about 10 ns, 1 KiB allocated or
-// compared 10 to 30 ns, 16 element comparisons about 20 ns, 16 steps of a
-// regular expression about 40 ns, and a read of a named time zone about 36 times
-// a node. `zig build perf -Doptimize=ReleaseFast` prints these cases under
-// "cost calibration".
+// The meter counts in bytes. In ReleaseFast on x86-64, under the "cost
+// calibration" of `zig build perf -Doptimize=ReleaseFast`, an evaluated node
+// takes about 30 ns and each unit of other work takes:
+// - 1 KiB allocated and filled: under 10 ns.
+// - 1 KiB compared: 200 to 700 ns. Large comparisons end later than the node
+//   count suggests, by this factor.
+// - 16 element comparisons: about 60 ns.
+// - 16 steps of a regular expression search: about 35 ns.
+// A read of a named time zone takes about 3 us.
 
 /// One unit of the budget.
 pub const unit = 1024;

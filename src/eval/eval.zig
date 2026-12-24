@@ -55,9 +55,8 @@ pub fn evalWithOptions(
     activation: *const Activation,
     options: EvalOptions,
 ) env.EvalError!value.Value {
-    var meter = limits.Meter.init(allocator, options.budget, options.deadline_ns);
     var evaluator: Evaluator = .create(allocator, program, activation, options);
-    return evaluator.run(if (meter) |*m| m else null, if (meter != null) allocator else null);
+    return evaluator.runWithOptions(options);
 }
 
 /// Evaluates within the limits of `meter`, which the caller can share between
@@ -127,7 +126,7 @@ pub fn evalBorrowedWithScratchOptions(
 
 /// Evaluates in the arena of `scratch`, and copies the result with
 /// `result_allocator` when there is one.
-fn evalInScratch(
+inline fn evalInScratch(
     scratch: *EvalScratch,
     program: *const compiler_program.Program,
     activation: *const Activation,
@@ -159,10 +158,9 @@ pub fn evalTrackedWithOptions(
     var state = try EvalState.init(allocator, program.ast.nodes.items.len);
     errdefer state.deinit();
 
-    var meter = limits.Meter.init(allocator, options.budget, options.deadline_ns);
     var evaluator: Evaluator = .create(allocator, program, activation, options);
     evaluator.state = &state;
-    const result = try evaluator.run(if (meter) |*m| m else null, if (meter != null) allocator else null);
+    const result = try evaluator.runWithOptions(options);
     return .{ .value = result, .state = state };
 }
 
@@ -184,12 +182,11 @@ pub fn evalTrackedWithScratchOptions(
     var state = try scratch.prepareTracked(program.ast.nodes.items.len);
     errdefer state.deinit();
 
-    var meter = limits.Meter.init(scratch.allocator, options.budget, options.deadline_ns);
     var evaluator: Evaluator = .create(scratch.allocator, program, activation, options);
     evaluator.state = &state;
     evaluator.useScratch(scratch);
     defer scratch.local_bindings = evaluator.local_bindings;
-    const result = try evaluator.run(if (meter) |*m| m else null, if (meter != null) scratch.allocator else null);
+    const result = try evaluator.runWithOptions(options);
     return .{ .value = result, .state = state };
 }
 
@@ -272,11 +269,20 @@ const Evaluator = struct {
         self.borrowed_bindings = true;
     }
 
+    /// Runs within the limits of `options`. The values of a limited evaluation
+    /// are built through its meter, so the result is then a copy that the
+    /// evaluator's own allocator made, which outlives the meter.
+    inline fn runWithOptions(self: *Evaluator, options: EvalOptions) env.EvalError!value.Value {
+        var meter = limits.Meter.init(self.allocator, options.budget, options.deadline_ns);
+        const result_allocator = if (meter != null) self.allocator else null;
+        return self.run(if (meter) |*m| m else null, result_allocator);
+    }
+
     /// Every evaluation. With a meter, the evaluator allocates through it, and
     /// a limit that it hit is the result, whatever the expression made of the
     /// failed allocation. The result is a copy that `result_allocator` made,
     /// or else the value as it was built.
-    fn run(self: *Evaluator, meter: ?*limits.Meter, result_allocator: ?std.mem.Allocator) env.EvalError!value.Value {
+    inline fn run(self: *Evaluator, meter: ?*limits.Meter, result_allocator: ?std.mem.Allocator) env.EvalError!value.Value {
         if (meter) |m| {
             self.meter = m;
             self.allocator = m.allocator();

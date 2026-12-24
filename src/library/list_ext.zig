@@ -284,7 +284,7 @@ fn evalDistinct(allocator: std.mem.Allocator, args: []const value.Value) cel_env
     }
 
     for (src) |item| {
-        if (try indexOfValue(allocator, out.items, item) == null) try appendClone(allocator, &out, item);
+        if (try value.indexOfEqual(allocator, out.items, item) == null) try appendClone(allocator, &out, item);
     }
 
     return .{ .list = out };
@@ -392,7 +392,7 @@ fn evalListMax(allocator: std.mem.Allocator, args: []const value.Value) cel_env.
 
 fn evalListIndexOf(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 2 or args[0] != .list) return value.RuntimeError.TypeMismatch;
-    const found = try indexOfValue(allocator, args[0].list.items, args[1]);
+    const found = try value.indexOfEqual(allocator, args[0].list.items, args[1]);
     return .{ .int = if (found) |i| @intCast(i) else -1 };
 }
 
@@ -404,13 +404,6 @@ fn evalListLastIndexOf(allocator: std.mem.Allocator, args: []const value.Value) 
         if (try value.Value.equal(.rounded, allocator, args[0].list.items[i], args[1])) return .{ .int = @intCast(i) };
     }
     return .{ .int = -1 };
-}
-
-fn indexOfValue(allocator: std.mem.Allocator, items: []const value.Value, needle: value.Value) limits.Error!?usize {
-    for (items, 0..) |item, i| {
-        if (try value.Value.equal(.rounded, allocator, item, needle)) return i;
-    }
-    return null;
 }
 
 fn evalListSetAtIndex(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
