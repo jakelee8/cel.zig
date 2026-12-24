@@ -306,8 +306,8 @@ const UncheckedCompiler = struct {
     }
 
     /// Records the macro of the node and walks its arguments, each in the
-    /// scope that it is evaluated in. A macro whose binder is no name binds
-    /// nothing, and fails when it is evaluated.
+    /// scope that it is evaluated in. A binder that is no name binds nothing,
+    /// and the macro then fails when it is evaluated.
     fn walkMacro(self: *UncheckedCompiler, index: ast.Index, macro: MacroCall, range: ast.Range) parser.Error!void {
         const c = &self.checker;
         c.resolutions[@intFromEnum(index)] = .{ .macro = macro };
@@ -319,15 +319,13 @@ const UncheckedCompiler = struct {
         var bound_ty = c.env.types.builtins.dyn_type;
         for (args[shape.binders..shape.body]) |arg| bound_ty = try self.walk(arg);
 
-        const binders = args[0..shape.binders];
         var bound: usize = 0;
         defer for (0..bound) |_| {
             _ = c.scope.popName();
         };
-        for (binders) |arg| {
-            if (scope_mod.bindingRefOf(c.ast, arg) == null) break;
-        } else for (binders) |arg| {
-            try c.scope.pushName(c.allocator, scope_mod.bindingRefOf(c.ast, arg).?, bound_ty);
+        for (args[0..shape.binders]) |arg| {
+            const ref = scope_mod.bindingRefOf(c.ast, arg) orelse continue;
+            try c.scope.pushName(c.allocator, ref, bound_ty);
             bound += 1;
         }
         for (args[shape.body..]) |arg| _ = try self.walk(arg);
