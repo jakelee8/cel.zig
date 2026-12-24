@@ -1,9 +1,6 @@
 const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const value = @import("../env/value.zig");
-const compile_mod = @import("../compiler/compile.zig");
-const eval_impl = @import("../eval/eval.zig");
-const Activation = @import("../eval/activation.zig").Activation;
 
 pub const semver_library = cel_env.Library{
     .name = "cel.lib.ext.semver",
@@ -128,11 +125,9 @@ fn normalizeSemverText(allocator: std.mem.Allocator, text: []const u8) std.mem.A
     var parts_it = std.mem.splitScalar(u8, without_v, '.');
     var parts: [3][]const u8 = .{ "", "", "" };
     var count: usize = 0;
-    while (parts_it.peek() != null) {
+    while (count < 3 and parts_it.peek() != null) : (count += 1) {
         // The third part keeps every later dot, so the strict parser sees it all.
         parts[count] = if (count == 2) parts_it.rest() else parts_it.next().?;
-        count += 1;
-        if (count == 3) break;
     }
     if (count < 3 and std.mem.indexOfAny(u8, parts[count - 1], "+-") != null) {
         return allocator.dupe(u8, without_v);
@@ -141,14 +136,14 @@ fn normalizeSemverText(allocator: std.mem.Allocator, text: []const u8) std.mem.A
     var normalized: std.ArrayListUnmanaged(u8) = .empty;
     errdefer normalized.deinit(allocator);
 
-    for (0..@max(count, 3)) |i| {
+    for (0..3) |i| {
         if (i != 0) try normalized.append(allocator, '.');
         const part = if (i < count) parts[i] else "0";
         const trimmed = std.mem.trimStart(u8, part, "0");
         if (trimmed.len == 0 or !std.ascii.isDigit(trimmed[0])) {
             try normalized.append(allocator, '0');
         }
-        try normalized.appendSlice(allocator, if (trimmed.len == 0) "" else trimmed);
+        try normalized.appendSlice(allocator, trimmed);
     }
 
     return normalized.toOwnedSlice(allocator);
@@ -190,25 +185,11 @@ fn eqlSemverValue(lhs: *const anyopaque, rhs: *const anyopaque) bool {
 }
 
 test "semver library supports validation and comparison" {
-    var environment = try cel_env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(semver_library);
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_][]const u8{
+    try expectAllTrue(semver_library, &.{
         "isSemver('v1.0', true)",
         "semver('v01.01', true) == semver('1.1.0')",
         "semver('1.2.3').compareTo(semver('2.0.0')) == -1",
-    };
-    for (cases) |expr| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expect(result.bool);
-    }
+    });
 }
 
 test "semver normalization helper handles prefixes padding and prerelease" {
@@ -248,27 +229,14 @@ test "semver-component-cast: a component above the int range is an overflow" {
 }
 
 test "semver-normalize-truncation: normalization keeps the text after the third dot" {
-    var environment = try cel_env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(semver_library);
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_][]const u8{
+    try expectAllTrue(semver_library, &.{
         "semver('1.2.3-rc.1', true) != semver('1.2.3-rc.9', true)",
         "semver('1.2.3-rc.1', true).isLessThan(semver('1.2.3-rc.9', true))",
         "semver('v01.2.3-rc.1', true) == semver('1.2.3-rc.1')",
         "!isSemver('1.2.3.anything', true)",
         "!isSemver('1.2.3.4', true)",
         "isSemver('1.2.3+build.4.5', true)",
-    };
-    for (cases) |expr| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expect(result.bool);
-    }
+    });
 }
 
 test "allocation-failure-double-free: semver values report OutOfMemory" {
@@ -284,5 +252,6 @@ test "allocation-failure-double-free: semver values report OutOfMemory" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneAndFree, .{source});
 }
 
+const expectAllTrue = @import("../util/eval_check.zig").expectAllTrue;
 const callAndFree = @import("../util/alloc_check.zig").callAndFree;
 const cloneAndFree = @import("../util/alloc_check.zig").cloneAndFree;

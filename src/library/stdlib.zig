@@ -335,10 +335,8 @@ fn evalContains(allocator: std.mem.Allocator, args: []const value.Value) cel_env
 
 fn evalMatches(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 2 or args[0] != .string or args[1] != .string) return value.RuntimeError.TypeMismatch;
-    return .{ .bool = cel_regex.matches(allocator, args[0].string, args[1].string) catch |err| switch (err) {
-        error.InvalidPattern => return value.RuntimeError.TypeMismatch,
-        error.OutOfMemory => return error.OutOfMemory,
-    } };
+    return .{ .bool = cel_regex.matches(allocator, args[0].string, args[1].string) catch |err|
+        return cel_regex.evalError(err) };
 }
 
 fn evalBase64Encode(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -587,24 +585,31 @@ fn evalTimestampAccessor(
         _ = cel_time.parseTimeZone(name) catch
             try limits.charge(allocator, time_zone_read_cost * limits.unit / limits.step);
     }
+    const at = args[0].timestamp;
     // Each arm resolves the zone once.
-    switch (field) {
-        .day_of_week => return .{ .int = cel_time.timestampDayOfWeek(args[0].timestamp, timezone) catch return value.RuntimeError.TypeMismatch },
-        .day_of_year => return .{ .int = cel_time.timestampDayOfYear(args[0].timestamp, timezone) catch return value.RuntimeError.TypeMismatch },
-        else => {},
-    }
-    const fields = cel_time.timestampFields(args[0].timestamp, timezone) catch return value.RuntimeError.TypeMismatch;
-    return switch (field) {
-        .date => .{ .int = fields.day },
-        .day_of_month => .{ .int = @as(i64, fields.day) - 1 },
-        .day_of_week, .day_of_year => unreachable,
-        .full_year => .{ .int = fields.year },
-        .hours => .{ .int = fields.hour },
-        .milliseconds => .{ .int = @divTrunc(@as(i64, args[0].timestamp.nanos), cel_time.nanos_per_millisecond) },
-        .minutes => .{ .int = fields.minute },
-        .month => .{ .int = @as(i64, fields.month) - 1 },
-        .seconds => .{ .int = fields.second },
+    return .{
+        .int = switch (field) {
+            .date => (try calendarFields(at, timezone)).day,
+            .day_of_month => @as(i64, (try calendarFields(at, timezone)).day) - 1,
+            .day_of_week => cel_time.timestampDayOfWeek(at, timezone) catch return value.RuntimeError.TypeMismatch,
+            .day_of_year => cel_time.timestampDayOfYear(at, timezone) catch return value.RuntimeError.TypeMismatch,
+            .full_year => (try calendarFields(at, timezone)).year,
+            .hours => (try calendarFields(at, timezone)).hour,
+            .milliseconds => milliseconds: {
+                // No zone changes the result, but a zone that does not exist is
+                // still an error.
+                _ = try calendarFields(at, timezone);
+                break :milliseconds @divTrunc(@as(i64, at.nanos), cel_time.nanos_per_millisecond);
+            },
+            .minutes => (try calendarFields(at, timezone)).minute,
+            .month => @as(i64, (try calendarFields(at, timezone)).month) - 1,
+            .seconds => (try calendarFields(at, timezone)).second,
+        },
     };
+}
+
+fn calendarFields(at: cel_time.Timestamp, timezone: ?[]const u8) value.RuntimeError!cel_time.DateTimeFields {
+    return cel_time.timestampFields(at, timezone) catch value.RuntimeError.TypeMismatch;
 }
 
 fn evalDurationHours(args: []const value.Value) value.RuntimeError!value.Value {

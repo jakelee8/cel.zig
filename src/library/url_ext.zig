@@ -1,10 +1,6 @@
 const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const value = @import("../env/value.zig");
-const limits = @import("../eval/limits.zig");
-const compile_mod = @import("../compiler/compile.zig");
-const eval_impl = @import("../eval/eval.zig");
-const Activation = @import("../eval/activation.zig").Activation;
 
 pub const urls_library = cel_env.Library{
     .name = "cel.lib.ext.urls",
@@ -124,16 +120,10 @@ fn encodedText(component: std.Uri.Component) []const u8 {
 
 fn evalUrlGetQuery(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     const url = try extractUrl(args);
-    var out: std.ArrayListUnmanaged(value.MapEntry) = .empty;
-    errdefer {
-        for (out.items) |*entry| {
-            entry.key.deinit(allocator);
-            entry.value.deinit(allocator);
-        }
-        out.deinit(allocator);
-    }
+    var out: value.Value = .{ .map = .empty };
+    errdefer out.deinit(allocator);
 
-    const query_component = url.uri.query orelse return .{ .map = out };
+    const query_component = url.uri.query orelse return out;
 
     // Split the encoded text, then decode each part: an escaped `&` or `=` is
     // part of a key or a value.
@@ -163,18 +153,18 @@ fn evalUrlGetQuery(allocator: std.mem.Allocator, args: []const value.Value) cel_
     // In the order of the pairs, so the first pair of a key comes before the
     // others. Its `group` then holds the place of the key in `out`.
     for (pairs.items, 0..) |*pair, i| {
-        if (group[i] == i) {
-            try out.ensureUnusedCapacity(allocator, 1);
-            group[i] = @intCast(out.items.len);
-            out.appendAssumeCapacity(.{ .key = .{ .string = pair.key.? }, .value = .{ .list = .empty } });
+        const entry = if (group[i] == i) first: {
+            try out.map.ensureUnusedCapacity(allocator, 1);
+            group[i] = @intCast(out.map.items.len);
+            out.map.appendAssumeCapacity(.{ .key = .{ .string = pair.key.? }, .value = .{ .list = .empty } });
             pair.key = null;
-        }
-        const entry = if (pair.key == null) group[i] else group[group[i]];
-        try out.items[entry].value.list.append(allocator, .{ .string = pair.text.? });
+            break :first group[i];
+        } else group[group[i]];
+        try out.map.items[entry].value.list.append(allocator, .{ .string = pair.text.? });
         pair.text = null;
     }
 
-    return .{ .map = out };
+    return out;
 }
 
 /// One `key=value` of a query, decoded. A part that moved to the result is
@@ -270,28 +260,14 @@ fn decodeQueryText(allocator: std.mem.Allocator, text: []const u8) std.mem.Alloc
 }
 
 test "urls library exposes parsed components" {
-    var environment = try cel_env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(urls_library);
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_][]const u8{
+    try expectAllTrue(urls_library, &.{
         "isURL('https://example.com/path?k=a&k=b')",
         "url('https://[::1]:80/path?k=a&k=b').getHost() == '[::1]:80'",
         "url('https://[::1]:80/path?k=a&k=b').getHostname() == '::1'",
         "url('https://[::1]:80/path?k=a&k=b').getPort() == '80'",
         "url('https://example.com/path with spaces/').getEscapedPath() == '/path%20with%20spaces/'",
         "url('https://example.com/path?k=a&k=b').getQuery()['k'] == ['a', 'b']",
-    };
-    for (cases) |expr| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expect(result.bool);
-    }
+    });
 }
 
 test "url parsing accepts absolute paths and rejects protocol-relative text" {
@@ -340,27 +316,14 @@ test "url helpers decode queries and expose empty hosts" {
 }
 
 test "url-decode-before-split: escaped separators stay inside their part" {
-    var environment = try cel_env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(urls_library);
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_][]const u8{
+    try expectAllTrue(urls_library, &.{
         "url('https://h/?x=1%26approved=true').getQuery() == {'x': ['1&approved=true']}",
         "url('/p?x=1%26approved=true').getQuery() == {'x': ['1&approved=true']}",
         "url('/p?role=%61dmin&a%3Db=c').getQuery() == {'role': ['admin'], 'a=b': ['c']}",
         "url('https://h/?q=a+b%2Bc&q=%zz').getQuery() == {'q': ['a b+c', '%zz']}",
         "url('https://h/a%2Fb/c d/%zz').getEscapedPath() == '/a%2Fb/c%20d/%25zz'",
         "url('/a%2Fb/c d/%zz?x=1#f').getEscapedPath() == '/a%2Fb/c%20d/%25zz'",
-    };
-    for (cases) |expr| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expect(result.bool);
-    }
+    });
 }
 
 test "allocation-failure-double-free: url values report OutOfMemory" {
@@ -379,5 +342,6 @@ test "allocation-failure-double-free: url values report OutOfMemory" {
     }
 }
 
+const expectAllTrue = @import("../util/eval_check.zig").expectAllTrue;
 const callAndFree = @import("../util/alloc_check.zig").callAndFree;
 const cloneAndFree = @import("../util/alloc_check.zig").cloneAndFree;
