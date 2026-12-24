@@ -17,6 +17,38 @@ const Family = enum(u8) {
 const IPValue = struct {
     family: Family,
     bytes: [16]u8,
+
+    /// The text of `netip.Addr.String`, the longest run of two or more zero
+    /// groups written as `::`.
+    pub fn format(self: IPValue, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.family == .ipv4) {
+            const tail = ipv4Tail(self.bytes);
+            return writer.print("{d}.{d}.{d}.{d}", .{ tail[0], tail[1], tail[2], tail[3] });
+        }
+        var groups: [8]u16 = undefined;
+        for (&groups, 0..) |*group, i| group.* = std.mem.readInt(u16, self.bytes[2 * i ..][0..2], .big);
+        var start: usize = groups.len;
+        var len: usize = 1;
+        var run: usize = 0;
+        for (groups, 0..) |group, i| {
+            run = if (group == 0) run + 1 else 0;
+            if (run > len) {
+                len = run;
+                start = i + 1 - run;
+            }
+        }
+        var i: usize = 0;
+        while (i < groups.len) {
+            if (i == start) {
+                try writer.writeAll("::");
+                i += len;
+                continue;
+            }
+            if (i != 0 and i != start + len) try writer.writeByte(':');
+            try writer.print("{x}", .{groups[i]});
+            i += 1;
+        }
+    }
 };
 
 const CIDRValue = struct {
@@ -163,21 +195,22 @@ fn evalIPIsCanonical(allocator: std.mem.Allocator, args: []const value.Value) ce
     _ = allocator;
     if (args.len != 1 or args[0] != .string) return value.RuntimeError.TypeMismatch;
     const parsed = try parseIP(args[0].string);
-    const canonical = try formatIP(std.heap.page_allocator, parsed);
-    defer std.heap.page_allocator.free(canonical);
+    var buffer: [ip_text_len]u8 = undefined;
+    const canonical = std.fmt.bufPrint(&buffer, "{f}", .{parsed}) catch unreachable;
     return .{ .bool = std.mem.eql(u8, canonical, args[0].string) };
 }
 
 fn evalStringIP(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1) return value.RuntimeError.TypeMismatch;
     const ip = try extractIP(args[0]);
-    return .{ .string = try formatIP(allocator, ip.*) };
+    return .{ .string = try std.fmt.allocPrint(allocator, "{f}", .{ip.*}) };
 }
 
 fn evalStringCIDR(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1) return value.RuntimeError.TypeMismatch;
     const cidr = try extractCIDR(args[0]);
-    return .{ .string = try formatCIDR(allocator, cidr.*) };
+    const ip: IPValue = .{ .family = cidr.family, .bytes = cidr.bytes };
+    return .{ .string = try std.fmt.allocPrint(allocator, "{f}/{d}", .{ ip, cidr.prefix_len }) };
 }
 
 fn evalIPFamily(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -306,49 +339,84 @@ fn wrapCIDR(allocator: std.mem.Allocator, cidr: CIDRValue) std.mem.Allocator.Err
     return value.hostValue(ptr, &cidr_vtable);
 }
 
+/// The longest text of an address, eight groups of four digits.
+const ip_text_len = 39;
+
+/// An address as cel-go reads it: `netip.ParseAddr` without a zone.
 fn parseIP(text: []const u8) value.RuntimeError!IPValue {
-    if (std.mem.indexOfScalar(u8, text, '%') != null) return value.RuntimeError.TypeMismatch;
-    if (std.mem.indexOfScalar(u8, text, '/') != null) return value.RuntimeError.TypeMismatch;
-
-    if (std.Io.net.Ip4Address.parse(text, 0)) |ip4| {
-        return .{
-            .family = .ipv4,
-            .bytes = ipv4Mapped(ip4.bytes),
-        };
-    } else |_| {}
-
-    const ip6 = std.Io.net.Ip6Address.parse(text, 0) catch blk: {
-        // Zig's IPv6 parser fails on some valid compressed forms like
-        // "::ffff:c0a8:1". Expand "::" and retry.
-        // Reject ":::" (triple colon) which is always invalid.
-        if (std.mem.indexOf(u8, text, ":::") != null) return value.RuntimeError.TypeMismatch;
-        if (std.mem.indexOf(u8, text, "::")) |dcolon| {
-            var expanded_buf: [64]u8 = undefined;
-            const expanded = expandIPv6DoubleColon(text, dcolon, &expanded_buf) orelse
-                return value.RuntimeError.TypeMismatch;
-            break :blk std.Io.net.Ip6Address.parse(expanded, 0) catch
-                return value.RuntimeError.TypeMismatch;
-        }
-        return value.RuntimeError.TypeMismatch;
-    };
+    if (parseIPv4(text)) |ip4| return .{ .family = .ipv4, .bytes = ipv4Mapped(ip4) };
+    const ip6 = parseIPv6(text) orelse return value.RuntimeError.TypeMismatch;
     // An IPv4-mapped address reaches an IPv4 host, but the IPv6 predicates and
     // CIDRs do not see it as one. Every spelling is rejected.
-    if (isMappedIPv4(ip6.bytes)) return value.RuntimeError.TypeMismatch;
-    return .{
-        .family = .ipv6,
-        .bytes = ip6.bytes,
-    };
+    if (isMappedIPv4(ip6)) return value.RuntimeError.TypeMismatch;
+    return .{ .family = .ipv6, .bytes = ip6 };
+}
+
+/// Four decimal fields of at most 255, none with a zero before it.
+pub fn parseIPv4(text: []const u8) ?[4]u8 {
+    var out: [4]u8 = undefined;
+    var fields = std.mem.splitScalar(u8, text, '.');
+    for (&out) |*octet| {
+        const field = fields.next() orelse return null;
+        if (field.len > 1 and field[0] == '0') return null;
+        octet.* = go_number.parseInt(u8, field) catch return null;
+    }
+    return if (fields.next() == null) out else null;
+}
+
+/// An IPv6 address without a zone, by the rules of `netip.ParseAddr`: eight
+/// groups of one to four hexadecimal digits, the last two also as an IPv4
+/// address, and at most one `::` for one or more groups of zeros.
+pub fn parseIPv6(text: []const u8) ?[16]u8 {
+    var groups: [8]u16 = undefined;
+    var count: usize = 0;
+    var gap: ?usize = null;
+    var rest = text;
+    if (std.mem.startsWith(u8, rest, "::")) {
+        gap = 0;
+        rest = rest[2..];
+    }
+    while (rest.len != 0) {
+        if (count == groups.len) return null;
+        var digits: usize = 0;
+        while (digits < rest.len and std.ascii.isHex(rest[digits])) digits += 1;
+        if (digits < rest.len and rest[digits] == '.') {
+            if (count > 6 or (gap == null and count != 6)) return null;
+            const ip4 = parseIPv4(rest) orelse return null;
+            groups[count] = std.mem.readInt(u16, ip4[0..2], .big);
+            groups[count + 1] = std.mem.readInt(u16, ip4[2..4], .big);
+            count += 2;
+            break;
+        }
+        if (digits == 0 or digits > 4) return null;
+        groups[count] = std.fmt.parseInt(u16, rest[0..digits], 16) catch unreachable;
+        count += 1;
+        rest = rest[digits..];
+        if (rest.len == 0) break;
+        if (rest[0] != ':' or rest.len == 1) return null;
+        rest = rest[1..];
+        if (rest[0] == ':') {
+            if (gap != null) return null;
+            gap = count;
+            rest = rest[1..];
+        }
+    }
+    if (gap) |at| {
+        const zeros = groups.len - count;
+        if (zeros == 0) return null;
+        std.mem.copyBackwards(u16, groups[at + zeros ..], groups[at..count]);
+        @memset(groups[at..][0..zeros], 0);
+    } else if (count != groups.len) return null;
+    var out: [16]u8 = undefined;
+    for (groups, 0..) |group, i| std.mem.writeInt(u16, out[2 * i ..][0..2], group, .big);
+    return out;
 }
 
 fn parseCIDR(text: []const u8) value.RuntimeError!CIDRValue {
-    if (std.mem.indexOfScalar(u8, text, '%') != null) return value.RuntimeError.TypeMismatch;
     const slash = std.mem.lastIndexOfScalar(u8, text, '/') orelse return value.RuntimeError.TypeMismatch;
-    const ip_text = text[0..slash];
+    const ip = try parseIP(text[0..slash]);
+    // As `netip.ParsePrefix`: digits alone, with no leading zero.
     const prefix_text = text[slash + 1 ..];
-    if (prefix_text.len == 0) return value.RuntimeError.TypeMismatch;
-
-    const ip = try parseIP(ip_text);
-    // As Go's `netip`: digits alone, with no leading zero.
     if (prefix_text.len > 1 and prefix_text[0] == '0') return value.RuntimeError.TypeMismatch;
     const prefix = go_number.parseInt(u8, prefix_text) catch return value.RuntimeError.TypeMismatch;
     const max_prefix: u8 = if (ip.family == .ipv4) 32 else 128;
@@ -358,80 +426,6 @@ fn parseCIDR(text: []const u8) value.RuntimeError!CIDRValue {
         .bytes = ip.bytes,
         .prefix_len = prefix,
     };
-}
-
-fn formatIP(allocator: std.mem.Allocator, ip: IPValue) std.mem.Allocator.Error![]u8 {
-    if (ip.family == .ipv4) {
-        const bytes4 = ipv4Tail(ip.bytes);
-        return std.fmt.allocPrint(allocator, "{d}.{d}.{d}.{d}", .{
-            bytes4[0],
-            bytes4[1],
-            bytes4[2],
-            bytes4[3],
-        });
-    }
-
-    const addr = std.Io.net.Ip6Address{ .bytes = ip.bytes, .port = 0 };
-    var buffer: [64]u8 = undefined;
-    var writer = std.Io.Writer.fixed(buffer[0..]);
-    addr.format(&writer) catch unreachable;
-    const rendered = writer.buffered();
-    if (std.mem.startsWith(u8, rendered, "[") and std.mem.endsWith(u8, rendered, "]:0")) {
-        return allocator.dupe(u8, rendered[1 .. rendered.len - 3]);
-    }
-    return allocator.dupe(u8, rendered);
-}
-
-/// Expand "::" in an IPv6 address to explicit zero groups so that Zig's
-/// Ip6Address.parse (which chokes on some valid compressed forms) can handle it.
-fn expandIPv6DoubleColon(text: []const u8, dcolon: usize, buf: []u8) ?[]const u8 {
-    const before = text[0..dcolon];
-    const after = text[dcolon + 2 ..];
-    // Count existing groups on each side of "::"
-    var before_groups: usize = if (before.len == 0) 0 else 1;
-    for (before) |c| {
-        if (c == ':') before_groups += 1;
-    }
-    var after_groups: usize = if (after.len == 0) 0 else 1;
-    for (after) |c| {
-        if (c == ':') after_groups += 1;
-    }
-    const missing = 8 -| (before_groups + after_groups);
-    if (missing == 0) return null;
-
-    var pos: usize = 0;
-    if (before.len > 0) {
-        if (pos + before.len + 1 > buf.len) return null;
-        @memcpy(buf[pos..][0..before.len], before);
-        pos += before.len;
-        buf[pos] = ':';
-        pos += 1;
-    }
-    for (0..missing) |i| {
-        if (pos + 1 > buf.len) return null;
-        buf[pos] = '0';
-        pos += 1;
-        if (i + 1 < missing or after.len > 0) {
-            if (pos + 1 > buf.len) return null;
-            buf[pos] = ':';
-            pos += 1;
-        }
-    }
-    if (after.len > 0) {
-        if (pos + after.len > buf.len) return null;
-        @memcpy(buf[pos..][0..after.len], after);
-        pos += after.len;
-    }
-    return buf[0..pos];
-}
-
-fn formatCIDR(allocator: std.mem.Allocator, cidr: CIDRValue) std.mem.Allocator.Error![]u8 {
-    const ip_text = try formatIP(allocator, .{
-        .family = cidr.family,
-        .bytes = cidr.bytes,
-    });
-    defer allocator.free(ip_text);
-    return std.fmt.allocPrint(allocator, "{s}/{d}", .{ ip_text, cidr.prefix_len });
 }
 
 fn ipv4Mapped(bytes4: [4]u8) [16]u8 {
@@ -527,9 +521,11 @@ fn isIPLinkLocalUnicast(ip: IPValue) bool {
 }
 
 fn isIPGlobalUnicast(ip: IPValue) bool {
-    if (isIPUnspecified(ip) or isIPLoopback(ip) or isIPLinkLocalMulticast(ip) or isIPLinkLocalUnicast(ip)) return false;
+    // Link-local multicast is multicast.
+    if (isIPUnspecified(ip) or isIPLoopback(ip) or isIPLinkLocalUnicast(ip)) return false;
     return switch (ip.family) {
-        .ipv4 => !std.mem.eql(u8, &ipv4Tail(ip.bytes), &[_]u8{ 255, 255, 255, 255 }) and ip.bytes[12] < 224,
+        // All but broadcast and multicast, 224.0.0.0/4.
+        .ipv4 => !std.mem.eql(u8, &ipv4Tail(ip.bytes), &[_]u8{ 255, 255, 255, 255 }) and ip.bytes[12] & 0xf0 != 0xe0,
         .ipv6 => ip.bytes[0] != 0xff,
     };
 }
@@ -1026,3 +1022,23 @@ test "ip-mapped-ipv4-classification: every spelling of a mapped address is rejec
     try std.testing.expect(try evalExpectError(&environment, &activation, "cidr('127.0.0.0/8').containsIP('::ffff:7f00:1')"));
     try std.testing.expect(try evalExpectBool(&environment, &activation, "ip('::fffe:7f00:1').isGlobalUnicast() && cidr('127.0.0.0/8').containsIP('127.0.0.1')"));
 }
+
+test "ipv6 text that is no address is rejected, and one that is has the text of Go" {
+    try expectAllTrue(library, &.{
+        "!isIP('1::2::3')",
+        "!isIP('1:2:3:4::5:6:7:8')",
+        "!isCIDR('1::2::3/64')",
+        "ip('240.0.0.1').isGlobalUnicast()",
+        "string(ip('64:ff9b::7f00:1')) == '64:ff9b::7f00:1'",
+        "ip.isCanonical('64:ff9b::7f00:1')",
+    });
+}
+
+test "addresses and CIDRs are read and written as cel-go reads and writes them" {
+    try expectAllTrue(library, &go_network.trues);
+    try expectAllFail(library, &go_network.errors);
+}
+
+const go_network = @import("go_network.zig");
+const expectAllTrue = @import("../util/eval_check.zig").expectAllTrue;
+const expectAllFail = @import("../util/eval_check.zig").expectAllFail;

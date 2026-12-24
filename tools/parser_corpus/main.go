@@ -253,9 +253,43 @@ func semverTable() {
 	t.write("semver", "What cel-go gives for version texts and comparisons.")
 }
 
+func networkTable() {
+	t := newTable(ext.Network(), ext.Math())
+	seeds := []string{"1.2.3.4", "0.0.0.0", "255.255.255.255", "240.0.0.1", "224.0.0.1", "239.1.2.3", "127.0.0.1", "169.254.1.1", "01.2.3.4", "1.2.3", "1.2.3.4.5", "256.1.1.1", "::", "::1", "1::", "1::2", "1::2::3", "1:2:3:4::5:6:7:8", "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7::", "::2:3:4:5:6:7:8", "1:2:3:4:5:6::8", "1:2:3:4:5:6:1.2.3.4", "::1.2.3.4", "1::1.2.3.4", "1.2.3.4::", "::ffff:1.2.3.4", "::ffff:c0a8:1", "64:ff9b::7f00:1", "2001:db8::1", "2001:DB8::1", "2001:0db8::0001", "fe80::1", "ff02::1", "fe80::1%eth0", "1:0:0:2:0:0:0:3", "1:0:0:0:2:0:0:3", ":::", ":1", "1:", "12345::", "g::", ""}
+	pieces := []string{"0", "1", "f", "F", "2", "9", ":", "::", ".", "/", "%", " ", "00", "ffff", "g"}
+	for _, s := range texts(seeds, pieces, 250) {
+		q := quote(s)
+		t.add("isIP(" + q + ")")
+		if _, ok := t.eval("ip(" + q + ")"); ok {
+			t.add("string(ip(" + q + "))")
+			t.add("ip.isCanonical(" + q + ")")
+			for _, f := range []string{"family", "isUnspecified", "isLoopback", "isGlobalUnicast", "isLinkLocalMulticast", "isLinkLocalUnicast"} {
+				t.add("ip(" + q + ")." + f + "()")
+			}
+		} else {
+			t.add("ip(" + q + ")")
+		}
+	}
+	var cidrs []string
+	for _, s := range seeds {
+		cidrs = append(cidrs, s+"/"+pick("0", "8", "24", "32", "33", "64", "128", "129"))
+	}
+	for _, s := range texts(cidrs, []string{"0", "1", "3", "8", "+", "-", "/", ":", ".", " ", "00"}, 150) {
+		q := quote(s)
+		t.add("isCIDR(" + q + ")")
+		if _, ok := t.eval("cidr(" + q + ")"); ok {
+			for _, f := range []string{"string(cidr(X))", "string(cidr(X).masked())", "string(cidr(X).ip())", "cidr(X).prefixLength()", "cidr(X).isMask()"} {
+				t.add(strings.Replace(f, "X", q, 1))
+			}
+		}
+	}
+	t.write("network", "What cel-go gives for address and CIDR texts.")
+}
+
 func main() {
 	tables := map[string]func(){
-		"semver": semverTable,
+		"semver":  semverTable,
+		"network": networkTable,
 	}
 	if len(os.Args) != 2 || tables[os.Args[1]] == nil {
 		fmt.Fprintln(os.Stderr, "usage: parser_corpus NAME")
@@ -263,4 +297,3 @@ func main() {
 	}
 	tables[os.Args[1]]()
 }
-
