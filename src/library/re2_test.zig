@@ -254,15 +254,17 @@ test "the one-pass analysis gives up where its tables would multiply a class" {
     var scratch = re2.Scratch.init(gpa);
     defer scratch.deinit();
     // Each of the capture instructions before the class would copy its ranges.
-    for ([_]struct { pattern: []const u8, one_pass: bool }{
-        .{ .pattern = "^" ++ repeated("(", 10) ++ "\\pL" ++ repeated(")", 10) ++ "$", .one_pass = true },
-        .{ .pattern = "^" ++ repeated("(", 400) ++ "\\pL" ++ repeated(")", 400) ++ "$", .one_pass = false },
+    const groups = repeated("(", 10) ++ "\\pL" ++ repeated(")", 10);
+    for ([_]struct { pattern: []const u8, letters: usize, one_pass: bool }{
+        .{ .pattern = "^" ++ groups ++ "$", .letters = 1, .one_pass = true },
+        .{ .pattern = "^(?:" ++ groups ++ "){40}$", .letters = 40, .one_pass = false },
     }) |case| {
         var regexp = try re2.compile(gpa, case.pattern);
         defer regexp.deinit();
         try std.testing.expectEqual(case.one_pass, regexp.onepass != null);
-        try std.testing.expect(try regexp.matchScratch(&scratch, "é"));
-        try std.testing.expect(!try regexp.matchScratch(&scratch, "1"));
+        const text = repeated("é", 40)[0 .. case.letters * "é".len];
+        try std.testing.expect(try regexp.matchScratch(&scratch, text));
+        try std.testing.expect(!try regexp.matchScratch(&scratch, text[0 .. text.len - "é".len]));
     }
 }
 
@@ -297,15 +299,44 @@ fn compileAndMatch(pattern: []const u8, failure: *?anyerror) void {
     if (regexp.matchScratch(&scratch, "a")) |_| {} else |err| failure.* = err;
 }
 
+/// Patterns with a tree of the height `height`: nested groups, nested repeats
+/// and both, around one letter.
+fn highPatterns(comptime height: usize) [3][]const u8 {
+    const levels = height - 1;
+    return comptime .{
+        // A capture group is one level.
+        repeated("(", levels) ++ "a" ++ repeated(")", levels),
+        // A repeat is one level, and a group that does not capture none.
+        repeated("(?:", levels) ++ "a" ++ repeated(")*)+", levels / 2) ++ repeated(")*", levels % 2),
+        // A concatenation in a capture group under a repeat: three levels.
+        repeated("(b", levels / 3) ++ repeated("(", levels % 3) ++ "a" ++ repeated(")", levels % 3) ++ repeated("){1,1}", levels / 3),
+    };
+}
+
+test "cel.re2 refuses a pattern whose tree is higher than 250" {
+    for (highPatterns(250)) |pattern| {
+        errdefer std.debug.print("pattern {s}\n", .{pattern});
+        var regexp = try re2.compile(gpa, pattern);
+        regexp.deinit();
+    }
+    for (highPatterns(251)) |pattern| {
+        errdefer std.debug.print("pattern {s}\n", .{pattern});
+        try std.testing.expectError(error.NestingDepth, re2.compile(gpa, pattern));
+    }
+}
+
 test "the deepest patterns of cel.re2 compile within a bounded stack" {
-    for ([_]struct { pattern: []const u8, stack: usize }{
-        // A counted repeat makes a tree as deep as its count.
-        .{ .pattern = "a{0,1000}", .stack = 1 << 20 },
-        // The parser bounds the height of its tree to 1000.
-        .{ .pattern = repeated("(", 998) ++ "a{0,1000}" ++ repeated(")", 998), .stack = 4 << 20 },
-    }) |case| {
+    const deepest = highPatterns(250) ++ [_][]const u8{
+        // A counted repeat makes a tree as deep as its count, and a chain of
+        // empty instructions is as long as the program.
+        "a{0,1000}",
+        repeated("(", 248) ++ "a{0,1000}" ++ repeated(")", 248),
+        "^" ++ repeated("()", 300) ++ "a$",
+    };
+    for (deepest) |pattern| {
+        errdefer std.debug.print("pattern {s}\n", .{pattern});
         var failure: ?anyerror = null;
-        const thread = try std.Thread.spawn(.{ .stack_size = case.stack }, compileAndMatch, .{ case.pattern, &failure });
+        const thread = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, compileAndMatch, .{ pattern, &failure });
         thread.join();
         try std.testing.expectEqual(null, failure);
     }

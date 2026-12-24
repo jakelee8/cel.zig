@@ -1,6 +1,7 @@
-// Changed for cel.zig, see CHANGES.md: a limit on the class ranges, the folding
-// of a class walks the fold table, the build without the Unicode tables, and
-// the search for `:]` is linear in the pattern.
+// Changed for cel.zig, see CHANGES.md: a limit on the class ranges, a lower
+// limit on the height of the tree, the folding of a class walks the fold table,
+// the build without the Unicode tables, and the search for `:]` is linear in
+// the pattern.
 //! The regular-expression parser: turns a pattern string into an AST,
 //! faithfully porting Go's `regexp/syntax.parse`.
 //!
@@ -33,7 +34,9 @@ const Flags = ast.Flags;
 const max_rune: u21 = unicode.max_rune;
 
 // Resource limits, exactly Go's (parse.go).
-const max_height: u32 = 1000; // Go's maxHeight: max parse-tree height
+// Max parse-tree height, 1000 in Go. The passes over the tree recurse once per
+// level, so it bounds their stack.
+const max_height: u32 = small_engine.max_group_depth;
 const max_size: i64 = (128 << 20) / inst_size; // Go's maxSize: program-size budget in Insts
 const inst_size = 5 * 8; // Go's instSize
 const max_runes: usize = (128 << 20) / rune_size; // Go's maxRunes: 128 MB budget of runes

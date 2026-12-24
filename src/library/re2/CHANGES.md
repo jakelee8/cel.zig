@@ -13,6 +13,7 @@ A search charges the meter of the allocator of its `Scratch`, so a budget, a dea
 
 ## Limits of a pattern
 
+- A pattern whose syntax tree is higher than 250 is `NestingDepth`, where Go's limit is 1000. A capture group, a repeat, a concatenation and an alternation are one level each, and a group that does not capture is none. The passes over the tree recurse once per level, so the limit bounds their stack. The small engine has the same limit for groups.
 - A pattern whose program would need more than 10,000 instructions is `TooLarge`. The instructions are counted on the parsed pattern, before the repeats are written out (`compile.zig`, `size`).
 - A pattern whose classes append more than 200,000 ranges is `TooLarge`, and the parser stops there. A range counts when the parser appends it, the ranges of case folds included.
 - The one-pass analysis gives up when its dispatch tables pass 200,000 ranges, and another engine runs the pattern with the same result.
@@ -20,7 +21,10 @@ A search charges the meter of the allocator of its `Scratch`, so a budget, a dea
 
 ## Stack
 
-`compile.zig` holds the open nodes of the tree on the heap. A counted repeat makes a tree as deep as its count, and a recursion needed over 4 MiB of Debug stack for `a{0,1000}`. The other passes recurse over the tree of the parser, whose height is at most 1000.
+Two passes recurse in proportion to something that the height does not bound, and hold their open nodes on the heap:
+
+- `compile.zig`: a counted repeat makes a tree as deep as its count.
+- `onepass.zig`: a chain of instructions that consume nothing can be as long as the program.
 
 ## Case folding
 
@@ -35,3 +39,4 @@ With `cel_options.regex_unicode = false` in the root file (`../../options.zig`),
 - `testing.zig` is new: searches with their own `Scratch` for the tests.
 - The tests of replacement and splitting are gone.
 - The tests with programs above 10,000 instructions use smaller programs, and one of them expects `TooLarge`.
+- The tests of the height boundary use 250 in place of 1000.

@@ -1,5 +1,5 @@
 // Changed for cel.zig, see CHANGES.md: the analysis gives up when its tables
-// pass the limit on class ranges.
+// pass the limit on class ranges, and holds its open instructions on the heap.
 //! "One-pass" regular-expression analysis, porting Go's `regexp/onepass.go`.
 //!
 //! Some (always *anchored*) regexps can be analyzed to prove that at every
@@ -235,15 +235,47 @@ const Builder = struct {
         b.ranges_left -|= n;
     }
 
-    fn check(b: *Builder, pc: u32, m: []bool) error{OutOfMemory}!bool {
-        if (b.ranges_left == 0) return false;
-        if (b.visit_queue.contains(pc)) return true;
-        b.visit_queue.insert(pc);
+    /// An instruction that the analysis has to visit, or to finish after the
+    /// instructions that follow it.
+    const Open = struct { pc: u32, finish: bool = false };
+
+    /// Analyzes each instruction that `root` reaches without consuming a rune,
+    /// its successors before it. False when the program is not one-pass. The
+    /// open instructions are on the heap: their chain can be as long as the
+    /// program.
+    fn check(b: *Builder, root: u32, m: []bool) error{OutOfMemory}!bool {
+        var open: std.ArrayList(Open) = .empty;
+        try open.append(b.al, .{ .pc = root });
+        while (open.pop()) |next| {
+            const pc = next.pc;
+            if (!next.finish) {
+                if (b.ranges_left == 0) return false;
+                if (b.visit_queue.contains(pc)) continue;
+                b.visit_queue.insert(pc);
+                const inst = &b.p.insts[pc];
+                // The last one appended is visited first.
+                switch (inst.op) {
+                    .alt, .alt_match => {
+                        try open.appendSlice(b.al, &.{ .{ .pc = pc, .finish = true }, .{ .pc = inst.arg }, .{ .pc = inst.out } });
+                        continue;
+                    },
+                    .capture, .nop, .empty_width => {
+                        try open.appendSlice(b.al, &.{ .{ .pc = pc, .finish = true }, .{ .pc = inst.out } });
+                        continue;
+                    },
+                    else => {},
+                }
+            }
+            if (!try b.analyze(pc, m)) return false;
+        }
+        return true;
+    }
+
+    /// Analyzes one instruction, whose successors are analyzed.
+    fn analyze(b: *Builder, pc: u32, m: []bool) error{OutOfMemory}!bool {
         const inst = &b.p.insts[pc];
         switch (inst.op) {
             .alt, .alt_match => {
-                var ok = try b.check(inst.out, m);
-                if (ok) ok = try b.check(inst.arg, m);
                 var match_out = m[inst.out];
                 var match_arg = m[inst.arg];
                 if (match_out and match_arg) return false;
@@ -263,14 +295,12 @@ const Builder = struct {
                 b.one_pass_runes[pc] = mr.merged;
                 inst.next = mr.next;
                 b.ranges_left -|= mr.next.len;
-                if (mr.next.len > 0 and mr.next[0] == merge_failed) return false;
-                return ok;
+                return mr.next.len == 0 or mr.next[0] != merge_failed;
             },
             .capture, .nop, .empty_width => {
-                const ok = try b.check(inst.out, m);
                 m[pc] = m[inst.out];
                 try b.fill(pc, b.one_pass_runes[inst.out], inst.out);
-                return ok;
+                return true;
             },
             .match, .fail => {
                 m[pc] = inst.op == .match;

@@ -23,9 +23,9 @@ pub const Error = std.mem.Allocator.Error || error{
     InvalidPattern,
 };
 
-/// Deepest nesting of groups. It bounds the recursion of the parser and of the
-/// code generator.
-const max_group_depth = 250;
+/// Deepest nesting of groups, and highest syntax tree of the `cel.re2` engine.
+/// It bounds the recursion of the parsers and of the code generators.
+pub const max_group_depth = 250;
 /// Largest count of one `{n,m}` repeat, as in RE2.
 const max_repeat = 1000;
 /// Largest program, also of the `cel.re2` engine. It bounds the memory of a

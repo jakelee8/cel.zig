@@ -1,5 +1,5 @@
 // Changed for cel.zig, see CHANGES.md: an accepted case above the limit on
-// instructions is now `TooLarge`.
+// instructions is `TooLarge`, and the height boundaries are at 250.
 //! Parser resource limits: Go's checkLimits (rune budget, program-size
 //! estimate with its numRegexp / repeats gates, tree height) and the
 //! factor recursion. Every expectation was recorded from Go 1.27.1
@@ -94,14 +94,14 @@ fn expectParses(parts: []const Part) !void {
 
 // --- P1: factor recursion depth ---
 
-test "limits: factor recursion boundary (height 1000)" {
-    // '.'*999+'x|'+'.'*999+'y' → Go OK ni=1002; with 1000 dots → NestingDepth.
-    try expectOk(&.{ .{ .s = ".", .n = 999 }, .{ .s = "x|" }, .{ .s = ".", .n = 999 }, .{ .s = "y" } }, .perl, 1002);
-    try expectErr(&.{ .{ .s = ".", .n = 1000 }, .{ .s = "x|" }, .{ .s = ".", .n = 1000 }, .{ .s = "y" } }, .perl, error.NestingDepth);
-    try expectErr(&.{ .{ .s = ".", .n = 1000 }, .{ .s = "x|" }, .{ .s = ".", .n = 1000 }, .{ .s = "y" } }, .posix, error.NestingDepth);
-    // '(?:'+'[ab]'*999+'x|'+'[ab]'*999+'y)' → Go OK ni=1002; 1000 → NestingDepth.
-    try expectOk(&.{ .{ .s = "(?:" }, .{ .s = "[ab]", .n = 999 }, .{ .s = "x|" }, .{ .s = "[ab]", .n = 999 }, .{ .s = "y)" } }, .perl, 1002);
-    try expectErr(&.{ .{ .s = "(?:" }, .{ .s = "[ab]", .n = 1000 }, .{ .s = "x|" }, .{ .s = "[ab]", .n = 1000 }, .{ .s = "y)" } }, .perl, error.NestingDepth);
+test "limits: factor recursion boundary (height 250)" {
+    // '.'*249+'x|'+'.'*249+'y' → ni=252; with 250 dots → NestingDepth.
+    try expectOk(&.{ .{ .s = ".", .n = 249 }, .{ .s = "x|" }, .{ .s = ".", .n = 249 }, .{ .s = "y" } }, .perl, 252);
+    try expectErr(&.{ .{ .s = ".", .n = 250 }, .{ .s = "x|" }, .{ .s = ".", .n = 250 }, .{ .s = "y" } }, .perl, error.NestingDepth);
+    try expectErr(&.{ .{ .s = ".", .n = 250 }, .{ .s = "x|" }, .{ .s = ".", .n = 250 }, .{ .s = "y" } }, .posix, error.NestingDepth);
+    // '(?:'+'[ab]'*249+'x|'+'[ab]'*249+'y)' → ni=252; 250 → NestingDepth.
+    try expectOk(&.{ .{ .s = "(?:" }, .{ .s = "[ab]", .n = 249 }, .{ .s = "x|" }, .{ .s = "[ab]", .n = 249 }, .{ .s = "y)" } }, .perl, 252);
+    try expectErr(&.{ .{ .s = "(?:" }, .{ .s = "[ab]", .n = 250 }, .{ .s = "x|" }, .{ .s = "[ab]", .n = 250 }, .{ .s = "y)" } }, .perl, error.NestingDepth);
 }
 
 test "limits: deep factor recursion does not overflow the native stack" {
@@ -113,11 +113,11 @@ test "limits: deep factor recursion does not overflow the native stack" {
 // --- tree height ---
 
 test "limits: group nesting boundary" {
-    // '('*999+'a'+')'*999 → Go OK ni=2001 (Perl and POSIX); 1000 → NestingDepth.
-    try expectOk(&.{ .{ .s = "(", .n = 999 }, .{ .s = "a" }, .{ .s = ")", .n = 999 } }, .perl, 2001);
-    try expectOk(&.{ .{ .s = "(", .n = 999 }, .{ .s = "a" }, .{ .s = ")", .n = 999 } }, .posix, 2001);
-    try expectErr(&.{ .{ .s = "(", .n = 1000 }, .{ .s = "a" }, .{ .s = ")", .n = 1000 } }, .perl, error.NestingDepth);
-    try expectErr(&.{ .{ .s = "(", .n = 1000 }, .{ .s = "a" }, .{ .s = ")", .n = 1000 } }, .posix, error.NestingDepth);
+    // '('*249+'a'+')'*249 → ni=501 (Perl and POSIX); 250 → NestingDepth.
+    try expectOk(&.{ .{ .s = "(", .n = 249 }, .{ .s = "a" }, .{ .s = ")", .n = 249 } }, .perl, 501);
+    try expectOk(&.{ .{ .s = "(", .n = 249 }, .{ .s = "a" }, .{ .s = ")", .n = 249 } }, .posix, 501);
+    try expectErr(&.{ .{ .s = "(", .n = 250 }, .{ .s = "a" }, .{ .s = ")", .n = 250 } }, .perl, error.NestingDepth);
+    try expectErr(&.{ .{ .s = "(", .n = 250 }, .{ .s = "a" }, .{ .s = ")", .n = 250 } }, .posix, error.NestingDepth);
     // Non-capturing groups add no height: '(?:'*1000+'a'+')'*1000 → Go OK ni=3.
     try expectOk(&.{ .{ .s = "(?:", .n = 1000 }, .{ .s = "a" }, .{ .s = ")", .n = 1000 } }, .perl, 3);
 }

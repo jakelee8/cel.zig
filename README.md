@@ -240,7 +240,7 @@ A `wasm32-freestanding` build has no clock and no deadline. The budget, the cost
 | Protobuf decoding | 100 levels | error |
 | Precision in `format` | 1000 | error |
 | Regular expression, small engine | groups nest to 250, a repeat count to 1000, 10,000 instructions | `TypeMismatch` |
-| Regular expression, `cel.re2` | a tree height of 1000 as in Go, repeat counts whose product is 1000, 10,000 instructions, 200,000 class ranges | `TypeMismatch` |
+| Regular expression, `cel.re2` | a syntax tree 250 high, repeat counts whose product is 1000, 10,000 instructions, 200,000 class ranges | `TypeMismatch` |
 
 ### Regular expressions
 
@@ -254,12 +254,14 @@ A host function named `matches` is in front of both engines. A program keeps the
 
 | | Small engine (default) | `cel.re2` |
 |---|---|---|
-| Syntax | anchors, `\b`, classes, Perl and POSIX classes, groups, counted repeats, flags `i m s U` | RE2, as Go accepts it |
+| Syntax | anchors, `\b`, classes, Perl and POSIX classes, groups, counted repeats, flags `i m s U` | RE2, as Go accepts it up to the limits below |
 | `\pL`, `\p{Greek}`, octal escapes | invalid | accepted |
 | `a{`, `a{,3}`, `a{x}` | invalid | literal text |
 | `(?i)` | ASCII, U+017F and U+212A; most other non-ASCII characters are invalid | all of Unicode |
 | Text that is not valid UTF-8 | `TypeMismatch` | each bad byte reads as U+FFFD |
 | `find`, `findAll`, `regex.*` | not available | available |
+
+`cel.re2` has three limits of its own. A pattern is invalid when its syntax tree is higher than 250 (Go allows 1000), when its program needs more than 10,000 instructions, or when its classes append more than 200,000 ranges. In the tree, a capture group, a repeat, a concatenation and an alternation are one level each. The height limit bounds the stack: the deepest pattern compiles and matches within 1 MiB, also in a Debug build.
 
 The small engine takes two things otherwise than RE2:
 
