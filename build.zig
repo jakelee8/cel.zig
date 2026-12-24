@@ -19,11 +19,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // A freestanding target has no libc and no process to run a benchmark in.
+    const freestanding = target.result.os.tag == .freestanding;
+
     const cel_mod = b.addModule("cel", .{
         .root_source_file = b.path("src/cel.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
+        .link_libc = if (freestanding) null else true,
     });
 
     const lib = b.addLibrary(.{
@@ -47,7 +50,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     perf_exe.root_module.addImport("cel", cel_mod);
-    b.installArtifact(perf_exe);
+    if (!freestanding) b.installArtifact(perf_exe);
 
     const example_exe = b.addExecutable(.{
         .name = "cel-example",
