@@ -662,10 +662,8 @@ const Checker = struct {
     pub const TypeMapping = typing.TypeMapping;
 
     const OpenType = struct {
+        /// The type as it was then, with its free parameters.
         type: types.TypeRef,
-        /// What the text of the part alone would give it: `dyn` for each free
-        /// parameter.
-        alone: types.TypeRef,
         /// The branch of a conditional, null for the value of a binding.
         branch: ?ast.Index,
     };
@@ -673,8 +671,9 @@ const Checker = struct {
     /// Notes the type of a branch or of the value of a binding when a type
     /// parameter is free in it, which the rest of the expression can fix.
     pub fn noteOpen(self: *Checker, ty: types.TypeRef, branch: ?ast.Index) Error!void {
-        if (!self.env.types.holdsTypeParam(try self.substituteType(ty, false))) return;
-        try self.open_types.append(self.allocator, .{ .type = ty, .alone = try self.substituteType(ty, true), .branch = branch });
+        const now = try self.substituteType(ty, false);
+        if (!self.env.types.holdsTypeParam(now)) return;
+        try self.open_types.append(self.allocator, .{ .type = now, .branch = branch });
     }
 
     /// `scope.pushName`, for the name that a macro binds.
@@ -688,12 +687,30 @@ const Checker = struct {
     fn judgeOpenTypes(self: *Checker) Error!bool {
         var binding = false;
         for (self.open_types.items) |open| {
-            if (try self.substituteType(open.type, true) == open.alone) continue;
+            if (!self.wasFixed(open.type, try self.substituteType(open.type, false))) continue;
             if (open.branch) |branch| {
                 try self.free_branches.put(self.allocator, branch, {});
             } else binding = true;
         }
         return binding;
+    }
+
+    /// Whether `after`, a substitution of `before`, has another type where
+    /// `before` has a type parameter: `dyn` too, which keeps a later part from
+    /// choosing. A parameter that became another one is still free.
+    fn wasFixed(self: *Checker, before: types.TypeRef, after: types.TypeRef) bool {
+        if (before == after) return false;
+        const spec = self.env.types.spec(after);
+        return switch (self.env.types.spec(before)) {
+            .type_param => spec != .type_param,
+            .list => |element| self.wasFixed(element, spec.list),
+            .map => |map| self.wasFixed(map.key, spec.map.key) or self.wasFixed(map.value, spec.map.value),
+            .abstract => |abstract| for (abstract.params, spec.abstract.params) |param, other| {
+                if (self.wasFixed(param, other)) break true;
+            } else false,
+            .wrapper => |inner| self.wasFixed(inner, spec.wrapper),
+            else => unreachable,
+        };
     }
 
     const StaticResolution = check_overload.StaticResolution();

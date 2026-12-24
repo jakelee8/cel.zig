@@ -2239,6 +2239,10 @@ test "no rewrite is made where a later part gives a binding its type" {
         defer program.deinit();
         try std.testing.expect(!program.fixes_binding_type and program.free_branches.count() == 0);
     }
+    // Fixed to `dyn`: alone, a later part could still give `[]` another type.
+    var program = try checker.compile(allocator, &environment, "true ? [] : [1, 'a']");
+    defer program.deinit();
+    try std.testing.expectEqual(1, program.free_branches.count());
 }
 
 test "bindings that read the one before twice are residualized in linear time" {
