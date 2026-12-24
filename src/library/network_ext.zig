@@ -20,6 +20,7 @@ const IPValue = struct {
 
 const CIDRValue = struct {
     family: Family,
+    /// The address as it was written, with the bits beyond the prefix.
     bytes: [16]u8,
     prefix_len: u8,
 };
@@ -337,11 +338,10 @@ fn parseCIDR(text: []const u8) value.RuntimeError!CIDRValue {
     const prefix_text = text[slash + 1 ..];
     if (prefix_text.len == 0) return value.RuntimeError.TypeMismatch;
 
-    var ip = try parseIP(ip_text);
+    const ip = try parseIP(ip_text);
     const prefix = std.fmt.parseInt(u8, prefix_text, 10) catch return value.RuntimeError.TypeMismatch;
     const max_prefix: u8 = if (ip.family == .ipv4) 32 else 128;
     if (prefix > max_prefix) return value.RuntimeError.TypeMismatch;
-    ip.bytes = maskedBytes(ip.bytes, ip.family, prefix);
     return .{
         .family = ip.family,
         .bytes = ip.bytes,
@@ -471,10 +471,14 @@ fn maskCIDR(cidr: CIDRValue) CIDRValue {
 
 fn cidrContainsIP(cidr: CIDRValue, ip: IPValue) bool {
     // IPv4 addresses share their first 12 bytes, so all 16 compare in both families.
-    return ip.family == cidr.family and
-        std.mem.eql(u8, &maskedBytes(ip.bytes, cidr.family, cidr.prefix_len), &cidr.bytes);
+    return ip.family == cidr.family and std.mem.eql(
+        u8,
+        &maskedBytes(ip.bytes, cidr.family, cidr.prefix_len),
+        &maskedBytes(cidr.bytes, cidr.family, cidr.prefix_len),
+    );
 }
 
+/// Whether the two overlap and the prefix of `outer` is not the longer one.
 fn cidrContainsCIDR(outer: CIDRValue, inner: CIDRValue) bool {
     return outer.prefix_len <= inner.prefix_len and
         cidrContainsIP(outer, .{ .family = inner.family, .bytes = inner.bytes });
@@ -761,9 +765,9 @@ test "cidr() parsing and string() roundtrip" {
         .{ .expr = "string(cidr('::/0'))", .expected = "::/0" },
         .{ .expr = "string(cidr('::1/128'))", .expected = "::1/128" },
         .{ .expr = "string(cidr('fe80::/10'))", .expected = "fe80::/10" },
-        // masking: host bits get zeroed
-        .{ .expr = "string(cidr('10.1.2.3/8'))", .expected = "10.0.0.0/8" },
-        .{ .expr = "string(cidr('192.168.1.99/24'))", .expected = "192.168.1.0/24" },
+        // The address stays as it is written.
+        .{ .expr = "string(cidr('10.1.2.3/8'))", .expected = "10.1.2.3/8" },
+        .{ .expr = "string(cidr('192.168.1.99/24'))", .expected = "192.168.1.99/24" },
     };
     for (cases) |case| {
         const got = try evalExpectString(&environment, &activation, case.expr);
@@ -892,9 +896,8 @@ test "cidr.ip() extracts network address" {
         .{ .expr = "string(cidr('192.168.1.0/24').ip())", .expected = "192.168.1.0" },
         .{ .expr = "string(cidr('0.0.0.0/0').ip())", .expected = "0.0.0.0" },
         .{ .expr = "string(cidr('255.255.255.255/32').ip())", .expected = "255.255.255.255" },
-        // host bits are masked away during parsing
-        .{ .expr = "string(cidr('10.1.2.3/8').ip())", .expected = "10.0.0.0" },
-        .{ .expr = "string(cidr('2001:db8::1/32').ip())", .expected = "2001:db8::" },
+        .{ .expr = "string(cidr('10.1.2.3/8').ip())", .expected = "10.1.2.3" },
+        .{ .expr = "string(cidr('2001:db8::1/32').ip())", .expected = "2001:db8::1" },
         .{ .expr = "string(cidr('::/0').ip())", .expected = "::" },
         .{ .expr = "string(cidr('::1/128').ip())", .expected = "::1" },
     };
@@ -944,13 +947,46 @@ test "cidr.masked() zeroes host bits" {
         .{ .expr = "string(cidr('2001:db8::/32').masked())", .expected = "2001:db8::/32" },
         .{ .expr = "string(cidr('::/0').masked())", .expected = "::/0" },
         .{ .expr = "string(cidr('::1/128').masked())", .expected = "::1/128" },
-        // masked() is idempotent: host bits already zeroed during cidr parse
+        // masked() zeroes the bits beyond the prefix.
         .{ .expr = "string(cidr('10.1.2.3/8').masked())", .expected = "10.0.0.0/8" },
     };
     for (cases) |case| {
         const got = try evalExpectString(&environment, &activation, case.expr);
         defer std.testing.allocator.free(got);
         try std.testing.expectEqualStrings(case.expected, got);
+    }
+}
+
+test "a CIDR keeps the address as it is written, and contains by its prefix" {
+    var environment = try setupEnv();
+    defer environment.deinit();
+    var activation = Activation.init(std.testing.allocator);
+    defer activation.deinit();
+
+    const cases = [_][]const u8{
+        "string(cidr('192.168.1.5/24')) == '192.168.1.5/24' && string(cidr('2001:db8::5/32')) == '2001:db8::5/32'",
+        "cidr('192.168.1.5/24').ip() == ip('192.168.1.5') && cidr('2001:db8::5/32').ip() == ip('2001:db8::5')",
+        "cidr('192.168.1.5/24').masked() == cidr('192.168.1.0/24') && cidr('2001:db8::5/32').masked() == cidr('2001:db8::/32')",
+        "cidr('192.168.1.5/24') != cidr('192.168.1.0/24') && cidr('2001:db8::5/32') != cidr('2001:db8::/32')",
+        "cidr('192.168.1.5/24') == cidr('192.168.1.5/24') && cidr('2001:db8::5/32') == cidr('2001:db8::5/32')",
+        "cidr('192.168.1.5/24') in [cidr('192.168.1.5/24')] && !(cidr('192.168.1.5/24') in [cidr('192.168.1.6/24')])",
+        "[cidr('2001:db8::5/32')].exists(c, c == cidr('2001:db8::5/32')) && ![cidr('2001:db8::5/32')].exists(c, c == cidr('2001:db8::/32'))",
+        "cidr('192.168.1.5/24').prefixLength() == 24 && cidr('2001:db8::5/32').prefixLength() == 32",
+        "cidr('192.168.1.5/24').containsIP(ip('192.168.1.200')) && cidr('192.168.1.5/24').containsIP('192.168.1.0')",
+        "!cidr('192.168.1.5/24').containsIP(ip('192.168.2.5')) && !cidr('192.168.1.5/24').containsIP(ip('2001:db8::5'))",
+        "cidr('2001:db8::5/32').containsIP(ip('2001:db8:ffff::1')) && !cidr('2001:db8::5/32').containsIP('2001:db9::5')",
+        "cidr('192.168.1.5/24').containsCIDR(cidr('192.168.1.200/25')) && cidr('192.168.1.5/24').containsCIDR('192.168.1.0/24')",
+        "!cidr('192.168.1.5/24').containsCIDR('192.168.1.5/23') && !cidr('192.168.1.5/24').containsCIDR('192.168.2.5/24')",
+        "cidr('2001:db8::5/32').containsCIDR('2001:db8:1::9/48') && !cidr('2001:db8::5/32').containsCIDR('2001:db8::5/31')",
+        "isCIDR('192.168.1.5/24') && isCIDR(cidr('2001:db8::5/32'))",
+    };
+    for (cases) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        var program = try compile_mod.compile(std.testing.allocator, &environment, source);
+        defer program.deinit();
+        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expect(result.bool);
     }
 }
 

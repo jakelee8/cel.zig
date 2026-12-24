@@ -43,7 +43,7 @@ Beyond the CEL standard library:
 | **maps** | merge |
 | **format** | named and positional format strings |
 | **hash** | fnv64a, md5, sha256 |
-| **network** | IP/CIDR parsing, containment |
+| **network** | IP/CIDR parsing, containment. A CIDR keeps its address as written, which `ip()`, `string()` and `==` read |
 | **semver** | parse, compare, validate |
 | **url** | parse, component access |
 | **jsonpatch** | RFC 6902 patch application |
