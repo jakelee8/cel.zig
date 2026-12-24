@@ -654,12 +654,17 @@ const Checker = struct {
             const id = self.ast.name_segments.items[name_ref.segments.start];
             if (self.scope.lookupName(.{ .ident = id })) |ty| return ty;
         }
-        var name_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer name_storage.deinit(self.allocator);
-        var name_small: [256]u8 = undefined;
-        const name = try self.joinNameRefInto(name_ref, &name_storage, name_small[0..]);
-        const named = try resolve.lookupName(Error, self, name, name_ref.absolute) orelse return Error.UndefinedIdentifier;
+        const named = try self.lookupIdent(name_ref) orelse return Error.UndefinedIdentifier;
         return named.type;
+    }
+
+    /// The declaration or type that an identifier which no macro binds names.
+    fn lookupIdent(self: *Checker, name_ref: ast.NameRef) Error!?resolve.Named {
+        var storage: std.ArrayListUnmanaged(u8) = .empty;
+        defer storage.deinit(self.allocator);
+        var small: [256]u8 = undefined;
+        const name = try self.joinNameRefInto(name_ref, &storage, small[0..]);
+        return resolve.lookupName(Error, self, name, name_ref.absolute);
     }
 
     /// What the value of the node denotes, when it is a type value and the
@@ -671,11 +676,7 @@ const Checker = struct {
             .ident => |name_ref| {
                 if (!name_ref.absolute and name_ref.segments.len == 1 and
                     self.scope.binds(self.ast.name_segments.items[name_ref.segments.start])) return null;
-                var storage: std.ArrayListUnmanaged(u8) = .empty;
-                defer storage.deinit(self.allocator);
-                var small: [256]u8 = undefined;
-                const name = try self.joinNameRefInto(name_ref, &storage, small[0..]);
-                const named = try resolve.lookupName(Error, self, name, name_ref.absolute) orelse return null;
+                const named = try self.lookupIdent(name_ref) orelse return null;
                 return named.denotes;
             },
             .select => |select| {

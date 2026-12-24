@@ -920,6 +920,7 @@ pub const Env = struct {
         return parent.findDynamicFunctionIn(query_env, depth + 1, rank, name, receiver_style, params);
     }
 
+    /// `findOverload` under each prefix of `name`, with its note on types.
     pub fn findOverloadScoped(
         self: *const Env,
         allocator: std.mem.Allocator,
