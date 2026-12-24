@@ -1007,7 +1007,7 @@ const Evaluator = struct {
     /// Runs the static overload at `ref` when its parameters fit the values,
     /// else null. A static type can be wrong at run time, so no host function
     /// gets a value that it did not declare.
-    fn runOverload(self: *Evaluator, ref: env.ResolutionRef, args: []const value.Value) env.EvalError!?value.Value {
+    noinline fn runOverload(self: *Evaluator, ref: env.ResolutionRef, args: []const value.Value) env.EvalError!?value.Value {
         const found = self.program.env.declaredOverload(ref);
         for (found.decl.params, args) |param, arg| {
             if (!accepts(self.program.env, found.types, param, arg)) return null;

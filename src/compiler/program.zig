@@ -127,7 +127,8 @@ pub const Program = struct {
     candidates: std.ArrayListUnmanaged(env.ResolutionRef) = .empty,
     /// The entries of `names`, one for each node that names something.
     names: std.ArrayListUnmanaged(Name) = .empty,
-    /// For each node one more than its place in `names`, 0 for none.
+    /// For each node one more than its place in `names`, 0 for none. Empty
+    /// when `names` is.
     name_of: []u32 = &.{},
     /// The container of the compile.
     container: []u8 = &.{},
@@ -168,6 +169,7 @@ pub const Program = struct {
     /// The text of a type of a node, which the caller owns.
     /// What the name at `index` means, when the node is one.
     pub fn nameAt(self: *const Program, index: ast.Index) ?*const Name {
+        if (self.name_of.len == 0) return null;
         const at = self.name_of[@backingInt(index)];
         return if (at == 0) null else &self.names.items[at - 1];
     }

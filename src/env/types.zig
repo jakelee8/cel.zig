@@ -218,6 +218,8 @@ const Items = struct {
 
     /// Reads no length, which `append` writes.
     fn at(self: *const Items, index: u32) TypeSpec {
+        // The types of most environments are all here.
+        if (index < first_block) return self.blocks[0].?[index];
         const place = blockOf(index);
         return self.blocks[place.block].?[place.offset];
     }

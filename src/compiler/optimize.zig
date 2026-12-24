@@ -77,7 +77,7 @@ fn replaceWithLiteral(program: *Program, index: ast.Index, data: ast.Data) void 
     program.ast.nodes.items[i].data = data;
     program.call_resolution.items[i] = .none;
     program.operator_resolution.items[i] = null;
-    program.name_of[i] = 0;
+    if (program.name_of.len != 0) program.name_of[i] = 0;
     destroyPrepared(program, i);
 }
 
@@ -91,7 +91,7 @@ fn replaceWithNode(program: *Program, bindings: *static_bool.Bindings, index: as
     program.call_resolution.items[i] = program.call_resolution.items[from];
     program.operator_resolution.items[i] = program.operator_resolution.items[from];
     program.node_types[i] = program.node_types[from];
-    program.name_of[i] = program.name_of[from];
+    if (program.name_of.len != 0) program.name_of[i] = program.name_of[from];
     destroyPrepared(program, i);
     if (from < program.prepared.items.len) {
         // Owned, so it moves.

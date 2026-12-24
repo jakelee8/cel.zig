@@ -174,9 +174,8 @@ fn compileParsedMode(
 
     var names: std.ArrayListUnmanaged(Name) = .empty;
     errdefer names.deinit(analysis_allocator);
-    const name_of = try analysis_allocator.alloc(u32, tree.nodes.items.len);
+    var name_of: []u32 = &.{};
     errdefer analysis_allocator.free(name_of);
-    @memset(name_of, 0);
 
     var result_denotes: ?types.Denoted = null;
     const derived_type = switch (mode) {
@@ -190,7 +189,7 @@ fn compileParsedMode(
                 .node_types = node_types,
                 .type_arguments = &type_arguments,
                 .names = &names,
-                .name_of = name_of,
+                .name_of = &name_of,
                 .candidates = &candidates,
             };
             defer {
@@ -215,7 +214,7 @@ fn compileParsedMode(
                 .node_types = node_types,
                 .type_arguments = &type_arguments,
                 .names = &names,
-                .name_of = name_of,
+                .name_of = &name_of,
                 .candidates = &candidates,
             } };
             defer {
@@ -643,7 +642,7 @@ const Checker = struct {
     call_denotes: std.AutoHashMapUnmanaged(ast.Index, types.Denoted) = .empty,
     /// What the program keeps of each name, and where each node's is.
     names: *std.ArrayListUnmanaged(Name),
-    name_of: []u32,
+    name_of: *[]u32,
     /// The static overloads of the calls that have several candidates.
     candidates: *std.ArrayListUnmanaged(env.ResolutionRef),
 
@@ -696,8 +695,12 @@ const Checker = struct {
     }
 
     fn record(self: *Checker, index: ast.Index, name: Name) std.mem.Allocator.Error!void {
+        if (self.name_of.len == 0) {
+            self.name_of.* = try self.allocator.alloc(u32, self.ast.nodes.items.len);
+            @memset(self.name_of.*, 0);
+        }
         try self.names.append(self.allocator, name);
-        self.name_of[@backingInt(index)] = @intCast(self.names.items.len);
+        self.name_of.*[@backingInt(index)] = @intCast(self.names.items.len);
     }
 
     fn checkIdent(self: *Checker, index: ast.Index, name_ref: ast.NameRef) Error!types.TypeRef {
@@ -1132,10 +1135,15 @@ const Checker = struct {
             // A matcher reads what each type is and binds none.
             var bound = InlineList(types.TypeRef, 8).init(self.allocator);
             defer bound.deinit();
-            try bound.ensureTotalCapacity(params.len);
-            for (params) |param| try bound.append(try self.boundType(param));
+            var read = params;
+            for (params) |param| {
+                if (!self.env.types.holdsTypeParam(param)) continue;
+                for (params) |each| try bound.append(try self.boundType(each));
+                read = bound.items();
+                break;
+            }
             // A receiver function has no container scope.
-            dynamic = try findDynamicFunction(self.env, self.allocator, name, absolute or receiver_style, receiver_style, bound.items());
+            dynamic = try findDynamicFunction(self.env, self.allocator, name, absolute or receiver_style, receiver_style, read);
             if (found.len != 0) self.type_mappings.rollback(mark);
         }
 
