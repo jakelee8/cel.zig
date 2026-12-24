@@ -93,16 +93,6 @@ pub fn checkIterVarCall(comptime ErrorType: type, self: anytype, index: ast.Inde
     return binding_ty;
 }
 
-/// The type of the range of a macro. A range whose type nothing has fixed, such
-/// as the element of `[]`, is bound to `dyn`.
-fn rangeType(comptime ErrorType: type, self: anytype, ty: types.TypeRef) ErrorType!types.TypeRef {
-    const end = try self.type_mappings.resolve(self.allocator, ty);
-    if (self.env.types.spec(end) != .type_param) return end;
-    const dyn = self.env.types.builtins.dyn_type;
-    try self.type_mappings.set(self.allocator, end, dyn);
-    return dyn;
-}
-
 pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.Index, call: ast.ReceiverCall) ErrorType!?types.TypeRef {
     const BindingPair = struct {
         first: types.TypeRef,
@@ -127,7 +117,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
         return null;
     }
 
-    const target_ty = try rangeType(ErrorType, self, try self.check(call.target));
+    const target_ty = try self.boundType(try self.check(call.target));
     const target_optional_inner = self.optionalInnerType(target_ty);
     const target_spec = self.env.types.spec(target_ty);
 
@@ -149,8 +139,9 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
         }
 
         self.resolutions[@backingInt(index)] = .{ .macro = .opt_flat_map };
-        if (self.optionalInnerType(body_ty) != null or self.env.types.spec(body_ty) == .dyn) {
-            return body_ty;
+        const result_ty = try self.boundType(body_ty);
+        if (self.optionalInnerType(result_ty) != null or self.env.types.spec(result_ty) == .dyn) {
+            return result_ty;
         }
         return ErrorType.InvalidMacro;
     }
@@ -356,14 +347,15 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
 }
 
 fn checkSingleEntryMapTransform(comptime ErrorType: type, self: anytype, transform_index: ast.Index, transform_ty: types.TypeRef) ErrorType!types.TypeRef {
-    return switch (self.env.types.spec(transform_ty)) {
+    const entry_ty = try self.boundType(transform_ty);
+    return switch (self.env.types.spec(entry_ty)) {
         .dyn => try self.env.types.mapOf(self.env.types.builtins.dyn_type, self.env.types.builtins.dyn_type),
         .map => switch (self.ast.node(transform_index).data) {
             .map => |range| blk: {
                 if (range.len != 1) return ErrorType.InvalidMacro;
                 const entry = self.ast.map_entries.items[range.start];
                 if (entry.optional) return ErrorType.InvalidMacro;
-                break :blk transform_ty;
+                break :blk entry_ty;
             },
             else => return ErrorType.InvalidMacro,
         },
@@ -384,6 +376,8 @@ const checker = @import("check.zig");
 const env_mod = @import("../env/env.zig");
 const comprehensions_ext = @import("../library/comprehensions_ext.zig");
 const list_ext = @import("../library/list_ext.zig");
+const set_ext = @import("../library/set_ext.zig");
+const stdlib_ext = @import("../library/stdlib_ext.zig");
 
 test "macro type inference for quantifiers returns bool" {
     var environment = try env_mod.Env.initDefault(std.testing.allocator);
@@ -582,12 +576,18 @@ test "sortBy returns same list type when lists library is installed" {
     try std.testing.expectEqual(list_int, program.result_type);
 }
 
-test "a macro over a range of a free type binds the type to dyn" {
+test "what nothing has typed, such as an element of [], is bound to dyn" {
     var environment = try env_mod.Env.initDefault(std.testing.allocator);
     defer environment.deinit();
-    try environment.addLibrary(list_ext.list_library);
-    try environment.addLibrary(comprehensions_ext.two_var_comprehensions_library);
+    for ([_]env_mod.Library{
+        list_ext.list_library,
+        set_ext.set_library,
+        stdlib_ext.string_library,
+        stdlib_ext.math_library,
+        comprehensions_ext.two_var_comprehensions_library,
+    }) |library| try environment.addLibrary(library);
     for ([_][]const u8{
+        // The range of a macro and the key of a sort.
         "[].map(x, x.map(y, y))",
         "{}.map(k, k.map(y, y))",
         "[].all(x, x.all(y, y == 1) && x == 1)",
@@ -596,11 +596,36 @@ test "a macro over a range of a free type binds the type to dyn" {
         "[].map(x, x.transformList(i, v, v))",
         "[].map(x, x.optMap(y, y))",
         "[].sortBy(e, e) == []",
+        // The body of a macro that needs an optional or a map.
+        "[].map(x, optional.of(1).optFlatMap(y, x))",
+        "[].map(x, [1].transformMapEntry(i, v, x))",
+        // An argument and a receiver of a function.
+        "[].map(x, size(x))",
+        "[].map(x, x.size())",
+        "[].map(x, x.startsWith('a'))",
+        "[].map(x, x.matches('a'))",
+        "[].map(x, int(x))",
+        "[].map(x, x.sort())",
+        "[].map(x, math.greatest(x, 1))",
+        "[].map(x, sets.contains(x, [1]))",
+        "[].map(x, optional.of(x))",
+        "[].map(x, x.orValue(1))",
+        "[].map(x, optional.of(1).or(x))",
+        // Either side of `in`.
+        "[].map(x, 1 in x)",
+        "[].map(x, x in [1])",
+        "[].map(x, x in {1: 2})",
     }) |source| {
         errdefer std.debug.print("expression: {s}\n", .{source});
         var program = try checker.compile(std.testing.allocator, &environment, source);
         program.deinit();
     }
+    try std.testing.expectError(checker.Error.InvalidBinaryOperand, checker.compile(std.testing.allocator, &environment, "[].map(x, x in x)"));
+
+    const t = environment.types.builtins;
+    var program = try checker.compile(std.testing.allocator, &environment, "[].map(x, [x, size(x)])");
+    defer program.deinit();
+    try std.testing.expectEqual(try environment.types.listOf(try environment.types.listOf(t.dyn_type)), program.result_type);
 }
 
 test "transformMapEntry infers map result when two-var library is installed" {

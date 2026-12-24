@@ -112,6 +112,17 @@ pub fn newTypeVar(comptime ErrorType: type, self: anytype) ErrorType!types.TypeR
     return self.env.types.typeParamOf(name);
 }
 
+/// What `ty` stands for. A type that nothing has fixed, such as that of the
+/// element of `[]`, is bound to `dyn`: for where the checker must know what a
+/// type is and cannot bind it by assignment.
+pub fn boundType(comptime ErrorType: type, self: anytype, ty: types.TypeRef) ErrorType!types.TypeRef {
+    const end = try self.type_mappings.resolve(self.allocator, ty);
+    if (self.env.types.spec(end) != .type_param) return end;
+    const dyn = self.env.types.builtins.dyn_type;
+    try self.type_mappings.set(self.allocator, end, dyn);
+    return dyn;
+}
+
 pub fn substituteType(comptime ErrorType: type, self: anytype, ty: types.TypeRef, type_param_to_dyn: bool) ErrorType!types.TypeRef {
     var budget: u32 = types.max_derived_type_size;
     return substituteWithin(ErrorType, self, ty, type_param_to_dyn, types.max_derived_type_depth - 1, &budget);

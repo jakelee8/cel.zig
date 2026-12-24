@@ -698,19 +698,21 @@ const Checker = struct {
                 break :blk Error.InvalidBinaryOperand;
             },
             .in_set => switch (rhs_spec) {
-                .list => |elem_ty| if (lhs == elem_ty or lhs_base == (self.unwrapWrapperType(elem_ty) orelse elem_ty) or lhs_spec == .dyn or self.env.types.spec(elem_ty) == .dyn or self.env.types.spec(elem_ty) == .type_param)
+                .list => |elem_ty| if (lhs == elem_ty or lhs_base == (self.unwrapWrapperType(elem_ty) orelse elem_ty) or lhs_spec == .dyn or lhs_spec == .type_param or self.env.types.spec(elem_ty) == .dyn or self.env.types.spec(elem_ty) == .type_param)
                     self.env.types.builtins.bool_type
                 else if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
                     resolved
                 else
                     Error.InvalidBinaryOperand,
-                .map => |m| if (lhs == m.key or lhs_base == (self.unwrapWrapperType(m.key) orelse m.key) or lhs_spec == .dyn or self.env.types.spec(m.key) == .dyn or self.env.types.spec(m.key) == .type_param)
+                .map => |m| if (lhs == m.key or lhs_base == (self.unwrapWrapperType(m.key) orelse m.key) or lhs_spec == .dyn or lhs_spec == .type_param or self.env.types.spec(m.key) == .dyn or self.env.types.spec(m.key) == .type_param)
                     self.env.types.builtins.bool_type
                 else if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
                     resolved
                 else
                     Error.InvalidBinaryOperand,
                 .dyn => self.env.types.builtins.bool_type,
+                // A value is no member of itself, whatever its type.
+                .type_param => if (lhs != rhs) self.env.types.builtins.bool_type else Error.InvalidBinaryOperand,
                 else => if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
                     resolved
                 else
@@ -888,7 +890,7 @@ const Checker = struct {
         var args = InlineList(types.TypeRef, 8).init(self.allocator);
         defer args.deinit();
         try self.checkArgs(call.args, &args);
-        return try self.resolveFunction(index, joined_name, call.name.absolute, false, args.items()) orelse Error.InvalidCall;
+        return try self.resolveFunction(index, joined_name, call.name.absolute, false, args.itemsMut()) orelse Error.InvalidCall;
     }
 
     /// A call of a strong enum's name converts its argument to the enum.
@@ -919,7 +921,7 @@ const Checker = struct {
         name: []const u8,
         absolute: bool,
         receiver_style: bool,
-        params: []const types.TypeRef,
+        params: []types.TypeRef,
     ) Error!?types.TypeRef {
         const static = if (receiver_style)
             try self.resolveStaticOverload(name, true, params)
@@ -932,6 +934,8 @@ const Checker = struct {
             } };
             return resolved.result;
         }
+        // A matcher reads what each type is and binds none.
+        for (params) |*param| param.* = try self.boundType(param.*);
         // A receiver function has no container scope.
         if (try findDynamicFunction(self.env, self.allocator, name, absolute or receiver_style, receiver_style, params)) |resolved| {
             self.resolutions[@backingInt(index)] = .{ .dynamic = .{
@@ -1003,7 +1007,7 @@ const Checker = struct {
                 }
                 try self.checkArgs(call.args, &args);
                 args_checked = true;
-                if (try self.resolveFunction(index, qualified.text, qualified.absolute, false, args.items()[1..])) |result| {
+                if (try self.resolveFunction(index, qualified.text, qualified.absolute, false, args.itemsMut()[1..])) |result| {
                     return result;
                 }
             }
@@ -1014,7 +1018,7 @@ const Checker = struct {
         args.itemsMut()[0] = target_ty;
 
         const field_name = self.ast.strings.get(call.name);
-        return try self.resolveFunction(index, field_name, false, true, args.items()) orelse Error.InvalidCall;
+        return try self.resolveFunction(index, field_name, false, true, args.itemsMut()) orelse Error.InvalidCall;
     }
 
     fn checkHasMacro(self: *Checker, index: ast.Index, call: ast.Call) Error!types.TypeRef {
@@ -1126,6 +1130,10 @@ const Checker = struct {
 
     fn joinTypes(self: *Checker, previous: types.TypeRef, current: types.TypeRef) Error!types.TypeRef {
         return typing.joinTypes(Error, self, previous, current);
+    }
+
+    pub fn boundType(self: *Checker, ty: types.TypeRef) Error!types.TypeRef {
+        return typing.boundType(Error, self, ty);
     }
 
     pub fn newTypeVar(self: *Checker) Error!types.TypeRef {
