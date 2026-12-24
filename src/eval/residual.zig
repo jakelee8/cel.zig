@@ -171,7 +171,7 @@ fn overrideNode(
                     return true;
                 }
             },
-            .in_set => if (ctx.program.operator_resolution.items[@intFromEnum(index)] == null and knownEmptyList(ctx.state, binary.right) and
+            .in_set => if (ctx.program.operator_resolution.items[@backingInt(index)] == null and knownEmptyList(ctx.state, binary.right) and
                 try static_bool.cannotFail(writer.allocator, ctx.program, ctx.bindings, binary.left))
             {
                 try writer.buffer.appendSlice(writer.allocator, "false");
@@ -1371,8 +1371,8 @@ test "residuals of select and index chains decide as the original" {
 
     const roots = [_][]const u8{ "a", "m", "l", "a.b", "{'a': m}", "[m, a]", "optional.of(m)", "optional.none()", "dyn(m)", "(n == 0 ? a : m)" };
     const links = [_][]const u8{
-        ".a",     ".b",    ".c",            ".?a",       ".?z",  "['a']", "['b']",    "[?'a']",     "[?'z']", "[0]",
-        "[n]",    "[i]",   "[?i]",          "[1/0]",     "[m]",  "[l]",   "[m['c']]", "[a[i]]",     "[l[0]]", "[string(1/0)]",
+        ".a",      ".b",    ".c",   ".?a",   ".?z", "['a']", "['b']",    "[?'a']", "[?'z']", "[0]",
+        "[n]",     "[i]",   "[?i]", "[1/0]", "[m]", "[l]",   "[m['c']]", "[a[i]]", "[l[0]]", "[string(1/0)]",
         "[a.b.c]", "[m.c]",
     };
     var prng = std.Random.DefaultPrng.init(0);

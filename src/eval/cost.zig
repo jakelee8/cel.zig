@@ -118,7 +118,7 @@ fn estimateCall(
     args_range: ast.Range,
     maybe_target: ?ast.Index,
 ) CostEstimate {
-    const resolution = program.call_resolution.items[@intFromEnum(node_index)];
+    const resolution = program.call_resolution.items[@backingInt(node_index)];
 
     switch (resolution) {
         .macro => |macro_call| return estimateMacro(program, macro_call, args_range, maybe_target),

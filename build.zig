@@ -6,12 +6,12 @@ const cel_spec_commit = "3dd8162270505540492e4198a35717c173e1506a";
 const cel_spec_dir = ".cache/cel-spec";
 
 const conformance_suites = [_][]const u8{
-    "basic",       "bindings_ext", "block_ext",    "comparisons", "conversions",
-    "dynamic",     "encoders_ext", "enums",        "fields",      "fp_math",
-    "integer_math", "lists",       "lists_ext",    "logic",       "macros",
-    "macros2",     "math_ext",     "namespace",    "network_ext", "optionals",
-    "parse",       "plumbing",     "proto2",       "proto2_ext",  "proto3",
-    "sets_ext",    "string",       "string_ext",   "timestamps",  "type_deduction",
+    "basic",        "bindings_ext", "block_ext",  "comparisons", "conversions",
+    "dynamic",      "encoders_ext", "enums",      "fields",      "fp_math",
+    "integer_math", "lists",        "lists_ext",  "logic",       "macros",
+    "macros2",      "math_ext",     "namespace",  "network_ext", "optionals",
+    "parse",        "plumbing",     "proto2",     "proto2_ext",  "proto3",
+    "sets_ext",     "string",       "string_ext", "timestamps",  "type_deduction",
     "wrappers",
 };
 

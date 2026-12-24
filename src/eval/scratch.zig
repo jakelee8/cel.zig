@@ -42,7 +42,7 @@ pub const EvalState = struct {
     }
 
     pub fn get(self: *const EvalState, index: ast.Index) ?*const value.Value {
-        return if (self.values[@intFromEnum(index)]) |*captured| captured else null;
+        return if (self.values[@backingInt(index)]) |*captured| captured else null;
     }
 
     /// Records the value of a node that is evaluated once. The evaluator does
@@ -51,7 +51,7 @@ pub const EvalState = struct {
         if (result == .unknown) return;
 
         const captured = try result.clone(self.allocator);
-        const slot = &self.values[@intFromEnum(index)];
+        const slot = &self.values[@backingInt(index)];
         if (slot.*) |*existing| existing.deinit(self.allocator);
         slot.* = captured;
     }
@@ -184,13 +184,13 @@ test "EvalState init clear and deinit" {
     }
 
     // Capture a value
-    try state.capture(@enumFromInt(0), .{ .int = 42 });
-    try std.testing.expect(state.get(@enumFromInt(0)) != null);
-    try std.testing.expectEqual(@as(i64, 42), state.get(@enumFromInt(0)).?.int);
+    try state.capture(@fromBackingInt(@intCast(0)), .{ .int = 42 });
+    try std.testing.expect(state.get(@fromBackingInt(@intCast(0))) != null);
+    try std.testing.expectEqual(@as(i64, 42), state.get(@fromBackingInt(@intCast(0))).?.int);
 
     // Clear resets everything
     state.clear();
-    try std.testing.expect(state.get(@enumFromInt(0)) == null);
+    try std.testing.expect(state.get(@fromBackingInt(@intCast(0))) == null);
 }
 
 test "EvalState capture ignores unknowns" {
@@ -202,8 +202,8 @@ test "EvalState capture ignores unknowns" {
     defer unknown_set.deinit(std.testing.allocator);
 
     // Capture unknown value - should be ignored
-    try state.capture(@enumFromInt(0), .{ .unknown = unknown_set });
-    try std.testing.expect(state.get(@enumFromInt(0)) == null);
+    try state.capture(@fromBackingInt(@intCast(0)), .{ .unknown = unknown_set });
+    try std.testing.expect(state.get(@fromBackingInt(@intCast(0))) == null);
 }
 
 test "EvalScratch prepareTracked returns borrowed state" {

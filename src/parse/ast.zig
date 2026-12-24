@@ -158,11 +158,11 @@ pub const Ast = struct {
     pub fn addNode(self: *Ast, value: Node) !Index {
         const idx: u32 = @intCast(self.nodes.items.len);
         try self.nodes.append(self.allocator, value);
-        return @enumFromInt(idx);
+        return @fromBackingInt(@intCast(idx));
     }
 
     pub fn node(self: *const Ast, index: Index) Node {
-        return self.nodes.items[@intFromEnum(index)];
+        return self.nodes.items[@backingInt(index)];
     }
 
     pub fn appendExprRange(self: *Ast, values: []const Index) !Range {

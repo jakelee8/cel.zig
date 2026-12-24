@@ -12,13 +12,13 @@ pub const Error = std.mem.Allocator.Error ||
     std.fmt.ParseFloatError ||
     lexer.Error ||
     error{
-    UnexpectedToken,
-    UnexpectedEof,
-    ExpectedExpression,
-    ExpectedIdentifier,
-    ReservedIdentifier,
-    ExpressionNestingExceeded,
-};
+        UnexpectedToken,
+        UnexpectedEof,
+        ExpectedExpression,
+        ExpectedIdentifier,
+        ReservedIdentifier,
+        ExpressionNestingExceeded,
+    };
 
 pub fn parse(allocator: std.mem.Allocator, source: []const u8) Error!ast.Ast {
     var p = try Parser.init(allocator, source);
@@ -163,7 +163,7 @@ const Parser = struct {
         const weight = stackWeight(self.stackKind(node.data)) + self.childWeight(node.data);
         if (weight > max_stack_weight) return Error.ExpressionNestingExceeded;
         const index = try self.ast.addNode(node);
-        self.weights[@intFromEnum(index)] = weight;
+        self.weights[@backingInt(index)] = weight;
         return index;
     }
 
@@ -192,7 +192,7 @@ const Parser = struct {
     }
 
     fn weightOf(self: *const Parser, index: ast.Index) u32 {
-        return self.weights[@intFromEnum(index)];
+        return self.weights[@backingInt(index)];
     }
 
     fn maxWeight(self: *const Parser, range: ast.Range) u32 {

@@ -73,7 +73,7 @@ fn valueToData(
 /// Puts a literal at `index`. The resolutions and the prepared argument of
 /// the node it replaces do not apply to a literal.
 fn replaceWithLiteral(program: *Program, index: ast.Index, data: ast.Data) void {
-    const i = @intFromEnum(index);
+    const i = @backingInt(index);
     program.ast.nodes.items[i].data = data;
     program.call_resolution.items[i] = .none;
     program.operator_resolution.items[i] = null;
@@ -84,8 +84,8 @@ fn replaceWithLiteral(program: *Program, index: ast.Index, data: ast.Data) void 
 /// everything that the program keeps per node. The caller checks that the two
 /// have one type.
 fn replaceWithNode(program: *Program, bindings: *static_bool.Bindings, index: ast.Index, source: ast.Index) void {
-    const i = @intFromEnum(index);
-    const from = @intFromEnum(source);
+    const i = @backingInt(index);
+    const from = @backingInt(source);
     program.ast.nodes.items[i].data = program.ast.nodes.items[from].data;
     program.call_resolution.items[i] = program.call_resolution.items[from];
     program.operator_resolution.items[i] = program.operator_resolution.items[from];
@@ -206,7 +206,7 @@ fn foldNode(
 
             // `x in []` is false for every x, so only an x that can fail
             // keeps the operator.
-            if (b.op == .in_set and program.operator_resolution.items[@intFromEnum(index)] == null and
+            if (b.op == .in_set and program.operator_resolution.items[@backingInt(index)] == null and
                 isEmptyAggregate(program, b.right) and try static_bool.cannotFail(allocator, program, bindings, b.left))
             {
                 replaceWithLiteral(program, index, .{ .literal_bool = false });
@@ -351,7 +351,7 @@ fn foldNode(
 }
 
 fn targetIsValue(program: *const Program, index: ast.Index) bool {
-    return switch (program.call_resolution.items[@intFromEnum(index)]) {
+    return switch (program.call_resolution.items[@backingInt(index)]) {
         .custom => |resolved| resolved.receiver_style,
         .dynamic => |resolved| resolved.receiver_style,
         .macro => |macro| macro != .bind and macro != .block,
@@ -924,7 +924,10 @@ test "precompileArguments caches regex matches() patterns" {
     // The matches() node should have a precompiled context.
     var has_prepared = false;
     for (prog.prepared.items) |maybe| {
-        if (maybe != null) { has_prepared = true; break; }
+        if (maybe != null) {
+            has_prepared = true;
+            break;
+        }
     }
     try testing.expect(has_prepared);
 

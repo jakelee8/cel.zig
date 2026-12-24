@@ -38,7 +38,7 @@ pub fn checkHasMacro(comptime ErrorType: type, self: anytype, index: ast.Index, 
         else => return ErrorType.InvalidMacro,
     }
 
-    self.resolutions[@intFromEnum(index)] = .{ .macro = .has };
+    self.resolutions[@backingInt(index)] = .{ .macro = .has };
     return self.env.types.builtins.bool_type;
 }
 
@@ -50,7 +50,7 @@ pub fn checkBindMacro(comptime ErrorType: type, self: anytype, index: ast.Index,
     defer _ = self.scope.popName();
 
     const body_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 2]);
-    self.resolutions[@intFromEnum(index)] = .{ .macro = .bind };
+    self.resolutions[@backingInt(index)] = .{ .macro = .bind };
     return body_ty;
 }
 
@@ -72,7 +72,7 @@ pub fn checkBlockMacro(comptime ErrorType: type, self: anytype, index: ast.Index
     }
 
     const body_ty = try self.check(body_index);
-    self.resolutions[@intFromEnum(index)] = .{ .macro = .block };
+    self.resolutions[@backingInt(index)] = .{ .macro = .block };
     return body_ty;
 }
 
@@ -82,14 +82,14 @@ pub fn checkBlockIndexCall(comptime ErrorType: type, self: anytype, index: ast.I
     const depth = self.scope.depth() - 1;
     const slot = try self.parseU32LiteralArg(self.ast.expr_ranges.items[call.args.start]);
     const binding_ty = self.scope.slot(depth, slot) orelse return ErrorType.InvalidCall;
-    self.resolutions[@intFromEnum(index)] = .{ .block_index = .{ .depth = depth, .index = slot } };
+    self.resolutions[@backingInt(index)] = .{ .block_index = .{ .depth = depth, .index = slot } };
     return binding_ty;
 }
 
 pub fn checkIterVarCall(comptime ErrorType: type, self: anytype, index: ast.Index, call: ast.Call) ErrorType!types.TypeRef {
     const ref = scope_mod.iterVarOf(self.ast, call.args) orelse return ErrorType.InvalidCall;
     const binding_ty = self.scope.lookupName(.{ .iter_var = ref }) orelse return ErrorType.InvalidCall;
-    self.resolutions[@intFromEnum(index)] = .{ .iter_var = ref };
+    self.resolutions[@backingInt(index)] = .{ .iter_var = ref };
     return binding_ty;
 }
 
@@ -144,11 +144,11 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
 
         const body_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
         if (std.mem.eql(u8, macro_name, "optMap")) {
-            self.resolutions[@intFromEnum(index)] = .{ .macro = .opt_map };
+            self.resolutions[@backingInt(index)] = .{ .macro = .opt_map };
             return try self.env.types.optionalOf(body_ty);
         }
 
-        self.resolutions[@intFromEnum(index)] = .{ .macro = .opt_flat_map };
+        self.resolutions[@backingInt(index)] = .{ .macro = .opt_flat_map };
         if (self.optionalInnerType(body_ty) != null or self.env.types.spec(body_ty) == .dyn) {
             return body_ty;
         }
@@ -173,7 +173,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => if (!self.env.types.isSimpleComparable(key_ty)) return ErrorType.InvalidMacro,
         }
 
-        self.resolutions[@intFromEnum(index)] = .{ .macro = .sort_by };
+        self.resolutions[@backingInt(index)] = .{ .macro = .sort_by };
         return target_ty;
     }
 
@@ -197,7 +197,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             const pred_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
             if (!self.isBoolish(pred_ty)) return ErrorType.InvalidMacro;
 
-            self.resolutions[@intFromEnum(index)] = .{ .macro = if (std.mem.eql(u8, macro_name, "all"))
+            self.resolutions[@backingInt(index)] = .{ .macro = if (std.mem.eql(u8, macro_name, "all"))
                 .all
             else if (std.mem.eql(u8, macro_name, "exists"))
                 .exists
@@ -233,7 +233,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
         const pred_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 2]);
         if (!self.isBoolish(pred_ty)) return ErrorType.InvalidMacro;
 
-        self.resolutions[@intFromEnum(index)] = .{ .macro = if (std.mem.eql(u8, macro_name, "all"))
+        self.resolutions[@backingInt(index)] = .{ .macro = if (std.mem.eql(u8, macro_name, "all"))
             .all
         else if (std.mem.eql(u8, macro_name, "exists"))
             .exists
@@ -258,7 +258,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
         const pred_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
         if (!self.isBoolish(pred_ty)) return ErrorType.InvalidMacro;
 
-        self.resolutions[@intFromEnum(index)] = .{ .macro = .filter };
+        self.resolutions[@backingInt(index)] = .{ .macro = .filter };
         const result_ty = switch (target_spec) {
             .list => target_ty,
             .map, .dyn => try self.env.types.listOf(element_ty),
@@ -288,7 +288,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             break :blk try self.check(self.ast.expr_ranges.items[call.args.start + 2]);
         };
 
-        self.resolutions[@intFromEnum(index)] = .{ .macro = if (call.args.len == 2) .map else .map_filter };
+        self.resolutions[@backingInt(index)] = .{ .macro = if (call.args.len == 2) .map else .map_filter };
         return try self.env.types.listOf(result_ty);
     }
 
@@ -335,7 +335,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             break :blk try self.check(transform_index);
         };
 
-        self.resolutions[@intFromEnum(index)] = .{ .macro = if (entry_map)
+        self.resolutions[@backingInt(index)] = .{ .macro = if (entry_map)
             if (call.args.len == 3) .transform_map_entry else .transform_map_entry_filter
         else if (expects_map)
             if (call.args.len == 3) .transform_map else .transform_map_filter

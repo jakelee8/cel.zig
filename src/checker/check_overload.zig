@@ -114,13 +114,13 @@ pub fn instantiateType(comptime ErrorType: type, self: anytype, ty: types.TypeRe
 
 pub fn resolveUnaryOperator(self: anytype, index: ast.Index, op: ast.UnaryOp, operand: types.TypeRef) ?types.TypeRef {
     const overload_ref = self.env.findOverload(env.unaryOperatorName(op), false, &.{operand}) orelse return null;
-    self.operator_resolutions[@intFromEnum(index)] = overload_ref;
+    self.operator_resolutions[@backingInt(index)] = overload_ref;
     return self.env.overloadAt(overload_ref).result;
 }
 
 pub fn resolveBinaryOperator(self: anytype, index: ast.Index, op: ast.BinaryOp, lhs: types.TypeRef, rhs: types.TypeRef) ?types.TypeRef {
     const overload_ref = self.env.findOverload(env.binaryOperatorName(op), false, &.{ lhs, rhs }) orelse return null;
-    self.operator_resolutions[@intFromEnum(index)] = overload_ref;
+    self.operator_resolutions[@backingInt(index)] = overload_ref;
     return self.env.overloadAt(overload_ref).result;
 }
 

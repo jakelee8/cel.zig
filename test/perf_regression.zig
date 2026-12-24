@@ -243,7 +243,7 @@ test "map types that collide under a hash intern as fast as random ones" {
         pool[prng.random().uintLessThan(usize, pool.len)],
     };
     // Pairs whose hash, seeded with the tag of a map, ends in the same bits.
-    const tag = @intFromEnum(@as(std.meta.Tag(cel.env.types.TypeSpec), .map));
+    const tag = @backingInt(@as(std.meta.Tag(cel.env.types.TypeSpec), .map));
     var found: usize = 0;
     outer: for (pool) |key| for (pool) |value| {
         var hasher = std.hash.Wyhash.init(tag);

@@ -159,7 +159,7 @@ fn compileParsedMode(
     };
     // The program keeps the overlay only when a node type lives in it.
     const keeps_overlay = for (node_types) |ty| {
-        if (@intFromEnum(ty) >= overlay.parent_len) break true;
+        if (@backingInt(ty) >= overlay.parent_len) break true;
     } else false;
     if (!keeps_overlay) overlay.deinit();
     return .{
@@ -206,7 +206,7 @@ const UncheckedCompiler = struct {
 
     fn walk(self: *UncheckedCompiler, index: ast.Index) parser.Error!types.TypeRef {
         const ty = try self.walkNode(index);
-        self.checker.node_types[@intFromEnum(index)] = ty;
+        self.checker.node_types[@backingInt(index)] = ty;
         return ty;
     }
 
@@ -276,7 +276,7 @@ const UncheckedCompiler = struct {
     /// The result type of the overload that the operator rule recorded, else
     /// `otherwise`.
     fn operatorResult(self: *UncheckedCompiler, index: ast.Index, otherwise: types.TypeRef) types.TypeRef {
-        const ref = self.checker.operator_resolutions[@intFromEnum(index)] orelse return otherwise;
+        const ref = self.checker.operator_resolutions[@backingInt(index)] orelse return otherwise;
         return self.checker.env.overloadAt(ref).result;
     }
 
@@ -310,7 +310,7 @@ const UncheckedCompiler = struct {
     /// and the macro then fails when it is evaluated.
     fn walkMacro(self: *UncheckedCompiler, index: ast.Index, macro: MacroCall, range: ast.Range) parser.Error!void {
         const c = &self.checker;
-        c.resolutions[@intFromEnum(index)] = .{ .macro = macro };
+        c.resolutions[@backingInt(index)] = .{ .macro = macro };
         const args = c.ast.expr_ranges.items[range.start..][0..range.len];
         const shape = compiler_program.macroArguments(macro, args.len);
 
@@ -334,7 +334,7 @@ const UncheckedCompiler = struct {
     /// `cel.block`: each slot sees the slots before it.
     fn walkBlock(self: *UncheckedCompiler, index: ast.Index, range: ast.Range) parser.Error!void {
         const c = &self.checker;
-        c.resolutions[@intFromEnum(index)] = .{ .macro = .block };
+        c.resolutions[@backingInt(index)] = .{ .macro = .block };
         const args = c.ast.expr_ranges.items[range.start..][0..range.len];
         const slots = switch (c.ast.node(args[0]).data) {
             .list => |list| list,
@@ -358,7 +358,7 @@ const UncheckedCompiler = struct {
     fn walkCelMacro(self: *UncheckedCompiler, index: ast.Index, name: []const u8, args: ast.Range) parser.Error!?types.TypeRef {
         const c = &self.checker;
         const dyn_type = c.env.types.builtins.dyn_type;
-        const resolution = &c.resolutions[@intFromEnum(index)];
+        const resolution = &c.resolutions[@backingInt(index)];
         if (std.mem.eql(u8, name, "bind") and args.len == 3) {
             try self.walkMacro(index, .bind, args);
         } else if (std.mem.eql(u8, name, "block") and args.len == 2) {
@@ -417,7 +417,7 @@ const UncheckedCompiler = struct {
         const c = &self.checker;
         if (c.env.enum_mode != .strong or args.len != 1) return null;
         const decl = try c.env.lookupEnumScoped(c.allocator, name, absolute) orelse return null;
-        c.resolutions[@intFromEnum(index)] = .{ .enum_ctor = decl.ty };
+        c.resolutions[@backingInt(index)] = .{ .enum_ctor = decl.ty };
         return decl.ty;
     }
 
@@ -440,11 +440,11 @@ const UncheckedCompiler = struct {
         else
             try c.env.findOverloadScoped(c.allocator, name, absolute, false, params);
         if (static) |ref| {
-            c.resolutions[@intFromEnum(index)] = .{ .custom = .{ .ref = ref, .receiver_style = receiver_style } };
+            c.resolutions[@backingInt(index)] = .{ .custom = .{ .ref = ref, .receiver_style = receiver_style } };
             return c.env.overloadAt(ref).result;
         }
         const dynamic = try findDynamicFunction(c.env, c.allocator, name, absolute or receiver_style, receiver_style, params) orelse return null;
-        c.resolutions[@intFromEnum(index)] = .{ .dynamic = .{ .ref = dynamic.ref, .receiver_style = receiver_style } };
+        c.resolutions[@backingInt(index)] = .{ .dynamic = .{ .ref = dynamic.ref, .receiver_style = receiver_style } };
         return dynamic.result;
     }
 
@@ -554,7 +554,7 @@ const Checker = struct {
             .receiver_call => |call| self.checkReceiverCall(index, call),
             .message => |msg| self.checkMessage(msg),
         };
-        self.node_types[@intFromEnum(index)] = ty;
+        self.node_types[@backingInt(index)] = ty;
         return ty;
     }
 
@@ -901,7 +901,7 @@ const Checker = struct {
         {
             return Error.InvalidCall;
         }
-        self.resolutions[@intFromEnum(index)] = .{ .enum_ctor = enum_ty };
+        self.resolutions[@backingInt(index)] = .{ .enum_ctor = enum_ty };
         return enum_ty;
     }
 
@@ -926,7 +926,7 @@ const Checker = struct {
         else
             try self.resolveStaticOverloadScoped(name, absolute, false, params);
         if (static) |resolved| {
-            self.resolutions[@intFromEnum(index)] = .{ .custom = .{
+            self.resolutions[@backingInt(index)] = .{ .custom = .{
                 .ref = resolved.ref,
                 .receiver_style = receiver_style,
             } };
@@ -934,7 +934,7 @@ const Checker = struct {
         }
         // A receiver function has no container scope.
         if (try findDynamicFunction(self.env, self.allocator, name, absolute or receiver_style, receiver_style, params)) |resolved| {
-            self.resolutions[@intFromEnum(index)] = .{ .dynamic = .{
+            self.resolutions[@backingInt(index)] = .{ .dynamic = .{
                 .ref = resolved.ref,
                 .receiver_style = receiver_style,
             } };

@@ -226,7 +226,7 @@ const Evaluator = struct {
             try self.qualifiers.ensureUnusedCapacity(allocator, 1);
             try self.qualifier_expr_ids.ensureUnusedCapacity(allocator, 1);
             self.qualifiers.appendAssumeCapacity(owned);
-            self.qualifier_expr_ids.appendAssumeCapacity(@intFromEnum(index));
+            self.qualifier_expr_ids.appendAssumeCapacity(@backingInt(index));
         }
 
         fn deinit(self: *CapturedAttribute, allocator: std.mem.Allocator) void {
@@ -400,7 +400,7 @@ const Evaluator = struct {
     }
 
     fn evalUnary(self: *Evaluator, index: ast.Index, unary: ast.Unary) env.EvalError!value.Value {
-        if (self.program.operator_resolution.items[@intFromEnum(index)]) |overload_ref| {
+        if (self.program.operator_resolution.items[@backingInt(index)]) |overload_ref| {
             var operand = try self.evalNode(unary.expr);
             if (operand == .unknown) return operand;
             defer operand.deinit(self.allocator);
@@ -439,7 +439,7 @@ const Evaluator = struct {
             return mergeUnknownValues(self.allocator, &.{ lhs, rhs });
         }
 
-        if (self.program.operator_resolution.items[@intFromEnum(index)]) |overload_ref| {
+        if (self.program.operator_resolution.items[@backingInt(index)]) |overload_ref| {
             const args = [_]value.Value{ lhs, rhs };
             return self.program.env.overloadAt(overload_ref).implementation(self.allocator, &args);
         }
@@ -848,7 +848,7 @@ const Evaluator = struct {
         args_range: ast.Range,
         maybe_target: ?ast.Index,
     ) env.EvalError!value.Value {
-        const resolution = self.program.call_resolution.items[@intFromEnum(node_index)];
+        const resolution = self.program.call_resolution.items[@backingInt(node_index)];
         switch (resolution) {
             .macro => |macro_call| return self.evalMacro(macro_call, args_range, maybe_target),
             .iter_var => |ref| return self.readBinding(self.scope.lookupName(.{ .iter_var = ref })),
@@ -889,7 +889,7 @@ const Evaluator = struct {
             .dynamic => |resolved| blk: {
                 const func = self.program.env.dynamicFunctionAt(resolved.ref);
                 if (func.precompile) |pc| {
-                    const idx = @intFromEnum(node_index);
+                    const idx = @backingInt(node_index);
                     if (idx < self.program.prepared.items.len) {
                         if (self.program.prepared.items[idx]) |ctx| {
                             break :blk pc.eval(self.allocator, ctx.ptr, args.items());
@@ -1577,7 +1577,7 @@ const Evaluator = struct {
         return .{
             .absolute = name_ref.absolute,
             .root_name = root_name,
-            .root_expr_id = @intFromEnum(index),
+            .root_expr_id = @backingInt(index),
         };
     }
 
@@ -4022,10 +4022,10 @@ pub const Corpus = struct {
         const int_map = try e.types.mapOf(b.string_type, b.int_type);
         const host = try e.addHostTypeFromVTable(&Host.vtable);
         for ([_]struct { []const u8, types.TypeRef }{
-            .{ "x", b.int_type }, .{ "b", b.bool_type }, .{ "s", b.string_type },
-            .{ "l", list },       .{ "m", int_map },     .{ "d", b.string_type },
-            .{ "n", try e.types.mapOf(b.string_type, b.dyn_type) },
-            .{ "a.b.c", b.string_type }, .{ "p", account }, .{ "h", host },
+            .{ "x", b.int_type },                                   .{ "b", b.bool_type },       .{ "s", b.string_type },
+            .{ "l", list },                                         .{ "m", int_map },           .{ "d", b.string_type },
+            .{ "n", try e.types.mapOf(b.string_type, b.dyn_type) }, .{ "a.b.c", b.string_type }, .{ "p", account },
+            .{ "h", host },
         }) |variable| try e.addVarTyped(variable[0], variable[1]);
         _ = try e.addFunction("mark", false, &.{b.string_type}, b.string_type, not);
         _ = try e.addFunction("@op_add", false, &.{ b.string_type, b.int_type }, b.string_type, concat);

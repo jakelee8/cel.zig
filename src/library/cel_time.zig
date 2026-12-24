@@ -884,7 +884,7 @@ test "timestamp parsing rejects invalid inputs" {
         "2023-01-01T24:00:00Z", // hour 24
         "2023-01-01T00:60:00Z", // minute 60
         "2023-01-01T00:00:60Z", // second 60
-        "2023-01-01T00:00:00",  // missing timezone
+        "2023-01-01T00:00:00", // missing timezone
         "2023-01-01t00:00:00Z", // lowercase 't' separator (cel-go strict)
         "2023-01-01T00:00:00z", // lowercase 'z' suffix
         "2023-01-01T00:00:0005:30", // unsigned offset, missing separator and sign
