@@ -209,6 +209,9 @@ const Evaluator = struct {
         root_expr_id: i64,
         qualifiers: std.ArrayListUnmanaged(partial.Qualifier) = .empty,
         qualifier_expr_ids: std.ArrayListUnmanaged(i64) = .empty,
+        /// How many of the first qualifiers are plain selects, which can be
+        /// part of a dotted variable name.
+        fields: usize = 0,
 
         /// Takes ownership of `qualifier`.
         fn addQualifier(
@@ -650,7 +653,7 @@ const Evaluator = struct {
         // What the next link outward reads, and then what it gives.
         var current: value.Value = .null;
         errdefer current.deinit(self.allocator);
-        if (try self.matchChain(&chain, &current)) return current;
+        if (try self.matchChain(&chain, presence, &current)) return current;
         var start: usize = 0;
         if (!try self.startInside(&chain, presence, &start, &current)) current = try self.evalNode(chain.root);
 
@@ -709,11 +712,27 @@ const Evaluator = struct {
         };
     }
 
+    /// How many plain selects the chain starts with. `has` asks for the field
+    /// of its outer link and reads no variable of that name.
+    fn leadingFields(self: *Evaluator, chain: *Chain, presence: bool) usize {
+        const links = chain.links.itemsMut();
+        const tested = @intFromBool(presence);
+        var count: usize = 0;
+        while (count < links.len - tested) : (count += 1) {
+            switch (self.program.ast.node(links[links.len - 1 - count].node).data) {
+                .select => |select| if (select.optional) break,
+                else => break,
+            }
+        }
+        return count;
+    }
+
     /// Matches the unknown patterns against the attribute of the whole chain,
     /// before the root is evaluated. True when `out` holds the chain's value.
-    fn matchChain(self: *Evaluator, chain: *Chain, out: *value.Value) env.EvalError!bool {
+    fn matchChain(self: *Evaluator, chain: *Chain, presence: bool, out: *value.Value) env.EvalError!bool {
         const name_ref = self.rootName(chain) orelse return false;
         chain.attribute = try self.rootAttribute(chain.root, name_ref);
+        chain.attribute.?.fields = self.leadingFields(chain, presence);
         const links = chain.links.itemsMut();
         var i = links.len;
         while (i > 0) {
@@ -1565,28 +1584,17 @@ const Evaluator = struct {
     }
 
     /// The unknown that the patterns make of the first `len` qualifiers of
-    /// `attribute`, if any.
+    /// `attribute`, if any. The variable of a pattern is the root name, in the
+    /// container or one of its parents, and the fields of leading selects.
     fn matchUnknown(self: *Evaluator, attribute: *const CapturedAttribute, len: usize) env.EvalError!?value.Value {
         var unknowns: partial.UnknownSet = .{};
         errdefer unknowns.deinit(self.allocator);
-        const qualifiers = attribute.qualifiers.items[0..len];
-        var matched = try self.collectUnknownMatches(&unknowns, attribute, qualifiers, attribute.root_name);
-        if (!attribute.absolute and self.program.env.container != null and self.program.env.container.?.len != 0) {
-            var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-            defer candidate_storage.deinit(self.allocator);
-            var small_buffer: [256]u8 = undefined;
-            var prefix_len = self.program.env.container.?.len;
-            while (true) {
-                const candidate = try buildScopedName(
-                    self.allocator,
-                    &candidate_storage,
-                    small_buffer[0..],
-                    self.program.env.container.?[0..prefix_len],
-                    attribute.root_name,
-                );
-                if (try self.collectUnknownMatches(&unknowns, attribute, qualifiers, candidate)) matched = true;
-                prefix_len = std.mem.lastIndexOfScalar(u8, self.program.env.container.?[0..prefix_len], '.') orelse break;
-            }
+        const container: []const u8 = if (attribute.absolute) "" else self.program.env.container orelse "";
+        var matched = try self.collectUnknownMatches(&unknowns, attribute, len, "");
+        var prefix_len = container.len;
+        while (prefix_len != 0) {
+            if (try self.collectUnknownMatches(&unknowns, attribute, len, container[0..prefix_len])) matched = true;
+            prefix_len = std.mem.lastIndexOfScalar(u8, container[0..prefix_len], '.') orelse 0;
         }
         // Without a match the set holds nothing.
         return if (matched) value.unknownFromSet(unknowns) else null;
@@ -1596,28 +1604,27 @@ const Evaluator = struct {
         self: *Evaluator,
         unknowns: *partial.UnknownSet,
         attribute: *const CapturedAttribute,
-        qualifiers: []const partial.Qualifier,
-        candidate: []const u8,
+        len: usize,
+        prefix: []const u8,
     ) env.EvalError!bool {
-        if (self.activation.get(candidate) == null and self.program.env.lookupVar(candidate) == null) {
-            return false;
-        }
-
         var matched = false;
         for (self.activation.unknown_patterns.items) |pattern| {
-            if (!std.mem.eql(u8, pattern.variable, candidate)) continue;
-            const shared = sharedQualifierCount(qualifiers, pattern.qualifiers.items) orelse continue;
+            const fields = attribute.qualifiers.items[0..@min(attribute.fields, len)];
+            const used = fieldsOfVariable(pattern.variable, prefix, attribute.root_name, fields) orelse continue;
+            const rest = attribute.qualifiers.items[used..len];
+            const shared = sharedQualifierCount(rest, pattern.qualifiers.items) orelse continue;
+            if (self.activation.get(pattern.variable) == null and self.program.env.lookupVar(pattern.variable) == null) continue;
 
-            var trail = try partial.AttributeTrail.init(self.allocator, candidate);
+            var trail = try partial.AttributeTrail.init(self.allocator, pattern.variable);
             errdefer trail.deinit(self.allocator);
-            for (0..shared) |i| {
-                try trail.append(self.allocator, attribute.qualifiers.items[i]);
+            for (rest[0..shared]) |qualifier| {
+                try trail.append(self.allocator, qualifier);
             }
 
-            const expr_id = if (shared == 0)
+            const expr_id = if (used + shared == 0)
                 attribute.root_expr_id
             else
-                attribute.qualifier_expr_ids.items[shared - 1];
+                attribute.qualifier_expr_ids.items[used + shared - 1];
             try unknowns.add(self.allocator, expr_id, trail);
             matched = true;
         }
@@ -1676,6 +1683,31 @@ const Evaluator = struct {
         return rhs.err;
     }
 };
+
+/// How many of `fields` follow `prefix` and `root` to spell `variable`, all
+/// joined by dots. Null when they do not spell it.
+fn fieldsOfVariable(variable: []const u8, prefix: []const u8, root: []const u8, fields: []const partial.Qualifier) ?usize {
+    var rest = variable;
+    if (prefix.len != 0) {
+        rest = afterSegment(rest, prefix) orelse return null;
+        if (rest.len == 0) return null;
+        rest = rest[1..];
+    }
+    rest = afterSegment(rest, root) orelse return null;
+    var used: usize = 0;
+    while (rest.len != 0) : (used += 1) {
+        if (used == fields.len) return null;
+        rest = afterSegment(rest[1..], fields[used].string) orelse return null;
+    }
+    return used;
+}
+
+/// What follows `segment` in `name`: nothing, or a dot and more.
+fn afterSegment(name: []const u8, segment: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, name, segment)) return null;
+    const rest = name[segment.len..];
+    return if (rest.len == 0 or rest[0] == '.') rest else null;
+}
 
 fn sharedQualifierCount(actual: []const partial.Qualifier, pattern: []const partial.Qualifier) ?usize {
     const shared = @min(actual.len, pattern.len);
@@ -4717,4 +4749,82 @@ test "a block of many slots is checked and evaluated in linear time" {
     // Four times the slots: about 4 times the time when linear, 16 when not.
     try std.testing.expect(large[0] < 10 * small[0]);
     try std.testing.expect(large[1] < 10 * small[1]);
+}
+
+test "an unknown pattern applies to a dotted variable" {
+    const allocator = std.testing.allocator;
+    const Qualified = enum { none, c, wildcard };
+    // The names of `a` and `a.b` as the environment declares them, and what an
+    // expression writes before `a`.
+    const Scoping = struct { container: ?[]const u8, a: []const u8, ab: []const u8, dot: []const u8 };
+    for ([_]Scoping{
+        .{ .container = null, .a = "a", .ab = "a.b", .dot = "" },
+        .{ .container = "ns", .a = "ns.a", .ab = "ns.a.b", .dot = "" },
+        .{ .container = "ns", .a = "a", .ab = "a.b", .dot = "." },
+    }) |scoping| {
+        for ([_]bool{ false, true }) |declares_a| {
+            for ([_]bool{ false, true }) |has_value| {
+                var environment = try env.Env.initDefault(allocator);
+                defer environment.deinit();
+                if (scoping.container) |container| try environment.setContainer(container);
+                const map = try environment.types.mapOf(environment.types.builtins.string_type, environment.types.builtins.int_type);
+                if (declares_a) try environment.addVarTyped(scoping.a, try environment.types.mapOf(environment.types.builtins.string_type, map));
+                try environment.addVarTyped(scoping.ab, map);
+
+                for ([_]Qualified{ .none, .c, .wildcard }) |qualified| {
+                    var activation = Activation.init(allocator);
+                    defer activation.deinit();
+                    var pattern = try partial.AttributePattern.init(allocator, scoping.ab);
+                    defer pattern.deinit(allocator);
+                    switch (qualified) {
+                        .none => {},
+                        .c => try pattern.qualString(allocator, "c"),
+                        .wildcard => try pattern.wildcard(allocator),
+                    }
+                    try activation.addUnknownPattern(&pattern);
+                    if (declares_a) try activation.put(scoping.a, .{ .map = .empty });
+                    if (has_value) try activation.put(scoping.ab, .{ .map = .empty });
+
+                    for ([_]struct { open: []const u8, path: []const u8, close: []const u8, trail: usize }{
+                        .{ .open = "", .path = "a.b", .close = "", .trail = 0 },
+                        .{ .open = "", .path = "a.b['c']", .close = "", .trail = 1 },
+                        .{ .open = "", .path = "a.b.c", .close = "", .trail = 1 },
+                        .{ .open = "", .path = "a.b.?c", .close = "", .trail = 1 },
+                        .{ .open = "has(", .path = "a.b.c", .close = ")", .trail = 1 },
+                    }) |case| {
+                        var buffer: [32]u8 = undefined;
+                        const source = try std.fmt.bufPrint(&buffer, "{s}{s}{s}{s}", .{ case.open, scoping.dot, case.path, case.close });
+                        errdefer std.debug.print("{s} declares a: {} value: {} pattern: {t}\n", .{ source, declares_a, has_value, qualified });
+                        var program = try checker.compile(allocator, &environment, source);
+                        defer program.deinit();
+                        var result = try eval(allocator, &program, &activation);
+                        defer result.deinit(allocator);
+                        try std.testing.expectEqual(1, result.unknown.causes.items.len);
+                        const trail = result.unknown.causes.items[0].trail;
+                        try std.testing.expectEqualStrings(scoping.ab, trail.variable);
+                        try std.testing.expectEqual(if (qualified == .none) 0 else case.trail, trail.qualifiers.items.len);
+
+                        var residual = try @import("residual.zig").partialEvaluate(allocator, &program, &activation);
+                        defer residual.deinit();
+                        const written = try @import("../parse/unparse.zig").unparse(allocator, &program.ast);
+                        defer allocator.free(written);
+                        try std.testing.expectEqualStrings(written, residual.residual);
+                    }
+
+                    // `has(a.b)` asks for the field `b` of `a`.
+                    var buffer: [32]u8 = undefined;
+                    const presence = try std.fmt.bufPrint(&buffer, "has({s}a.b)", .{scoping.dot});
+                    if (!declares_a) {
+                        try std.testing.expectError(error.UndefinedIdentifier, checker.compile(allocator, &environment, presence));
+                        continue;
+                    }
+                    var program = try checker.compile(allocator, &environment, presence);
+                    defer program.deinit();
+                    var result = try eval(allocator, &program, &activation);
+                    defer result.deinit(allocator);
+                    try std.testing.expect(!result.bool);
+                }
+            }
+        }
+    }
 }
