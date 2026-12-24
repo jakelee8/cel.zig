@@ -12,7 +12,7 @@ A Zig implementation of the [Common Expression Language](https://cel.dev/) (CEL)
 
 [CEL](https://cel.dev/) is a lightweight expression language designed for security, policy, and configuration. It's used across the cloud-native ecosystem: Kubernetes (validation rules, admission policies, CRD defaulting), Istio (authorization policies), Tekton (pipeline conditions), Google Cloud IAM (policy bindings), Firebase (security rules), Envoy (RBAC filters), and many others. Implementations exist in [Go](https://github.com/google/cel-go), [C++](https://github.com/google/cel-cpp), [Rust](https://github.com/clarkmcc/cel-rust), [Java](https://github.com/google/cel-java), and [Python](https://github.com/cloud-custodian/cel-python).
 
-This implementation brings CEL to Zig with explicit allocator control, zero hidden heap allocations, and predictable performance. Compiled programs are immutable and safe for concurrent evaluation. Scalar expressions evaluate with a single heap allocation vs cel-go's 3-5, and compilation is 5-21x faster.
+This implementation brings CEL to Zig with explicit allocator control, zero hidden heap allocations, and predictable performance. Compiled programs are immutable and safe for concurrent evaluation. Evaluation and partial evaluation may also run while another thread compiles in the same `Env`, when the `Env` was prepared first, by a compile or `cel.checker.prepareEnvironment`. Two compiles in one `Env` may not run at once. Scalar expressions evaluate with a single heap allocation vs cel-go's 3-5, and compilation is 5-21x faster.
 
 ## Features
 
@@ -107,6 +107,30 @@ defer program.deinit();
 ```
 
 `cel.container("acme.v1")` makes a name be looked up under `acme.v1`, then under `acme`, then as it is written. A name with a leading dot is only the name as it is written. A child made with `env.extend` has the options of its parent and takes more through the methods of `Env`. It also finds what its parent gets later: a variable, a function, a message field, a library. A parent must not get declarations while a child compiles or evaluates.
+
+### Names
+
+A compile finds what each name stands for, and the program keeps it. A later declaration, container or abbreviation changes no compiled program.
+
+- One walk over the prefixes looks at each for a variable, a constant, a built-in type (only for the name as it is written) and a message, so the nearest scope wins: a constant `acme.limit` wins over a variable `limit` in the container `acme`.
+- A program reads a variable by that full name only. An activation entry that nothing declares is not read, and a declared variable without a value is `error.UndefinedVariable`. An unknown pattern applies to the full name.
+- `addConst` under a name that a constant has leaves the value of the programs that were compiled before.
+- An unchecked program also asks the activation for each name that comes before the declaration in this order, or for every one when nothing declares the name.
+- A field of a struct context goes to each variable that the program reads and that its name can mean under the container, such as `acme.x` for `.x`, and to the name as it is written. It is a `uint` for a variable that is declared as one.
+- A variable that is declared `bool` and holds another value, `null` too, is `error.TypeMismatch` where the program reads it. A nullable bool is declared as a wrapper. Values of other types are not checked against their declaration.
+
+### Calls
+
+The values of the arguments pick the function that a call runs, as in cel-go. A checked compile keeps every static overload that accepts the static types, over all prefixes and parents, and then the dynamic function that does. At run time the first static overload whose declared parameters fit the values runs, and else the dynamic function; no fit is `error.NoMatchingOverload`. A list or a map fits by its first element. A function therefore never gets a value that it did not declare: `k(double)` does not run for a `dyn` that holds an int.
+
+- The type of a call is the one that its candidates agree on, else `dyn`.
+- A parameter of a well-known type takes what cel-go declares it as: `Struct` a map, `ListValue` a list, `Value` and `Any` every value, a wrapper its value or `null`. Without strong enums an enum parameter also takes an int.
+- Two dynamic functions cannot be told apart by values, and the first runs. An operator that a host declares is found by the exact static types.
+- An unchecked compile does the same with the types that the tree shows.
+- `or` and `orValue` of an optional evaluate their argument only when the optional is empty.
+- `cel.bind` and the slots of `cel.block` are evaluated where they are defined, but an unknown or an error counts only where the binding is read. A binding that nothing reads still costs its units.
+
+Code that used the library when names were looked up at each evaluation and static types alone picked a function has to expect these changes: an activation gives a variable only under its full name, and so does an unknown pattern; a constant or message of a near scope wins over a variable of an outer one; a function runs only for values that fit its parameters, so a call can be `NoMatchingOverload`; a call whose candidates disagree has the type `dyn`, which changes `Program.result_type` and what `homogeneousLiterals` reports; a declared `bool` that holds another value is `TypeMismatch`; an error or unknown of an unread binding does not count; `orValue` and `or` do not fail for an argument that they do not need; `has(x.a)` on a value without fields is false; `optional.ofNonZeroValue` keeps `timestamp(0)` and `optional.of(false)`; and `Program.call_resolution` has the tags `optional_or` and `several`, with a name in `enum_ctor`.
 
 ### Abbreviations
 
@@ -214,7 +238,7 @@ _ = try env.addFunctionSignature("cast", false, &.{
 
 A checked compile knows what a type name, a message name, the standard `type` function and a `type(T)` result denote. It does not know what a macro variable, a variable or constant of type `type`, the name of a strong enum, a field, a list element, a conditional or a `type` function of the host denotes: `T` is then `dyn`. `Program.resultDenotes()` gives what the whole expression denotes, as types of `env.types`.
 
-The optimizer and the residual writer leave an argument of a `type(T)` parameter as it is written, with each type value inside its `type` calls, and still rewrite the rest. An unchecked compile finds such a function only for an argument of static type `type`, and binds nothing.
+The optimizer and the residual writer leave an argument of a `type(T)` parameter as it is written, with each type value inside its `type` calls, and still rewrite the rest. An unchecked compile finds such a function as any other, and binds nothing.
 
 ### Evaluation
 
