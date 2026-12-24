@@ -576,6 +576,7 @@ try std.testing.expectError(error.InvalidCall, env.compile("[1].map(optional, op
 - An overload is searched under every prefix of the container, not only under the nearest one that has the name.
 - Two dynamic functions of a host cannot be told apart by values, and the first runs.
 - An operator that a host declares is found by the exact static types.
+- An argument whose type nothing has fixed, such as `o.value()` of a `dyn` that holds an optional, leaves every overload of the function a candidate. cel-go finds none for a host's `f(int)` and `f(string)`.
 - Without strong enums, an enum parameter accepts every `int`.
 
 ```zig top
