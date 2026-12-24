@@ -77,7 +77,7 @@ pub fn InlineList(comptime T: type, comptime inline_capacity: usize) type {
 // Tests
 // ---------------------------------------------------------------------------
 
-test "inline list append and spill behavior" {
+test "inline list keeps its items in both modes" {
     // Cases: (capacity, values_to_add, expect_dynamic)
     const cases = .{
         .{ 4, &[_]u32{ 10, 20, 30 }, false }, // within capacity
@@ -90,64 +90,21 @@ test "inline list append and spill behavior" {
         defer list.deinit();
         for (case[1]) |v| try list.append(v);
         try std.testing.expectEqual(case[2], list.using_dynamic);
-        try std.testing.expectEqual(case[1].len, list.items().len);
-        for (case[1], 0..) |v, i| try std.testing.expectEqual(v, list.items()[i]);
+        try std.testing.expectEqualSlices(u32, case[1], list.items());
+        list.itemsMut()[0] = 99;
+        try std.testing.expectEqual(@as(u32, 99), list.items()[0]);
+        list.clearRetainingCapacity();
+        try std.testing.expectEqual(@as(usize, 0), list.items().len);
     }
-}
 
-test "inline list ensureTotalCapacity spill threshold" {
-    // Within inline capacity — no spill
-    var a = InlineList(u32, 8).init(std.testing.allocator);
-    defer a.deinit();
-    try a.ensureTotalCapacity(4);
-    try std.testing.expect(!a.using_dynamic);
-
-    // Beyond inline capacity — spills, preserves data
-    var b = InlineList(u32, 2).init(std.testing.allocator);
-    defer b.deinit();
-    try b.append(10);
-    try b.ensureTotalCapacity(10);
-    try std.testing.expect(b.using_dynamic);
-    try std.testing.expectEqual(@as(u32, 10), b.items()[0]);
-}
-
-test "inline list clearRetainingCapacity in both modes" {
-    // Inline mode
-    var a = InlineList(u32, 4).init(std.testing.allocator);
-    defer a.deinit();
-    try a.append(1);
-    try a.append(2);
-    a.clearRetainingCapacity();
-    try std.testing.expectEqual(@as(usize, 0), a.items().len);
-
-    // Dynamic mode
-    var b = InlineList(u32, 1).init(std.testing.allocator);
-    defer b.deinit();
-    try b.append(1);
-    try b.append(2);
-    try std.testing.expect(b.using_dynamic);
-    b.clearRetainingCapacity();
-    try std.testing.expectEqual(@as(usize, 0), b.items().len);
-}
-
-test "inline list appendAssumeCapacity and itemsMut" {
-    var list = InlineList(u32, 4).init(std.testing.allocator);
+    // ensureTotalCapacity spills only past the inline capacity, and keeps the
+    // items.
+    var list = InlineList(u32, 2).init(std.testing.allocator);
     defer list.deinit();
-
-    list.appendAssumeCapacity(42);
-    try std.testing.expectEqual(@as(u32, 42), list.items()[0]);
-
-    list.itemsMut()[0] = 99;
-    try std.testing.expectEqual(@as(u32, 99), list.items()[0]);
-}
-
-test "inline list deinit is safe in both modes" {
-    var a = InlineList(u32, 4).init(std.testing.allocator);
-    try a.append(42);
-    a.deinit();
-
-    var b = InlineList(u32, 1).init(std.testing.allocator);
-    try b.append(1);
-    try b.append(2);
-    b.deinit();
+    list.appendAssumeCapacity(10);
+    try list.ensureTotalCapacity(2);
+    try std.testing.expect(!list.using_dynamic);
+    try list.ensureTotalCapacity(10);
+    try std.testing.expect(list.using_dynamic);
+    try std.testing.expectEqualSlices(u32, &.{10}, list.items());
 }

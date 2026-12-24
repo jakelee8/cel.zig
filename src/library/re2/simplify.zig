@@ -1,3 +1,5 @@
+// Changed for cel.zig, see CHANGES.md: tests that the corpus or another test
+// covers are gone or merged.
 //! The simplify pass: rewrites the AST to remove counted repetitions
 //! (`OpRepeat`) and collapse idempotent unary operators, mirroring Go's
 //! `regexp/syntax.Simplify`. For example `x{2,4}` becomes `xx(x(x)?)?` and
@@ -133,43 +135,31 @@ fn parseAndSimplify(al: std.mem.Allocator, pattern: []const u8) !*Regexp {
     return simplify(al, try parse.parse(al, pattern, ast.Perl));
 }
 
-test "simplify x{n,m} expands to prefix + nested quest" {
+test "simplify expands a repeat" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const al = arena.allocator();
 
-    // a{2,4} -> aa(a(a)?)? : two literals then a quest.
-    const re = try parseAndSimplify(al, "a{2,4}");
-    try std.testing.expectEqual(Op.concat, re.op);
-    try std.testing.expectEqual(@as(usize, 3), re.sub.len);
-    try std.testing.expectEqual(Op.literal, re.sub[0].op);
-    try std.testing.expectEqual(Op.literal, re.sub[1].op);
-    try std.testing.expectEqual(Op.quest, re.sub[2].op);
-    // The quest nests one more optional copy: (a(a)?)?.
-    const inner = re.sub[2].sub[0];
+    // a{2,4} -> aa(a(a)?)? : two literals then a quest, which nests one more
+    // optional copy.
+    const counted = try parseAndSimplify(al, "a{2,4}");
+    try std.testing.expectEqual(Op.concat, counted.op);
+    try std.testing.expectEqual(@as(usize, 3), counted.sub.len);
+    try std.testing.expectEqual(Op.literal, counted.sub[0].op);
+    try std.testing.expectEqual(Op.literal, counted.sub[1].op);
+    try std.testing.expectEqual(Op.quest, counted.sub[2].op);
+    const inner = counted.sub[2].sub[0];
     try std.testing.expectEqual(Op.concat, inner.op);
     try std.testing.expectEqual(@as(usize, 2), inner.sub.len);
     try std.testing.expectEqual(Op.quest, inner.sub[1].op);
-}
-
-test "simplify x{n,} expands to copies + plus" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const al = arena.allocator();
 
     // a{3,} -> aaa+ : two literals then a plus.
-    const re = try parseAndSimplify(al, "a{3,}");
-    try std.testing.expectEqual(Op.concat, re.op);
-    try std.testing.expectEqual(@as(usize, 3), re.sub.len);
-    try std.testing.expectEqual(Op.literal, re.sub[0].op);
-    try std.testing.expectEqual(Op.literal, re.sub[1].op);
-    try std.testing.expectEqual(Op.plus, re.sub[2].op);
-}
-
-test "simplify degenerate repeats" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const al = arena.allocator();
+    const open = try parseAndSimplify(al, "a{3,}");
+    try std.testing.expectEqual(Op.concat, open.op);
+    try std.testing.expectEqual(@as(usize, 3), open.sub.len);
+    try std.testing.expectEqual(Op.literal, open.sub[0].op);
+    try std.testing.expectEqual(Op.literal, open.sub[1].op);
+    try std.testing.expectEqual(Op.plus, open.sub[2].op);
 
     // x{1,1} is x itself.
     try std.testing.expectEqual(Op.literal, (try parseAndSimplify(al, "a{1,1}")).op);

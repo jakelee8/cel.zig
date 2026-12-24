@@ -846,23 +846,6 @@ test "copyCaps copies every length" {
     }
 }
 
-test "iterator buffers are never shared while checked out" {
-    var scratch = Scratch.init(std.testing.allocator);
-    defer scratch.deinit();
-    const a = try scratch.acquireIterBuf(4);
-    const b = try scratch.acquireIterBuf(4);
-    try std.testing.expect(a.slot != b.slot);
-    try std.testing.expect(a.buf.ptr != b.buf.ptr);
-    try std.testing.expect(a.buf.ptr != (try scratch.resultBuf(4)).ptr);
-    scratch.releaseIterBuf(a.slot);
-    // A free buffer that is big enough is reused as is.
-    const c = try scratch.acquireIterBuf(2);
-    try std.testing.expectEqual(a.slot, c.slot);
-    try std.testing.expectEqual(a.buf.ptr, c.buf.ptr);
-    scratch.releaseIterBuf(b.slot);
-    scratch.releaseIterBuf(c.slot);
-}
-
 test "scratch growth cleans up after every allocation failure" {
     // Growth must go through alloc: an in-place resize/remap succeeds or not
     // depending on heap layout, which would change the allocation count

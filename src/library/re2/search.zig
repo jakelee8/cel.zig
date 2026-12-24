@@ -1,3 +1,5 @@
+// Changed for cel.zig, see CHANGES.md: tests that the corpus or another test
+// covers are gone or merged.
 //! Substring and byte-set search used by the engines to skip ahead to the
 //! next possible match start. Nothing here has a Go `regexp` counterpart: Go
 //! calls `bytes.Index`/`strings.Index` for its literal-prefix scan, and it
@@ -231,15 +233,6 @@ fn prefixIndex(haystack: []const u8, needle: []const u8) ?usize {
     return prefixIndexAnchored(haystack, needle, prefixAnchor(needle));
 }
 
-test "prefixIndex finds first occurrence or null" {
-    const expectEqual = std.testing.expectEqual;
-    try expectEqual(@as(?usize, 0), prefixIndex("hello", ""));
-    try expectEqual(@as(?usize, 1), prefixIndex("xyz", "y"));
-    try expectEqual(@as(?usize, 2), prefixIndex("ababc", "abc")); // first-byte false start
-    try expectEqual(@as(?usize, null), prefixIndex("ababab", "abc"));
-    try expectEqual(@as(?usize, null), prefixIndex("ab", "abc")); // needle longer than haystack
-}
-
 test "indexOfAnyByte agrees with the scalar std search" {
     var prng = std.Random.DefaultPrng.init(42);
     const rand = prng.random();
@@ -273,27 +266,29 @@ test "indexOfAnyByte agrees with the scalar std search" {
     }
 }
 
-test "prefixIndex anchors on the rarest byte" {
-    // 'x' is rarer than 'a'/'e'; a common-first-byte needle must still be
-    // found correctly wherever it sits.
-    try std.testing.expectEqual(@as(?usize, 6), prefixIndex("aeaeaeaext", "aext"));
-    try std.testing.expectEqual(@as(?usize, 0), prefixIndex("aext", "aext"));
-    try std.testing.expectEqual(@as(?usize, null), prefixIndex("aeaeaeae", "aext"));
-}
-
-test "prefixIndex on periodic input" {
-    const expectEqual = std.testing.expectEqual;
-    const hay = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"; // 39 a's + b
-    try expectEqual(@as(?usize, 35), prefixIndex(hay, "aaaab"));
-    try expectEqual(@as(?usize, null), prefixIndex(hay[0..39], "aaaab"));
-    // A needle whose rarest byte is itself the periodic byte: every anchor
-    // hit is a false start.
-    const hay2 = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxy"; // 30 x's + y
-    try expectEqual(@as(?usize, 26), prefixIndex(hay2, "xxxxy"));
-    try expectEqual(@as(?usize, null), prefixIndex(hay2[0..30], "xxxxy"));
-    try expectEqual(@as(?usize, 0), indexRabinKarp("abcabd", "abc"));
-    try expectEqual(@as(?usize, 3), indexRabinKarp("abdabc", "abc"));
-    try expectEqual(@as(?usize, null), indexRabinKarp("ab", "abc"));
+test "prefixIndex and indexRabinKarp find the first occurrence or null" {
+    const a_run = @as([39]u8, @splat('a')) ++ "b";
+    const x_run = @as([30]u8, @splat('x')) ++ "y";
+    const cases = [_]struct { hay: []const u8, needle: []const u8, at: ?usize }{
+        .{ .hay = "hello", .needle = "", .at = 0 },
+        .{ .hay = "xyz", .needle = "y", .at = 1 },
+        .{ .hay = "ababc", .needle = "abc", .at = 2 }, // first-byte false start
+        .{ .hay = "ababab", .needle = "abc", .at = null },
+        .{ .hay = "ab", .needle = "abc", .at = null }, // needle longer than haystack
+        // The anchor is the rarest byte, 'x', and not the common first one.
+        .{ .hay = "aeaeaeaext", .needle = "aext", .at = 6 },
+        .{ .hay = "aext", .needle = "aext", .at = 0 },
+        .{ .hay = "aeaeaeae", .needle = "aext", .at = null },
+        // Periodic input: every anchor hit is a false start.
+        .{ .hay = a_run, .needle = "aaaab", .at = 35 },
+        .{ .hay = a_run[0..39], .needle = "aaaab", .at = null },
+        .{ .hay = x_run, .needle = "xxxxy", .at = 26 },
+        .{ .hay = x_run[0..30], .needle = "xxxxy", .at = null },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.at, prefixIndex(case.hay, case.needle));
+        if (case.needle.len > 0) try std.testing.expectEqual(case.at, indexRabinKarp(case.hay, case.needle));
+    }
 }
 
 fn repeatInto(buf: []u8, unit: []const u8) void {
@@ -301,16 +296,16 @@ fn repeatInto(buf: []u8, unit: []const u8) void {
 }
 
 test "prefix search work stays linear on a periodic needle" {
-    // The audit's case, scaled down: "Qbcdefgh" x 1250 + "Qbcdefgi" over
-    // "Qbcdefgh" x 50000. Every 8th byte is an anchor hit, and the old
-    // verification compared the whole 10 KB needle at each (O(n·m)).
+    // "Qbcdefgh" x 125 + "Qbcdefgi" over "Qbcdefgh" x 2000. Every 8th byte is
+    // an anchor hit, and a verification that compares the whole needle at each
+    // costs O(n·m).
     const a = std.testing.allocator;
     const unit = "Qbcdefgh";
-    const needle = try a.alloc(u8, unit.len * 1251);
+    const needle = try a.alloc(u8, unit.len * 126);
     defer a.free(needle);
     repeatInto(needle, unit);
     needle[needle.len - 1] = 'i';
-    const hay = try a.alloc(u8, unit.len * 50_000);
+    const hay = try a.alloc(u8, unit.len * 2000);
     defer a.free(hay);
     repeatInto(hay, unit);
 

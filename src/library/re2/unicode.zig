@@ -197,13 +197,6 @@ test "simpleFold ASCII and Unicode" {
     try std.testing.expectEqual(@as(u21, 0x3a3), minFoldRune(0x3a3));
 }
 
-test "isWordChar" {
-    try std.testing.expect(isWordChar('_'));
-    try std.testing.expect(isWordChar('Z'));
-    try std.testing.expect(!isWordChar('-'));
-    try std.testing.expect(!isWordChar(-1));
-}
-
 test "unicodeTable lookup" {
     const a = std.testing.allocator;
     try std.testing.expect((try unicodeTable(a, "Latin")) != null);

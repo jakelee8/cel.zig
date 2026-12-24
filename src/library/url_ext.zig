@@ -448,17 +448,6 @@ fn decodeQueryText(allocator: std.mem.Allocator, text: []const u8) std.mem.Alloc
     return allocator.realloc(out, len);
 }
 
-test "urls library exposes parsed components" {
-    try expectAllTrue(urls_library, &.{
-        "isURL('https://example.com/path?k=a&k=b')",
-        "url('https://[::1]:80/path?k=a&k=b').getHost() == '[::1]:80'",
-        "url('https://[::1]:80/path?k=a&k=b').getHostname() == '::1'",
-        "url('https://[::1]:80/path?k=a&k=b').getPort() == '80'",
-        "url('https://example.com/path with spaces/').getEscapedPath() == '/path%20with%20spaces/'",
-        "url('https://example.com/path?k=a&k=b').getQuery()['k'] == ['a', 'b']",
-    });
-}
-
 test "URLs are read as Go reads them" {
     try expectAllTrue(urls_library, &go_url.trues);
     try expectAllFail(urls_library, &go_url.errors);

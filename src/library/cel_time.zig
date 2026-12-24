@@ -860,18 +860,6 @@ fn positiveMod(value: i64, modulus: i64) i64 {
     return if (rem < 0) rem + modulus else rem;
 }
 
-test "duration parsing and formatting work with full range semantics" {
-    const duration = try parseDuration("-1.5h");
-    try std.testing.expectEqual(@as(i64, -5400), duration.seconds);
-    try std.testing.expectEqual(@as(i32, 0), duration.nanos);
-
-    const text = try formatDuration(std.testing.allocator, try parseDuration("1m1ms"));
-    defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings("60.001s", text);
-
-    try std.testing.expectError(Error.InvalidDuration, parseDuration("320000000000s"));
-}
-
 test "duration bounds include the nanos, and hold the difference of any two timestamps" {
     for ([_][]const u8{ "315576000000.999999999s", "-315576000000.999999999s" }) |text| {
         const duration = try parseDuration(text);
@@ -887,23 +875,6 @@ test "duration bounds include the nanos, and hold the difference of any two time
     const span = timestamp_max_seconds - timestamp_min_seconds;
     try std.testing.expectEqual(Duration{ .seconds = span, .nanos = 999_999_999 }, try diffTimestamps(last, first));
     try std.testing.expectEqual(Duration{ .seconds = -span, .nanos = -999_999_999 }, try diffTimestamps(first, last));
-}
-
-test "timestamp parsing and accessors work in utc and fixed offsets" {
-    const ts = try parseTimestamp("2023-12-25T00:00:00.500-08:00");
-    const utc = try timestampFields(ts, null);
-    try std.testing.expectEqual(@as(i32, 2023), utc.year);
-    try std.testing.expectEqual(@as(u8, 25), utc.day);
-    try std.testing.expectEqual(@as(u8, 8), utc.hour);
-    try std.testing.expectEqual(@as(i64, 1), try timestampDayOfWeek(ts, null));
-
-    const local = try timestampFields(ts, "-08:00");
-    try std.testing.expectEqual(@as(u8, 25), local.day);
-    try std.testing.expectEqual(@as(u8, 0), local.hour);
-
-    const rendered = try formatTimestamp(std.testing.allocator, ts);
-    defer std.testing.allocator.free(rendered);
-    try std.testing.expectEqualStrings("2023-12-25T08:00:00.5Z", rendered);
 }
 
 test "timestamp named timezone offsets are read from zoneinfo" {
@@ -984,6 +955,7 @@ test "duration parsing table-driven" {
         .{ .text = ".5s", .seconds = 0, .nanos = 500_000_000 },
         .{ .text = "-0", .seconds = 0, .nanos = 0 },
         .{ .text = "+0", .seconds = 0, .nanos = 0 },
+        .{ .text = "-1.5h", .seconds = -5400, .nanos = 0 },
     };
     for (cases) |case| {
         const d = try parseDuration(case.text);
@@ -1027,17 +999,21 @@ test "duration formatting roundtrip" {
     }
 }
 
-test "timestamp parsing various RFC3339 formats" {
-    const cases = [_]struct { text: []const u8, year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8 }{
-        .{ .text = "2023-01-15T10:30:00Z", .year = 2023, .month = 1, .day = 15, .hour = 10, .minute = 30, .second = 0 },
-        .{ .text = "2000-06-15T00:00:00Z", .year = 2000, .month = 6, .day = 15, .hour = 0, .minute = 0, .second = 0 },
-        .{ .text = "1999-12-31T23:59:59Z", .year = 1999, .month = 12, .day = 31, .hour = 23, .minute = 59, .second = 59 },
-        .{ .text = "2024-02-29T12:00:00Z", .year = 2024, .month = 2, .day = 29, .hour = 12, .minute = 0, .second = 0 }, // leap year
-        .{ .text = "2023-07-04T18:00:00+05:30", .year = 2023, .month = 7, .day = 4, .hour = 12, .minute = 30, .second = 0 }, // offset applied
-        .{ .text = "2023-01-01T05:00:00-05:00", .year = 2023, .month = 1, .day = 1, .hour = 10, .minute = 0, .second = 0 }, // negative offset
+test "timestamps parse in any offset and format in utc" {
+    const cases = [_]struct { text: []const u8, utc: []const u8, year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8, nanos: u32 = 0 }{
+        .{ .text = "2023-01-15T10:30:00Z", .utc = "2023-01-15T10:30:00Z", .year = 2023, .month = 1, .day = 15, .hour = 10, .minute = 30, .second = 0 },
+        .{ .text = "2000-01-01T00:00:00Z", .utc = "2000-01-01T00:00:00Z", .year = 2000, .month = 1, .day = 1, .hour = 0, .minute = 0, .second = 0 },
+        .{ .text = "1999-12-31T23:59:59Z", .utc = "1999-12-31T23:59:59Z", .year = 1999, .month = 12, .day = 31, .hour = 23, .minute = 59, .second = 59 },
+        .{ .text = "2024-02-29T12:00:00Z", .utc = "2024-02-29T12:00:00Z", .year = 2024, .month = 2, .day = 29, .hour = 12, .minute = 0, .second = 0 }, // leap year
+        .{ .text = "2023-07-04T18:00:00+05:30", .utc = "2023-07-04T12:30:00Z", .year = 2023, .month = 7, .day = 4, .hour = 12, .minute = 30, .second = 0 },
+        .{ .text = "2023-12-25T00:00:00.500-08:00", .utc = "2023-12-25T08:00:00.5Z", .year = 2023, .month = 12, .day = 25, .hour = 8, .minute = 0, .second = 0, .nanos = 500_000_000 },
+        .{ .text = "2023-06-15T12:30:45.123456789Z", .utc = "2023-06-15T12:30:45.123456789Z", .year = 2023, .month = 6, .day = 15, .hour = 12, .minute = 30, .second = 45, .nanos = 123_456_789 },
+        .{ .text = "2023-06-15T12:30:45.000001Z", .utc = "2023-06-15T12:30:45.000001Z", .year = 2023, .month = 6, .day = 15, .hour = 12, .minute = 30, .second = 45, .nanos = 1_000 },
     };
     for (cases) |case| {
+        errdefer std.debug.print("timestamp {s}\n", .{case.text});
         const ts = try parseTimestamp(case.text);
+        try std.testing.expectEqual(case.nanos, ts.nanos);
         const fields = try timestampFields(ts, null);
         try std.testing.expectEqual(case.year, fields.year);
         try std.testing.expectEqual(case.month, fields.month);
@@ -1045,20 +1021,17 @@ test "timestamp parsing various RFC3339 formats" {
         try std.testing.expectEqual(case.hour, fields.hour);
         try std.testing.expectEqual(case.minute, fields.minute);
         try std.testing.expectEqual(case.second, fields.second);
+        const rendered = try formatTimestamp(std.testing.allocator, ts);
+        defer std.testing.allocator.free(rendered);
+        try std.testing.expectEqualStrings(case.utc, rendered);
     }
-}
 
-test "timestamp parsing with fractional seconds" {
-    const ts = try parseTimestamp("2023-06-15T12:30:45.123456789Z");
-    try std.testing.expectEqual(@as(u32, 123_456_789), ts.nanos);
-    const fields = try timestampFields(ts, null);
-    try std.testing.expectEqual(@as(u8, 45), fields.second);
-
-    const ts2 = try parseTimestamp("2023-06-15T12:30:45.5Z");
-    try std.testing.expectEqual(@as(u32, 500_000_000), ts2.nanos);
-
-    const ts3 = try parseTimestamp("2023-06-15T12:30:45.000001Z");
-    try std.testing.expectEqual(@as(u32, 1_000), ts3.nanos);
+    // The fields in a fixed offset are those of the local time.
+    const ts = try parseTimestamp("2023-12-25T00:00:00.500-08:00");
+    const local = try timestampFields(ts, "-08:00");
+    try std.testing.expectEqual(@as(u8, 25), local.day);
+    try std.testing.expectEqual(@as(u8, 0), local.hour);
+    try std.testing.expectEqual(@as(i64, 1), try timestampDayOfWeek(ts, null));
 }
 
 test "timestamp parsing rejects invalid inputs" {
@@ -1101,7 +1074,7 @@ test "timestamp field accessors day of week and day of year" {
     try std.testing.expectEqual(@as(i64, 365), try timestampDayOfYear(ts4, null));
 }
 
-test "timestamp arithmetic with durations" {
+test "timestamp and duration arithmetic" {
     const ts = try parseTimestamp("2023-06-15T12:00:00Z");
     const one_hour = try parseDuration("1h");
     const thirty_min = try parseDuration("30m");
@@ -1121,6 +1094,9 @@ test "timestamp arithmetic with durations" {
     const diff = try diffTimestamps(ts_plus, ts);
     try std.testing.expectEqual(@as(i64, 3600), diff.seconds);
     try std.testing.expectEqual(@as(i32, 0), diff.nanos);
+
+    try std.testing.expectEqual(@as(i64, 5400), (try addDurations(one_hour, thirty_min)).seconds);
+    try std.testing.expectEqual(@as(i64, 1800), (try subDurations(one_hour, thirty_min)).seconds);
 }
 
 test "duration field accessors" {
@@ -1136,45 +1112,6 @@ test "duration field accessors" {
     const d3 = try parseDuration("-1.5s");
     try std.testing.expectEqual(@as(i64, -1), durationSeconds(d3));
     try std.testing.expectEqual(@as(i64, -500), durationMillisecondsPortion(d3));
-}
-
-test "duration arithmetic" {
-    const d1 = try parseDuration("1h");
-    const d2 = try parseDuration("30m");
-
-    const sum = try addDurations(d1, d2);
-    try std.testing.expectEqual(@as(i64, 5400), sum.seconds);
-
-    const diff = try subDurations(d1, d2);
-    try std.testing.expectEqual(@as(i64, 1800), diff.seconds);
-}
-
-test "timestamp formatting roundtrip" {
-    const cases = [_]struct { input: []const u8, expected: []const u8 }{
-        .{ .input = "2023-01-15T10:30:00Z", .expected = "2023-01-15T10:30:00Z" },
-        .{ .input = "2023-06-15T12:30:45.5Z", .expected = "2023-06-15T12:30:45.5Z" },
-        .{ .input = "2000-01-01T00:00:00Z", .expected = "2000-01-01T00:00:00Z" },
-    };
-    for (cases) |case| {
-        const ts = try parseTimestamp(case.input);
-        const text = try formatTimestamp(std.testing.allocator, ts);
-        defer std.testing.allocator.free(text);
-        try std.testing.expectEqualStrings(case.expected, text);
-    }
-}
-
-test "timestamp comparison via field ordering" {
-    const ts1 = try parseTimestamp("2023-01-01T00:00:00Z");
-    const ts2 = try parseTimestamp("2023-06-15T12:00:00Z");
-    const ts3 = try parseTimestamp("2023-01-01T00:00:00Z"); // same as ts1
-
-    // ts1 < ts2
-    try std.testing.expect(ts1.seconds < ts2.seconds);
-    // ts1 == ts3
-    try std.testing.expectEqual(ts1.seconds, ts3.seconds);
-    try std.testing.expectEqual(ts1.nanos, ts3.nanos);
-    // ts2 > ts1
-    try std.testing.expect(ts2.seconds > ts1.seconds);
 }
 
 test "timestamp and duration CEL eval integration" {

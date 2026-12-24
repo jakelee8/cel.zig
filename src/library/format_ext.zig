@@ -325,6 +325,7 @@ test "format library supports validation" {
     const cases = [_][]const u8{
         "!format.dns1123Label().validate('my-name').hasValue()",
         "format.named('uuid').hasValue()",
+        "!format.named('missing').hasValue()",
         "format.named('dns1123Label').value().validate('UPPER').hasValue()",
     };
     for (cases) |expr| {
@@ -334,24 +335,6 @@ test "format library supports validation" {
         defer result.deinit(std.testing.allocator);
         try std.testing.expect(result.bool);
     }
-}
-
-test "format named lookup returns optional some or none" {
-    var known_name = try value.string(std.testing.allocator, "date");
-    defer known_name.deinit(std.testing.allocator);
-    var known = try evalFormatNamed(std.testing.allocator, &.{known_name});
-    defer known.deinit(std.testing.allocator);
-    try std.testing.expect(known == .optional);
-    try std.testing.expect(known.optional.value != null);
-
-    var unknown_name = try value.string(std.testing.allocator, "missing");
-    defer unknown_name.deinit(std.testing.allocator);
-    var unknown = try evalFormatNamed(std.testing.allocator, &.{unknown_name});
-    defer unknown.deinit(std.testing.allocator);
-    try std.testing.expect(unknown == .optional);
-    try std.testing.expect(unknown.optional.value == null);
-    try std.testing.expect(formatKindByName("dns1123Label") != null);
-    try std.testing.expect(formatKindByName("missing") == null);
 }
 
 test "format validation covers leap dates uri paths and base64" {

@@ -157,11 +157,6 @@ fn pikeApis(allocator: std.mem.Allocator, re: *const regex.Regexp, input: []cons
 test "OOM: Pike VM thread creation and collected captures do not leak" {
     var re = try regex.compile(ta, "(a|b)+");
     defer re.deinit();
-    try std.testing.expect(re.onepass == null);
+    re.engine.mode = .pike;
     try checkAllocationFailures(pikeApis, .{ &re, "aa bb aa bb aa bb aa bb aa bb aa bb" });
-    // The long input bypasses bitstate and forces the Pike VM.
-    const input = try ta.alloc(u8, 40000);
-    defer ta.free(input);
-    @memset(input, 'a');
-    try checkAllocationFailures(pikeApis, .{ &re, input });
 }

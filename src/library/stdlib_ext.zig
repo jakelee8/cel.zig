@@ -1160,36 +1160,6 @@ fn isTrimSpace(cp: u21) bool {
     };
 }
 
-test "string and math extension libraries install and run" {
-    var environment = try cel_env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(string_library);
-    try environment.addLibrary(math_library);
-
-    const t = environment.types.builtins;
-    try std.testing.expect(environment.findOverload("charAt", true, &.{ t.string_type, t.int_type }) != null);
-    try std.testing.expect(environment.findDynamicFunction("math.greatest", false, &.{ t.int_type, t.double_type }) != null);
-    const list_dyn = try environment.types.listOf(t.dyn_type);
-    try std.testing.expect(environment.findDynamicFunction("math.greatest", false, &.{list_dyn}) != null);
-}
-
-test "string format float clauses follow CEL rounding semantics" {
-    var environment = try cel_env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(string_library);
-
-    var activation = @import("../eval/activation.zig").Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    var program = try @import("../compiler/compile.zig").compile(std.testing.allocator, &environment, "\"%.3f|%.0f|%.6e\".format([1.2345, 2.5, 1052.032911275])");
-    defer program.deinit();
-
-    var result = try @import("../eval/eval.zig").evalWithOptions(std.testing.allocator, &program, &activation, .{});
-    defer result.deinit(std.testing.allocator);
-
-    try std.testing.expectEqualStrings("1.234|2|1.052033e+03", result.string);
-}
-
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
@@ -1205,7 +1175,6 @@ const TestResult = union(enum) {
     double: f64,
     bool_val: bool,
     string_val: []const u8,
-    is_error: void,
 };
 
 fn expectCelResult(environment: *cel_env.Env, expr: []const u8, expected: TestResult) !void {
@@ -1221,16 +1190,9 @@ fn expectCelResult(environment: *cel_env.Env, expr: []const u8, expected: TestRe
     switch (expected) {
         .int => |v| try std.testing.expectEqual(v, result.int),
         .uint => |v| try std.testing.expectEqual(v, result.uint),
-        .double => |v| {
-            if (std.math.isNan(v)) {
-                try std.testing.expect(std.math.isNan(result.double));
-            } else {
-                try std.testing.expectEqual(v, result.double);
-            }
-        },
+        .double => |v| try std.testing.expectEqual(v, result.double),
         .bool_val => |v| try std.testing.expectEqual(v, result.bool),
         .string_val => |v| try std.testing.expectEqualStrings(v, result.string),
-        .is_error => unreachable,
     }
 }
 
@@ -1269,497 +1231,176 @@ fn makeMathEnv() !cel_env.Env {
 // charAt tests
 // ---------------------------------------------------------------------------
 
-test "ext charAt" {
-    var env = try makeStringEnv();
-    defer env.deinit();
+const Case = struct { []const u8, TestResult };
 
-    const cases = .{
-        .{ "'hello'.charAt(0)", TestResult{ .string_val = "h" } },
-        .{ "'hello'.charAt(1)", TestResult{ .string_val = "e" } },
-        .{ "'hello'.charAt(4)", TestResult{ .string_val = "o" } },
-        .{ "'a'.charAt(0)", TestResult{ .string_val = "a" } },
-        .{ "'hello'.charAt(5)", TestResult{ .string_val = "" } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
+fn expectCelResults(environment: *cel_env.Env, cases: []const Case) !void {
+    for (cases) |case| {
+        errdefer std.debug.print("expression {s}\n", .{case[0]});
+        try expectCelResult(environment, case[0], case[1]);
     }
 }
 
-test "ext charAt out of bounds" {
+test "string extension functions answer" {
     var env = try makeStringEnv();
     defer env.deinit();
 
-    try expectCelError(&env, "'hello'.charAt(6)");
-    try expectCelError(&env, "'hello'.charAt(-1)");
-}
+    try expectCelResults(&env, &.{
+        .{ "'hello'.charAt(0)", .{ .string_val = "h" } },
+        .{ "'hello'.charAt(4)", .{ .string_val = "o" } },
+        .{ "'hello'.charAt(5)", .{ .string_val = "" } },
 
-// ---------------------------------------------------------------------------
-// indexOf / lastIndexOf tests
-// ---------------------------------------------------------------------------
+        .{ "'hello'.indexOf('ell')", .{ .int = 1 } },
+        .{ "'hello'.indexOf('h')", .{ .int = 0 } },
+        .{ "'hello'.indexOf('o')", .{ .int = 4 } },
+        .{ "'hello'.indexOf('xyz')", .{ .int = -1 } },
+        .{ "'hello'.indexOf('')", .{ .int = 0 } },
+        .{ "''.indexOf('')", .{ .int = 0 } },
+        .{ "''.indexOf('a')", .{ .int = -1 } },
+        .{ "'abcabc'.indexOf('bc')", .{ .int = 1 } },
 
-test "ext indexOf" {
-    var env = try makeStringEnv();
-    defer env.deinit();
+        .{ "'abcabc'.lastIndexOf('bc')", .{ .int = 4 } },
+        .{ "'abcabc'.lastIndexOf('a')", .{ .int = 3 } },
+        .{ "'hello'.lastIndexOf('xyz')", .{ .int = -1 } },
+        .{ "'hello'.lastIndexOf('')", .{ .int = 5 } },
+        .{ "''.lastIndexOf('')", .{ .int = 0 } },
+        .{ "'hello'.lastIndexOf('h')", .{ .int = 0 } },
 
-    const cases = .{
-        .{ "'hello'.indexOf('ell')", TestResult{ .int = 1 } },
-        .{ "'hello'.indexOf('h')", TestResult{ .int = 0 } },
-        .{ "'hello'.indexOf('o')", TestResult{ .int = 4 } },
-        .{ "'hello'.indexOf('xyz')", TestResult{ .int = -1 } },
-        .{ "'hello'.indexOf('')", TestResult{ .int = 0 } },
-        .{ "''.indexOf('')", TestResult{ .int = 0 } },
-        .{ "''.indexOf('a')", TestResult{ .int = -1 } },
-        .{ "'abcabc'.indexOf('bc')", TestResult{ .int = 1 } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
+        .{ "'Hello World'.lowerAscii()", .{ .string_val = "hello world" } },
+        .{ "''.lowerAscii()", .{ .string_val = "" } },
+        .{ "'ABC123'.lowerAscii()", .{ .string_val = "abc123" } },
+        .{ "'Hello World'.upperAscii()", .{ .string_val = "HELLO WORLD" } },
+        .{ "''.upperAscii()", .{ .string_val = "" } },
+        .{ "'abc123'.upperAscii()", .{ .string_val = "ABC123" } },
+
+        .{ "'hello'.reverse()", .{ .string_val = "olleh" } },
+        .{ "''.reverse()", .{ .string_val = "" } },
+        .{ "'ab'.reverse()", .{ .string_val = "ba" } },
+
+        .{ "'a,b,c'.split(',') == ['a', 'b', 'c']", .{ .bool_val = true } },
+        .{ "'hello'.split(',') == ['hello']", .{ .bool_val = true } },
+        .{ "'a,,b'.split(',') == ['a', '', 'b']", .{ .bool_val = true } },
+        .{ "''.split(',') == ['']", .{ .bool_val = true } },
+        .{ "'abc'.split('') == ['a', 'b', 'c']", .{ .bool_val = true } },
+        .{ "'a,b,c'.split(',', 2) == ['a', 'b,c']", .{ .bool_val = true } },
+
+        .{ "['a', 'b', 'c'].join(',')", .{ .string_val = "a,b,c" } },
+        .{ "['a', 'b', 'c'].join('')", .{ .string_val = "abc" } },
+        .{ "['hello'].join(',')", .{ .string_val = "hello" } },
+        .{ "[].join(',')", .{ .string_val = "" } },
+        .{ "['a', 'b'].join(' - ')", .{ .string_val = "a - b" } },
+
+        .{ "'hello'.substring(1)", .{ .string_val = "ello" } },
+        .{ "'hello'.substring(0)", .{ .string_val = "hello" } },
+        .{ "'hello'.substring(5)", .{ .string_val = "" } },
+        .{ "'hello'.substring(0, 5)", .{ .string_val = "hello" } },
+        .{ "'hello'.substring(1, 4)", .{ .string_val = "ell" } },
+        .{ "'hello'.substring(2, 2)", .{ .string_val = "" } },
+
+        .{ "'  hello  '.trim()", .{ .string_val = "hello" } },
+        .{ "'hello'.trim()", .{ .string_val = "hello" } },
+        .{ "'   '.trim()", .{ .string_val = "" } },
+        .{ "''.trim()", .{ .string_val = "" } },
+        .{ "' hello'.trim()", .{ .string_val = "hello" } },
+        .{ "'hello '.trim()", .{ .string_val = "hello" } },
+        .{ "' \\thello\\t '.trim()", .{ .string_val = "hello" } },
+
+        .{ "'hello world'.replace('world', 'there')", .{ .string_val = "hello there" } },
+        .{ "'aaa'.replace('a', 'b')", .{ .string_val = "bbb" } },
+        .{ "'hello'.replace('xyz', 'abc')", .{ .string_val = "hello" } },
+        .{ "''.replace('a', 'b')", .{ .string_val = "" } },
+        .{ "'aaa'.replace('a', 'b', 2)", .{ .string_val = "bba" } },
+        .{ "'aaa'.replace('a', 'b', 0)", .{ .string_val = "aaa" } },
+        .{ "'aaa'.replace('a', 'b', 1)", .{ .string_val = "baa" } },
+        .{ "'abab'.replace('ab', 'x')", .{ .string_val = "xx" } },
+
+        // The float clauses round as CEL does.
+        .{ "\"%.3f|%.0f|%.6e\".format([1.2345, 2.5, 1052.032911275])", .{ .string_val = "1.234|2|1.052033e+03" } },
+    });
+
+    for ([_][]const u8{
+        "'hello'.charAt(6)",
+        "'hello'.charAt(-1)",
+        "'hello'.substring(-1)",
+        "'hello'.substring(6)",
+        "'hello'.substring(3, 2)",
+    }) |source| {
+        errdefer std.debug.print("expression {s}\n", .{source});
+        try expectCelError(&env, source);
     }
 }
 
-test "ext lastIndexOf" {
-    var env = try makeStringEnv();
-    defer env.deinit();
-
-    const cases = .{
-        .{ "'abcabc'.lastIndexOf('bc')", TestResult{ .int = 4 } },
-        .{ "'abcabc'.lastIndexOf('a')", TestResult{ .int = 3 } },
-        .{ "'hello'.lastIndexOf('xyz')", TestResult{ .int = -1 } },
-        .{ "'hello'.lastIndexOf('')", TestResult{ .int = 5 } },
-        .{ "''.lastIndexOf('')", TestResult{ .int = 0 } },
-        .{ "'hello'.lastIndexOf('h')", TestResult{ .int = 0 } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// lowerAscii / upperAscii tests
-// ---------------------------------------------------------------------------
-
-test "ext lowerAscii" {
-    var env = try makeStringEnv();
-    defer env.deinit();
-
-    const cases = .{
-        .{ "'HELLO'.lowerAscii()", TestResult{ .string_val = "hello" } },
-        .{ "'hello'.lowerAscii()", TestResult{ .string_val = "hello" } },
-        .{ "'Hello World'.lowerAscii()", TestResult{ .string_val = "hello world" } },
-        .{ "''.lowerAscii()", TestResult{ .string_val = "" } },
-        .{ "'ABC123'.lowerAscii()", TestResult{ .string_val = "abc123" } },
-        .{ "'MiXeD'.lowerAscii()", TestResult{ .string_val = "mixed" } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-test "ext upperAscii" {
-    var env = try makeStringEnv();
-    defer env.deinit();
-
-    const cases = .{
-        .{ "'hello'.upperAscii()", TestResult{ .string_val = "HELLO" } },
-        .{ "'HELLO'.upperAscii()", TestResult{ .string_val = "HELLO" } },
-        .{ "'Hello World'.upperAscii()", TestResult{ .string_val = "HELLO WORLD" } },
-        .{ "''.upperAscii()", TestResult{ .string_val = "" } },
-        .{ "'abc123'.upperAscii()", TestResult{ .string_val = "ABC123" } },
-        .{ "'MiXeD'.upperAscii()", TestResult{ .string_val = "MIXED" } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// reverse tests
-// ---------------------------------------------------------------------------
-
-test "ext reverse" {
-    var env = try makeStringEnv();
-    defer env.deinit();
-
-    const cases = .{
-        .{ "'hello'.reverse()", TestResult{ .string_val = "olleh" } },
-        .{ "''.reverse()", TestResult{ .string_val = "" } },
-        .{ "'a'.reverse()", TestResult{ .string_val = "a" } },
-        .{ "'ab'.reverse()", TestResult{ .string_val = "ba" } },
-        .{ "'abcdef'.reverse()", TestResult{ .string_val = "fedcba" } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// split tests
-// ---------------------------------------------------------------------------
-
-test "ext split" {
-    var env = try makeStringEnv();
-    defer env.deinit();
-
-    // split returns a list; test via size and join to verify
-    const cases = .{
-        .{ "'a,b,c'.split(',').size()", TestResult{ .int = 3 } },
-        .{ "'hello'.split(',').size()", TestResult{ .int = 1 } },
-        .{ "'a,,b'.split(',').size()", TestResult{ .int = 3 } },
-        .{ "''.split(',').size()", TestResult{ .int = 1 } },
-        .{ "'abc'.split('').size()", TestResult{ .int = 3 } },
-        .{ "'a,b,c'.split(',', 2).size()", TestResult{ .int = 2 } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// join tests
-// ---------------------------------------------------------------------------
-
-test "ext join" {
-    var env = try makeStringEnv();
-    defer env.deinit();
-
-    const cases = .{
-        .{ "['a', 'b', 'c'].join(',')", TestResult{ .string_val = "a,b,c" } },
-        .{ "['a', 'b', 'c'].join('')", TestResult{ .string_val = "abc" } },
-        .{ "['hello'].join(',')", TestResult{ .string_val = "hello" } },
-        .{ "[].join(',')", TestResult{ .string_val = "" } },
-        .{ "['a', 'b'].join(' - ')", TestResult{ .string_val = "a - b" } },
-        .{ "[].join('')", TestResult{ .string_val = "" } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// substring tests
-// ---------------------------------------------------------------------------
-
-test "ext substring" {
-    var env = try makeStringEnv();
-    defer env.deinit();
-
-    const cases = .{
-        .{ "'hello'.substring(1)", TestResult{ .string_val = "ello" } },
-        .{ "'hello'.substring(0)", TestResult{ .string_val = "hello" } },
-        .{ "'hello'.substring(5)", TestResult{ .string_val = "" } },
-        .{ "'hello'.substring(0, 5)", TestResult{ .string_val = "hello" } },
-        .{ "'hello'.substring(1, 4)", TestResult{ .string_val = "ell" } },
-        .{ "'hello'.substring(0, 0)", TestResult{ .string_val = "" } },
-        .{ "'hello'.substring(2, 2)", TestResult{ .string_val = "" } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-test "ext substring errors" {
-    var env = try makeStringEnv();
-    defer env.deinit();
-
-    try expectCelError(&env, "'hello'.substring(-1)");
-    try expectCelError(&env, "'hello'.substring(6)");
-    try expectCelError(&env, "'hello'.substring(3, 2)");
-}
-
-// ---------------------------------------------------------------------------
-// trim tests
-// ---------------------------------------------------------------------------
-
-test "ext trim" {
-    var env = try makeStringEnv();
-    defer env.deinit();
-
-    const cases = .{
-        .{ "'  hello  '.trim()", TestResult{ .string_val = "hello" } },
-        .{ "'hello'.trim()", TestResult{ .string_val = "hello" } },
-        .{ "'   '.trim()", TestResult{ .string_val = "" } },
-        .{ "''.trim()", TestResult{ .string_val = "" } },
-        .{ "' hello'.trim()", TestResult{ .string_val = "hello" } },
-        .{ "'hello '.trim()", TestResult{ .string_val = "hello" } },
-        .{ "' \\thello\\t '.trim()", TestResult{ .string_val = "hello" } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// replace tests
-// ---------------------------------------------------------------------------
-
-test "ext replace" {
-    var env = try makeStringEnv();
-    defer env.deinit();
-
-    const cases = .{
-        .{ "'hello world'.replace('world', 'there')", TestResult{ .string_val = "hello there" } },
-        .{ "'aaa'.replace('a', 'b')", TestResult{ .string_val = "bbb" } },
-        .{ "'hello'.replace('xyz', 'abc')", TestResult{ .string_val = "hello" } },
-        .{ "''.replace('a', 'b')", TestResult{ .string_val = "" } },
-        .{ "'aaa'.replace('a', 'b', 2)", TestResult{ .string_val = "bba" } },
-        .{ "'aaa'.replace('a', 'b', 0)", TestResult{ .string_val = "aaa" } },
-        .{ "'aaa'.replace('a', 'b', 1)", TestResult{ .string_val = "baa" } },
-        .{ "'abab'.replace('ab', 'x')", TestResult{ .string_val = "xx" } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// startsWith / endsWith / contains (via string ext - already in stdlib, but test here for completeness)
-// ---------------------------------------------------------------------------
-
-test "ext startsWith endsWith contains" {
-    var env = try makeStringEnv();
-    defer env.deinit();
-
-    const cases = .{
-        .{ "'hello'.startsWith('he')", TestResult{ .bool_val = true } },
-        .{ "'hello'.startsWith('lo')", TestResult{ .bool_val = false } },
-        .{ "'hello'.endsWith('lo')", TestResult{ .bool_val = true } },
-        .{ "'hello'.endsWith('he')", TestResult{ .bool_val = false } },
-        .{ "'hello world'.contains('o w')", TestResult{ .bool_val = true } },
-        .{ "'hello'.contains('xyz')", TestResult{ .bool_val = false } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-// ===========================================================================
-// Math extension tests
-// ===========================================================================
-
-// ---------------------------------------------------------------------------
-// math.ceil / math.floor / math.round / math.trunc
-// ---------------------------------------------------------------------------
-
-test "ext math.ceil" {
+test "math extension functions answer" {
     var env = try makeMathEnv();
     defer env.deinit();
 
-    const cases = .{
-        .{ "math.ceil(1.1)", TestResult{ .double = 2.0 } },
-        .{ "math.ceil(1.9)", TestResult{ .double = 2.0 } },
-        .{ "math.ceil(-1.1)", TestResult{ .double = -1.0 } },
-        .{ "math.ceil(-1.9)", TestResult{ .double = -1.0 } },
-        .{ "math.ceil(0.0)", TestResult{ .double = 0.0 } },
-        .{ "math.ceil(2.0)", TestResult{ .double = 2.0 } },
-        .{ "math.ceil(-2.0)", TestResult{ .double = -2.0 } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
+    try expectCelResults(&env, &.{
+        .{ "math.ceil(1.1)", .{ .double = 2.0 } },
+        .{ "math.ceil(-1.9)", .{ .double = -1.0 } },
+        .{ "math.ceil(2.0)", .{ .double = 2.0 } },
+        .{ "math.floor(1.9)", .{ .double = 1.0 } },
+        .{ "math.floor(-1.1)", .{ .double = -2.0 } },
+        .{ "math.floor(-2.0)", .{ .double = -2.0 } },
+        .{ "math.round(1.4)", .{ .double = 1.0 } },
+        .{ "math.round(1.5)", .{ .double = 2.0 } },
+        .{ "math.round(-1.4)", .{ .double = -1.0 } },
+        .{ "math.round(-1.5)", .{ .double = -2.0 } },
+        .{ "math.trunc(1.9)", .{ .double = 1.0 } },
+        .{ "math.trunc(-1.9)", .{ .double = -1.0 } },
 
-test "ext math.floor" {
-    var env = try makeMathEnv();
-    defer env.deinit();
+        .{ "math.sqrt(49.0)", .{ .double = 7.0 } },
+        .{ "math.sqrt(0)", .{ .double = 0.0 } },
+        .{ "math.sqrt(25u)", .{ .double = 5.0 } },
+        .{ "math.sqrt(82)", .{ .double = 9.055385138137417 } },
+        .{ "math.isNaN(math.sqrt(-15.34))", .{ .bool_val = true } },
 
-    const cases = .{
-        .{ "math.floor(1.1)", TestResult{ .double = 1.0 } },
-        .{ "math.floor(1.9)", TestResult{ .double = 1.0 } },
-        .{ "math.floor(-1.1)", TestResult{ .double = -2.0 } },
-        .{ "math.floor(-1.9)", TestResult{ .double = -2.0 } },
-        .{ "math.floor(0.0)", TestResult{ .double = 0.0 } },
-        .{ "math.floor(2.0)", TestResult{ .double = 2.0 } },
-        .{ "math.floor(-2.0)", TestResult{ .double = -2.0 } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
+        .{ "math.abs(5)", .{ .int = 5 } },
+        .{ "math.abs(-5)", .{ .int = 5 } },
+        .{ "math.abs(0)", .{ .int = 0 } },
+        .{ "math.abs(5u)", .{ .uint = 5 } },
+        .{ "math.abs(3.14)", .{ .double = 3.14 } },
+        .{ "math.abs(-3.14)", .{ .double = 3.14 } },
 
-test "ext math.round" {
-    var env = try makeMathEnv();
-    defer env.deinit();
+        .{ "math.sign(10)", .{ .int = 1 } },
+        .{ "math.sign(-10)", .{ .int = -1 } },
+        .{ "math.sign(0)", .{ .int = 0 } },
+        .{ "math.sign(10u)", .{ .uint = 1 } },
+        .{ "math.sign(0u)", .{ .uint = 0 } },
+        .{ "math.sign(1.5)", .{ .double = 1.0 } },
+        .{ "math.sign(-1.5)", .{ .double = -1.0 } },
+        .{ "math.sign(0.0)", .{ .double = 0.0 } },
 
-    const cases = .{
-        .{ "math.round(1.4)", TestResult{ .double = 1.0 } },
-        .{ "math.round(1.5)", TestResult{ .double = 2.0 } },
-        .{ "math.round(1.6)", TestResult{ .double = 2.0 } },
-        .{ "math.round(-1.4)", TestResult{ .double = -1.0 } },
-        .{ "math.round(-1.5)", TestResult{ .double = -2.0 } },
-        .{ "math.round(0.0)", TestResult{ .double = 0.0 } },
-        .{ "math.round(3.0)", TestResult{ .double = 3.0 } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
+        .{ "math.greatest(1, 2)", .{ .int = 2 } },
+        .{ "math.greatest(3, 3)", .{ .int = 3 } },
+        .{ "math.greatest(-1, -5)", .{ .int = -1 } },
+        .{ "math.greatest(1, 2, 3)", .{ .int = 3 } },
+        .{ "math.greatest(1, 2.5)", .{ .double = 2.5 } },
+        .{ "math.greatest([1, 3, 2])", .{ .int = 3 } },
+        .{ "math.greatest(dyn([1, 3]))", .{ .int = 3 } },
+        .{ "math.least(1, 2)", .{ .int = 1 } },
+        .{ "math.least(3, 3)", .{ .int = 3 } },
+        .{ "math.least(-1, -5)", .{ .int = -5 } },
+        .{ "math.least(1, 2, 3)", .{ .int = 1 } },
 
-test "ext math.trunc" {
-    var env = try makeMathEnv();
-    defer env.deinit();
+        .{ "math.isNaN(0.0/0.0)", .{ .bool_val = true } },
+        .{ "math.isNaN(1.0)", .{ .bool_val = false } },
+        .{ "math.isInf(1.0/0.0)", .{ .bool_val = true } },
+        .{ "math.isInf(1.0)", .{ .bool_val = false } },
+        .{ "math.isFinite(1.0)", .{ .bool_val = true } },
+        .{ "math.isFinite(1.0/0.0)", .{ .bool_val = false } },
+        .{ "math.isFinite(0.0/0.0)", .{ .bool_val = false } },
 
-    const cases = .{
-        .{ "math.trunc(1.9)", TestResult{ .double = 1.0 } },
-        .{ "math.trunc(1.1)", TestResult{ .double = 1.0 } },
-        .{ "math.trunc(-1.9)", TestResult{ .double = -1.0 } },
-        .{ "math.trunc(-1.1)", TestResult{ .double = -1.0 } },
-        .{ "math.trunc(0.0)", TestResult{ .double = 0.0 } },
-        .{ "math.trunc(5.0)", TestResult{ .double = 5.0 } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-test "ext math.sqrt" {
-    var env = try makeMathEnv();
-    defer env.deinit();
-
-    const cases = .{
-        .{ "math.sqrt(49.0)", TestResult{ .double = 7.0 } },
-        .{ "math.sqrt(0)", TestResult{ .double = 0.0 } },
-        .{ "math.sqrt(1)", TestResult{ .double = 1.0 } },
-        .{ "math.sqrt(25u)", TestResult{ .double = 5.0 } },
-        .{ "math.sqrt(82)", TestResult{ .double = 9.055385138137417 } },
-        .{ "math.isNaN(math.sqrt(-15.34))", TestResult{ .bool_val = true } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// math.abs
-// ---------------------------------------------------------------------------
-
-test "ext math.abs" {
-    var env = try makeMathEnv();
-    defer env.deinit();
-
-    const cases = .{
-        .{ "math.abs(5)", TestResult{ .int = 5 } },
-        .{ "math.abs(-5)", TestResult{ .int = 5 } },
-        .{ "math.abs(0)", TestResult{ .int = 0 } },
-        .{ "math.abs(5u)", TestResult{ .uint = 5 } },
-        .{ "math.abs(0u)", TestResult{ .uint = 0 } },
-        .{ "math.abs(3.14)", TestResult{ .double = 3.14 } },
-        .{ "math.abs(-3.14)", TestResult{ .double = 3.14 } },
-        .{ "math.abs(0.0)", TestResult{ .double = 0.0 } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// math.sign
-// ---------------------------------------------------------------------------
-
-test "ext math.sign" {
-    var env = try makeMathEnv();
-    defer env.deinit();
-
-    const cases = .{
-        .{ "math.sign(10)", TestResult{ .int = 1 } },
-        .{ "math.sign(-10)", TestResult{ .int = -1 } },
-        .{ "math.sign(0)", TestResult{ .int = 0 } },
-        .{ "math.sign(10u)", TestResult{ .uint = 1 } },
-        .{ "math.sign(0u)", TestResult{ .uint = 0 } },
-        .{ "math.sign(1.5)", TestResult{ .double = 1.0 } },
-        .{ "math.sign(-1.5)", TestResult{ .double = -1.0 } },
-        .{ "math.sign(0.0)", TestResult{ .double = 0.0 } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// math.greatest / math.least
-// ---------------------------------------------------------------------------
-
-test "ext math.greatest and math.least" {
-    var env = try makeMathEnv();
-    defer env.deinit();
-
-    const cases = .{
-        .{ "math.greatest(1, 2)", TestResult{ .int = 2 } },
-        .{ "math.greatest(3, 3)", TestResult{ .int = 3 } },
-        .{ "math.greatest(-1, -5)", TestResult{ .int = -1 } },
-        .{ "math.greatest(1, 2, 3)", TestResult{ .int = 3 } },
-        .{ "math.least(1, 2)", TestResult{ .int = 1 } },
-        .{ "math.least(3, 3)", TestResult{ .int = 3 } },
-        .{ "math.least(-1, -5)", TestResult{ .int = -5 } },
-        .{ "math.least(1, 2, 3)", TestResult{ .int = 1 } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// math.isNaN / math.isInf / math.isFinite
-// ---------------------------------------------------------------------------
-
-test "ext math.isNaN isInf isFinite" {
-    var env = try makeMathEnv();
-    defer env.deinit();
-
-    const cases = .{
-        .{ "math.isNaN(0.0/0.0)", TestResult{ .bool_val = true } },
-        .{ "math.isNaN(1.0)", TestResult{ .bool_val = false } },
-        .{ "math.isInf(1.0/0.0)", TestResult{ .bool_val = true } },
-        .{ "math.isInf(1.0)", TestResult{ .bool_val = false } },
-        .{ "math.isFinite(1.0)", TestResult{ .bool_val = true } },
-        .{ "math.isFinite(1.0/0.0)", TestResult{ .bool_val = false } },
-        .{ "math.isFinite(0.0/0.0)", TestResult{ .bool_val = false } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// math.bitAnd / math.bitOr / math.bitXor / math.bitNot
-// ---------------------------------------------------------------------------
-
-test "ext math.bitwise" {
-    var env = try makeMathEnv();
-    defer env.deinit();
-
-    const cases = .{
-        .{ "math.bitAnd(15, 9)", TestResult{ .int = 9 } },
-        .{ "math.bitAnd(0, 0)", TestResult{ .int = 0 } },
-        .{ "math.bitOr(5, 3)", TestResult{ .int = 7 } },
-        .{ "math.bitOr(0, 0)", TestResult{ .int = 0 } },
-        .{ "math.bitXor(5, 3)", TestResult{ .int = 6 } },
-        .{ "math.bitXor(0, 0)", TestResult{ .int = 0 } },
-        .{ "math.bitNot(0)", TestResult{ .int = -1 } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// math.bitShiftLeft / math.bitShiftRight
-// ---------------------------------------------------------------------------
-
-test "ext math.bitShift" {
-    var env = try makeMathEnv();
-    defer env.deinit();
-
-    const cases = .{
-        .{ "math.bitShiftLeft(1, 3)", TestResult{ .int = 8 } },
-        .{ "math.bitShiftLeft(1, 0)", TestResult{ .int = 1 } },
-        .{ "math.bitShiftRight(8, 3)", TestResult{ .int = 1 } },
-        .{ "math.bitShiftRight(8, 0)", TestResult{ .int = 8 } },
-        .{ "math.bitShiftLeft(1u, 3)", TestResult{ .uint = 8 } },
-        .{ "math.bitShiftRight(8u, 3)", TestResult{ .uint = 1 } },
-        .{ "math.bitShiftLeft(1, 64)", TestResult{ .int = 0 } },
-    };
-    inline for (cases) |c| {
-        try expectCelResult(&env, c[0], c[1]);
-    }
+        .{ "math.bitAnd(15, 9)", .{ .int = 9 } },
+        .{ "math.bitOr(5, 3)", .{ .int = 7 } },
+        .{ "math.bitXor(5, 3)", .{ .int = 6 } },
+        .{ "math.bitNot(0)", .{ .int = -1 } },
+        .{ "math.bitShiftLeft(1, 3)", .{ .int = 8 } },
+        .{ "math.bitShiftLeft(1, 0)", .{ .int = 1 } },
+        .{ "math.bitShiftRight(8, 3)", .{ .int = 1 } },
+        .{ "math.bitShiftRight(8, 0)", .{ .int = 8 } },
+        .{ "math.bitShiftLeft(1u, 3)", .{ .uint = 8 } },
+        .{ "math.bitShiftRight(8u, 3)", .{ .uint = 1 } },
+        .{ "math.bitShiftLeft(1, 64)", .{ .int = 0 } },
+    });
 }
 
 test "strings-invalid-utf8-oob: an invalid byte is a unit of one byte" {

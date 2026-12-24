@@ -546,262 +546,35 @@ fn isIPGlobalUnicast(ip: IPValue) bool {
 // Tests
 // ---------------------------------------------------------------------------
 
-const compile_mod = @import("../compiler/compile.zig");
-const eval_impl = @import("../eval/eval.zig");
-const env_mod = @import("../env/env.zig");
-const Activation = @import("../eval/activation.zig").Activation;
+// The cases that the tables of cel-go's answers (go_network.zig) do not hold.
+test "network functions answer" {
+    try expectAllTrue(library, &.{
+        "isIP(ip('10.0.0.1')) && isCIDR(cidr('192.168.1.0/24'))",
+        "!isIP('1.2.3.4/24') && !isCIDR('not_cidr')",
+        "ip('127.255.0.1').isLoopback() && !ip('::2').isLoopback()",
+        "ip('224.0.0.251').isLinkLocalMulticast() && !ip('ff01::1').isLinkLocalMulticast()",
+        "ip('169.254.0.1').isLinkLocalUnicast() && ip('169.254.255.255').isLinkLocalUnicast() && !ip('fe40::1').isLinkLocalUnicast()",
+        "ip('8.8.8.8').isGlobalUnicast() && ip('10.0.0.1').isGlobalUnicast() && ip('2001:db8::1').isGlobalUnicast()",
+        "ip('::fffe:7f00:1').isGlobalUnicast() && cidr('127.0.0.0/8').containsIP('127.0.0.1')",
+        "!(isIP('::ffff:7f00:1') || isCIDR('::ffff:a00:0/104'))",
 
-fn evalExpectString(environment: *env_mod.Env, activation: *const Activation, expr: []const u8) ![]const u8 {
-    var program = try compile_mod.compile(std.testing.allocator, environment, expr);
-    defer program.deinit();
-    var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, activation, .{});
-    defer result.deinit(std.testing.allocator);
-    const owned = try std.testing.allocator.dupe(u8, result.string);
-    return owned;
-}
-
-fn evalExpectBool(environment: *env_mod.Env, activation: *const Activation, expr: []const u8) !bool {
-    var program = try compile_mod.compile(std.testing.allocator, environment, expr);
-    defer program.deinit();
-    var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, activation, .{});
-    defer result.deinit(std.testing.allocator);
-    return result.bool;
-}
-
-fn evalExpectInt(environment: *env_mod.Env, activation: *const Activation, expr: []const u8) !i64 {
-    var program = try compile_mod.compile(std.testing.allocator, environment, expr);
-    defer program.deinit();
-    var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, activation, .{});
-    defer result.deinit(std.testing.allocator);
-    return result.int;
-}
-
-fn evalExpectError(environment: *env_mod.Env, activation: *const Activation, expr: []const u8) !bool {
-    var program = compile_mod.compile(std.testing.allocator, environment, expr) catch return true;
-    defer program.deinit();
-    _ = eval_impl.evalWithOptions(std.testing.allocator, &program, activation, .{}) catch return true;
-    return false;
-}
-
-fn setupEnv() !env_mod.Env {
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    errdefer environment.deinit();
-    try environment.addLibrary(library);
-    return environment;
-}
-
-test "ip() parsing and string() roundtrip" {
-    var environment = try setupEnv();
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: []const u8 }{
-        .{ .expr = "string(ip('1.2.3.4'))", .expected = "1.2.3.4" },
-        .{ .expr = "string(ip('0.0.0.0'))", .expected = "0.0.0.0" },
-        .{ .expr = "string(ip('255.255.255.255'))", .expected = "255.255.255.255" },
-        .{ .expr = "string(ip('127.0.0.1'))", .expected = "127.0.0.1" },
-        .{ .expr = "string(ip('10.0.0.1'))", .expected = "10.0.0.1" },
-        .{ .expr = "string(ip('192.168.1.1'))", .expected = "192.168.1.1" },
-        .{ .expr = "string(ip('::1'))", .expected = "::1" },
-        .{ .expr = "string(ip('::'))", .expected = "::" },
-        .{ .expr = "string(ip('2001:db8::1'))", .expected = "2001:db8::1" },
-        .{ .expr = "string(ip('fe80::1'))", .expected = "fe80::1" },
-        .{ .expr = "string(ip('ff02::1'))", .expected = "ff02::1" },
-    };
-    for (cases) |case| {
-        const got = try evalExpectString(&environment, &activation, case.expr);
-        defer std.testing.allocator.free(got);
-        try std.testing.expectEqualStrings(case.expected, got);
-    }
-}
-
-test "ip() rejects invalid inputs" {
-    var environment = try setupEnv();
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_][]const u8{
-        "ip('')",
+        "cidr('10.0.0.0/8').containsIP(ip('10.0.0.1')) && cidr('10.0.0.0/8').containsIP(ip('10.255.255.255'))",
+        "!cidr('10.0.0.0/8').containsIP(ip('11.0.0.1')) && !cidr('10.0.0.0/8').containsIP(ip('::1'))",
+        "cidr('10.0.0.1/32').containsIP(ip('10.0.0.1')) && !cidr('10.0.0.1/32').containsIP(ip('10.0.0.2'))",
+        "cidr('0.0.0.0/0').containsIP(ip('1.2.3.4')) && cidr('0.0.0.0/0').containsIP(ip('255.255.255.255'))",
+        "cidr('10.0.0.0/8').containsIP('10.0.0.1') && !cidr('10.0.0.0/8').containsIP('11.0.0.1')",
+        "cidr('::/0').containsIP(ip('::1')) && cidr('::/0').containsIP(ip('ffff::ffff'))",
+        "cidr('::1/128').containsIP(ip('::1')) && !cidr('::1/128').containsIP(ip('::2'))",
+        "cidr('10.0.0.0/8').containsCIDR(cidr('10.0.0.0/8')) && cidr('10.0.0.0/8').containsCIDR(cidr('10.1.2.0/24'))",
+        "!cidr('10.1.0.0/16').containsCIDR(cidr('10.0.0.0/8')) && !cidr('10.0.0.0/8').containsCIDR(cidr('11.0.0.0/8'))",
+        "cidr('0.0.0.0/0').containsCIDR(cidr('10.0.0.0/8')) && cidr('0.0.0.0/0').containsCIDR(cidr('0.0.0.0/0'))",
+        "cidr('10.0.0.1/32').containsCIDR(cidr('10.0.0.1/32'))",
+        "cidr('10.0.0.0/8').containsCIDR('10.1.0.0/16') && !cidr('10.0.0.0/8').containsCIDR('11.0.0.0/8')",
+        "cidr('::/0').containsCIDR(cidr('2001:db8::/32')) && !cidr('10.0.0.0/8').containsCIDR(cidr('2001:db8::/32'))",
+    });
+    try expectAllFail(library, &.{
         "ip('not_an_ip')",
-        "ip('999.999.999.999')",
         "ip('1.2.3.4/24')",
-        "ip('1.2.3')",
-        "ip('fe80::1%eth0')",
-        "ip('1.2.3.4.5')",
-    };
-    for (cases) |expr| {
-        const is_err = try evalExpectError(&environment, &activation, expr);
-        try std.testing.expect(is_err);
-    }
-}
-
-test "ip().family() returns 4 or 6" {
-    var environment = try setupEnv();
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: i64 }{
-        .{ .expr = "ip('1.2.3.4').family()", .expected = 4 },
-        .{ .expr = "ip('0.0.0.0').family()", .expected = 4 },
-        .{ .expr = "ip('255.255.255.255').family()", .expected = 4 },
-        .{ .expr = "ip('::1').family()", .expected = 6 },
-        .{ .expr = "ip('::').family()", .expected = 6 },
-        .{ .expr = "ip('2001:db8::1').family()", .expected = 6 },
-        .{ .expr = "ip('fe80::1').family()", .expected = 6 },
-        .{ .expr = "ip('ff02::1').family()", .expected = 6 },
-    };
-    for (cases) |case| {
-        const got = try evalExpectInt(&environment, &activation, case.expr);
-        try std.testing.expectEqual(case.expected, got);
-    }
-}
-
-test "isIP() validates strings and ip values" {
-    var environment = try setupEnv();
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        .{ .expr = "isIP('1.2.3.4')", .expected = true },
-        .{ .expr = "isIP('::1')", .expected = true },
-        .{ .expr = "isIP('not_ip')", .expected = false },
-        .{ .expr = "isIP('')", .expected = false },
-        .{ .expr = "isIP('1.2.3.4/24')", .expected = false },
-        .{ .expr = "isIP(ip('10.0.0.1'))", .expected = true },
-        .{ .expr = "isIP('999.0.0.1')", .expected = false },
-        .{ .expr = "isIP('2001:db8::1')", .expected = true },
-    };
-    for (cases) |case| {
-        const got = try evalExpectBool(&environment, &activation, case.expr);
-        try std.testing.expectEqual(case.expected, got);
-    }
-}
-
-test "isCIDR() validates strings and cidr values" {
-    var environment = try setupEnv();
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        .{ .expr = "isCIDR('10.0.0.0/8')", .expected = true },
-        .{ .expr = "isCIDR('2001:db8::/32')", .expected = true },
-        .{ .expr = "isCIDR('10.0.0.1')", .expected = false },
-        .{ .expr = "isCIDR('not_cidr')", .expected = false },
-        .{ .expr = "isCIDR(cidr('192.168.1.0/24'))", .expected = true },
-    };
-    for (cases) |case| {
-        const got = try evalExpectBool(&environment, &activation, case.expr);
-        try std.testing.expectEqual(case.expected, got);
-    }
-}
-
-test "ip.isCanonical() checks canonical form" {
-    var environment = try setupEnv();
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        .{ .expr = "ip.isCanonical('1.2.3.4')", .expected = true },
-        .{ .expr = "ip.isCanonical('0.0.0.0')", .expected = true },
-        .{ .expr = "ip.isCanonical('::1')", .expected = true },
-        .{ .expr = "ip.isCanonical('2001:db8::1')", .expected = true },
-    };
-    for (cases) |case| {
-        const got = try evalExpectBool(&environment, &activation, case.expr);
-        try std.testing.expectEqual(case.expected, got);
-    }
-}
-
-test "ip boolean property methods" {
-    var environment = try setupEnv();
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        // isUnspecified
-        .{ .expr = "ip('0.0.0.0').isUnspecified()", .expected = true },
-        .{ .expr = "ip('::').isUnspecified()", .expected = true },
-        .{ .expr = "ip('1.2.3.4').isUnspecified()", .expected = false },
-        .{ .expr = "ip('::1').isUnspecified()", .expected = false },
-
-        // isLoopback
-        .{ .expr = "ip('127.0.0.1').isLoopback()", .expected = true },
-        .{ .expr = "ip('127.255.0.1').isLoopback()", .expected = true },
-        .{ .expr = "ip('::1').isLoopback()", .expected = true },
-        .{ .expr = "ip('1.2.3.4').isLoopback()", .expected = false },
-        .{ .expr = "ip('::2').isLoopback()", .expected = false },
-
-        // isLinkLocalMulticast
-        .{ .expr = "ip('224.0.0.1').isLinkLocalMulticast()", .expected = true },
-        .{ .expr = "ip('224.0.0.251').isLinkLocalMulticast()", .expected = true },
-        .{ .expr = "ip('ff02::1').isLinkLocalMulticast()", .expected = true },
-        .{ .expr = "ip('1.2.3.4').isLinkLocalMulticast()", .expected = false },
-        .{ .expr = "ip('ff01::1').isLinkLocalMulticast()", .expected = false },
-
-        // isLinkLocalUnicast
-        .{ .expr = "ip('169.254.0.1').isLinkLocalUnicast()", .expected = true },
-        .{ .expr = "ip('169.254.255.255').isLinkLocalUnicast()", .expected = true },
-        .{ .expr = "ip('fe80::1').isLinkLocalUnicast()", .expected = true },
-        .{ .expr = "ip('1.2.3.4').isLinkLocalUnicast()", .expected = false },
-        .{ .expr = "ip('fe40::1').isLinkLocalUnicast()", .expected = false },
-
-        // isGlobalUnicast
-        .{ .expr = "ip('8.8.8.8').isGlobalUnicast()", .expected = true },
-        .{ .expr = "ip('10.0.0.1').isGlobalUnicast()", .expected = true },
-        .{ .expr = "ip('2001:db8::1').isGlobalUnicast()", .expected = true },
-        .{ .expr = "ip('0.0.0.0').isGlobalUnicast()", .expected = false },
-        .{ .expr = "ip('127.0.0.1').isGlobalUnicast()", .expected = false },
-        .{ .expr = "ip('255.255.255.255').isGlobalUnicast()", .expected = false },
-        .{ .expr = "ip('224.0.0.1').isGlobalUnicast()", .expected = false },
-        .{ .expr = "ip('ff02::1').isGlobalUnicast()", .expected = false },
-    };
-    for (cases) |case| {
-        const got = try evalExpectBool(&environment, &activation, case.expr);
-        try std.testing.expectEqual(case.expected, got);
-    }
-}
-
-test "cidr() parsing and string() roundtrip" {
-    var environment = try setupEnv();
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: []const u8 }{
-        .{ .expr = "string(cidr('10.0.0.0/8'))", .expected = "10.0.0.0/8" },
-        .{ .expr = "string(cidr('192.168.1.0/24'))", .expected = "192.168.1.0/24" },
-        .{ .expr = "string(cidr('0.0.0.0/0'))", .expected = "0.0.0.0/0" },
-        .{ .expr = "string(cidr('255.255.255.255/32'))", .expected = "255.255.255.255/32" },
-        .{ .expr = "string(cidr('172.16.0.0/12'))", .expected = "172.16.0.0/12" },
-        .{ .expr = "string(cidr('2001:db8::/32'))", .expected = "2001:db8::/32" },
-        .{ .expr = "string(cidr('::/0'))", .expected = "::/0" },
-        .{ .expr = "string(cidr('::1/128'))", .expected = "::1/128" },
-        .{ .expr = "string(cidr('fe80::/10'))", .expected = "fe80::/10" },
-        // The address stays as it is written.
-        .{ .expr = "string(cidr('10.1.2.3/8'))", .expected = "10.1.2.3/8" },
-        .{ .expr = "string(cidr('192.168.1.99/24'))", .expected = "192.168.1.99/24" },
-    };
-    for (cases) |case| {
-        const got = try evalExpectString(&environment, &activation, case.expr);
-        defer std.testing.allocator.free(got);
-        try std.testing.expectEqualStrings(case.expected, got);
-    }
-}
-
-test "cidr() rejects invalid inputs" {
-    var environment = try setupEnv();
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_][]const u8{
         "cidr('')",
         "cidr('1.2.3.4')",
         "cidr('not_cidr')",
@@ -809,180 +582,12 @@ test "cidr() rejects invalid inputs" {
         "cidr('1.2.3.4/33')",
         "cidr('::1/129')",
         "cidr('1.2.3.4%-bad/24')",
-    };
-    for (cases) |expr| {
-        const is_err = try evalExpectError(&environment, &activation, expr);
-        try std.testing.expect(is_err);
-    }
-}
-
-test "cidr.containsIP() membership checks" {
-    var environment = try setupEnv();
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        // basic containment
-        .{ .expr = "cidr('10.0.0.0/8').containsIP(ip('10.0.0.1'))", .expected = true },
-        .{ .expr = "cidr('10.0.0.0/8').containsIP(ip('10.255.255.255'))", .expected = true },
-        .{ .expr = "cidr('10.0.0.0/8').containsIP(ip('11.0.0.1'))", .expected = false },
-        .{ .expr = "cidr('192.168.1.0/24').containsIP(ip('192.168.1.100'))", .expected = true },
-        .{ .expr = "cidr('192.168.1.0/24').containsIP(ip('192.168.2.1'))", .expected = false },
-
-        // /32 exact match
-        .{ .expr = "cidr('10.0.0.1/32').containsIP(ip('10.0.0.1'))", .expected = true },
-        .{ .expr = "cidr('10.0.0.1/32').containsIP(ip('10.0.0.2'))", .expected = false },
-
-        // /0 matches everything in the family
-        .{ .expr = "cidr('0.0.0.0/0').containsIP(ip('1.2.3.4'))", .expected = true },
-        .{ .expr = "cidr('0.0.0.0/0').containsIP(ip('255.255.255.255'))", .expected = true },
-
-        // string overload
-        .{ .expr = "cidr('10.0.0.0/8').containsIP('10.0.0.1')", .expected = true },
-        .{ .expr = "cidr('10.0.0.0/8').containsIP('11.0.0.1')", .expected = false },
-
-        // IPv6 containment
-        .{ .expr = "cidr('2001:db8::/32').containsIP(ip('2001:db8::1'))", .expected = true },
-        .{ .expr = "cidr('2001:db8::/32').containsIP(ip('2001:db9::1'))", .expected = false },
-        .{ .expr = "cidr('::/0').containsIP(ip('::1'))", .expected = true },
-        .{ .expr = "cidr('::/0').containsIP(ip('ffff::ffff'))", .expected = true },
-        .{ .expr = "cidr('::1/128').containsIP(ip('::1'))", .expected = true },
-        .{ .expr = "cidr('::1/128').containsIP(ip('::2'))", .expected = false },
-
-        // cross-family should not match
-        .{ .expr = "cidr('10.0.0.0/8').containsIP(ip('::1'))", .expected = false },
-    };
-    for (cases) |case| {
-        const got = try evalExpectBool(&environment, &activation, case.expr);
-        try std.testing.expectEqual(case.expected, got);
-    }
-}
-
-test "cidr.containsCIDR() subset checks" {
-    var environment = try setupEnv();
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        // self-containment
-        .{ .expr = "cidr('10.0.0.0/8').containsCIDR(cidr('10.0.0.0/8'))", .expected = true },
-
-        // narrower subnet is contained
-        .{ .expr = "cidr('10.0.0.0/8').containsCIDR(cidr('10.1.0.0/16'))", .expected = true },
-        .{ .expr = "cidr('10.0.0.0/8').containsCIDR(cidr('10.1.2.0/24'))", .expected = true },
-
-        // wider subnet is not contained
-        .{ .expr = "cidr('10.1.0.0/16').containsCIDR(cidr('10.0.0.0/8'))", .expected = false },
-
-        // disjoint
-        .{ .expr = "cidr('10.0.0.0/8').containsCIDR(cidr('11.0.0.0/8'))", .expected = false },
-
-        // /0 contains everything in the family
-        .{ .expr = "cidr('0.0.0.0/0').containsCIDR(cidr('10.0.0.0/8'))", .expected = true },
-        .{ .expr = "cidr('0.0.0.0/0').containsCIDR(cidr('0.0.0.0/0'))", .expected = true },
-
-        // /32 only contains itself
-        .{ .expr = "cidr('10.0.0.1/32').containsCIDR(cidr('10.0.0.1/32'))", .expected = true },
-
-        // string overload
-        .{ .expr = "cidr('10.0.0.0/8').containsCIDR('10.1.0.0/16')", .expected = true },
-        .{ .expr = "cidr('10.0.0.0/8').containsCIDR('11.0.0.0/8')", .expected = false },
-
-        // IPv6
-        .{ .expr = "cidr('2001:db8::/32').containsCIDR(cidr('2001:db8:1::/48'))", .expected = true },
-        .{ .expr = "cidr('2001:db8::/32').containsCIDR(cidr('2001:db9::/32'))", .expected = false },
-        .{ .expr = "cidr('::/0').containsCIDR(cidr('2001:db8::/32'))", .expected = true },
-
-        // cross-family should not match
-        .{ .expr = "cidr('10.0.0.0/8').containsCIDR(cidr('2001:db8::/32'))", .expected = false },
-    };
-    for (cases) |case| {
-        const got = try evalExpectBool(&environment, &activation, case.expr);
-        try std.testing.expectEqual(case.expected, got);
-    }
-}
-
-test "cidr.ip() extracts network address" {
-    var environment = try setupEnv();
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: []const u8 }{
-        .{ .expr = "string(cidr('10.0.0.0/8').ip())", .expected = "10.0.0.0" },
-        .{ .expr = "string(cidr('192.168.1.0/24').ip())", .expected = "192.168.1.0" },
-        .{ .expr = "string(cidr('0.0.0.0/0').ip())", .expected = "0.0.0.0" },
-        .{ .expr = "string(cidr('255.255.255.255/32').ip())", .expected = "255.255.255.255" },
-        .{ .expr = "string(cidr('10.1.2.3/8').ip())", .expected = "10.1.2.3" },
-        .{ .expr = "string(cidr('2001:db8::1/32').ip())", .expected = "2001:db8::1" },
-        .{ .expr = "string(cidr('::/0').ip())", .expected = "::" },
-        .{ .expr = "string(cidr('::1/128').ip())", .expected = "::1" },
-    };
-    for (cases) |case| {
-        const got = try evalExpectString(&environment, &activation, case.expr);
-        defer std.testing.allocator.free(got);
-        try std.testing.expectEqualStrings(case.expected, got);
-    }
-}
-
-test "cidr.prefixLength() returns prefix" {
-    var environment = try setupEnv();
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: i64 }{
-        .{ .expr = "cidr('10.0.0.0/8').prefixLength()", .expected = 8 },
-        .{ .expr = "cidr('192.168.1.0/24').prefixLength()", .expected = 24 },
-        .{ .expr = "cidr('0.0.0.0/0').prefixLength()", .expected = 0 },
-        .{ .expr = "cidr('10.0.0.1/32').prefixLength()", .expected = 32 },
-        .{ .expr = "cidr('172.16.0.0/12').prefixLength()", .expected = 12 },
-        .{ .expr = "cidr('2001:db8::/32').prefixLength()", .expected = 32 },
-        .{ .expr = "cidr('::/0').prefixLength()", .expected = 0 },
-        .{ .expr = "cidr('::1/128').prefixLength()", .expected = 128 },
-        .{ .expr = "cidr('fe80::/10').prefixLength()", .expected = 10 },
-    };
-    for (cases) |case| {
-        const got = try evalExpectInt(&environment, &activation, case.expr);
-        try std.testing.expectEqual(case.expected, got);
-    }
-}
-
-test "cidr.masked() zeroes host bits" {
-    var environment = try setupEnv();
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    // Note: cidr() already masks on parse, so masked() on a cleanly-parsed
-    // CIDR should be idempotent. We verify via string roundtrip.
-    const cases = [_]struct { expr: []const u8, expected: []const u8 }{
-        .{ .expr = "string(cidr('10.0.0.0/8').masked())", .expected = "10.0.0.0/8" },
-        .{ .expr = "string(cidr('192.168.1.0/24').masked())", .expected = "192.168.1.0/24" },
-        .{ .expr = "string(cidr('0.0.0.0/0').masked())", .expected = "0.0.0.0/0" },
-        .{ .expr = "string(cidr('255.255.255.255/32').masked())", .expected = "255.255.255.255/32" },
-        .{ .expr = "string(cidr('2001:db8::/32').masked())", .expected = "2001:db8::/32" },
-        .{ .expr = "string(cidr('::/0').masked())", .expected = "::/0" },
-        .{ .expr = "string(cidr('::1/128').masked())", .expected = "::1/128" },
-        // masked() zeroes the bits beyond the prefix.
-        .{ .expr = "string(cidr('10.1.2.3/8').masked())", .expected = "10.0.0.0/8" },
-    };
-    for (cases) |case| {
-        const got = try evalExpectString(&environment, &activation, case.expr);
-        defer std.testing.allocator.free(got);
-        try std.testing.expectEqualStrings(case.expected, got);
-    }
+        "cidr('127.0.0.0/8').containsIP('::ffff:7f00:1')",
+    });
 }
 
 test "a CIDR keeps the address as it is written, and contains by its prefix" {
-    var environment = try setupEnv();
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_][]const u8{
+    try expectAllTrue(library, &.{
         "string(cidr('192.168.1.5/24')) == '192.168.1.5/24' && string(cidr('2001:db8::5/32')) == '2001:db8::5/32'",
         "cidr('192.168.1.5/24').ip() == ip('192.168.1.5') && cidr('2001:db8::5/32').ip() == ip('2001:db8::5')",
         "cidr('192.168.1.5/24').masked() == cidr('192.168.1.0/24') && cidr('2001:db8::5/32').masked() == cidr('2001:db8::/32')",
@@ -998,23 +603,10 @@ test "a CIDR keeps the address as it is written, and contains by its prefix" {
         "!cidr('192.168.1.5/24').containsCIDR('192.168.1.5/23') && !cidr('192.168.1.5/24').containsCIDR('192.168.2.5/24')",
         "cidr('2001:db8::5/32').containsCIDR('2001:db8:1::9/48') && !cidr('2001:db8::5/32').containsCIDR('2001:db8::5/31')",
         "isCIDR('192.168.1.5/24') && isCIDR(cidr('2001:db8::5/32'))",
-    };
-    for (cases) |source| {
-        errdefer std.debug.print("{s}\n", .{source});
-        var program = try compile_mod.compile(std.testing.allocator, &environment, source);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expect(result.bool);
-    }
+    });
 }
 
 test "ip-mapped-ipv4-classification: every spelling of a mapped address is rejected" {
-    var environment = try setupEnv();
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
     const spellings = [_][]const u8{
         "::ffff:7f00:1",
         "::FFFF:a9fe:a9fe",
@@ -1030,9 +622,6 @@ test "ip-mapped-ipv4-classification: every spelling of a mapped address is rejec
         const prefixed = try std.fmt.bufPrint(&buffer, "{s}/128", .{text});
         try std.testing.expectError(value.RuntimeError.TypeMismatch, parseCIDR(prefixed));
     }
-    try std.testing.expect(!try evalExpectBool(&environment, &activation, "isIP('::ffff:7f00:1') || isCIDR('::ffff:a00:0/104')"));
-    try std.testing.expect(try evalExpectError(&environment, &activation, "cidr('127.0.0.0/8').containsIP('::ffff:7f00:1')"));
-    try std.testing.expect(try evalExpectBool(&environment, &activation, "ip('::fffe:7f00:1').isGlobalUnicast() && cidr('127.0.0.0/8').containsIP('127.0.0.1')"));
 }
 
 test "addresses and CIDRs are read and written as cel-go reads and writes them" {

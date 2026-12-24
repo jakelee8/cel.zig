@@ -817,22 +817,17 @@ test "Diagnostic: Go's Error() text, a fragment of the caller's pattern" {
     try std.testing.expectEqualStrings("out of memory", try std.fmt.bufPrint(&buf, "{f}", .{diag}));
 }
 
-test "deinit poisons the Regexp against a second deinit" {
-    var re = try compile(std.testing.allocator, "a+b");
-    try std.testing.expect(!re.isDeinitialized());
-    re.deinit();
-    try std.testing.expect(re.isDeinitialized());
-}
-
-test "Matches.deinit poisons the iterator against reuse" {
+test "deinit poisons a Regexp and an iterator against reuse" {
     var re = try compile(std.testing.allocator, "a");
-    defer re.deinit();
     var scratch = Scratch.init(std.testing.allocator);
     defer scratch.deinit();
     var it = try re.matchesScratch(&scratch, "aa", -1);
     try std.testing.expect(!it.isDeinitialized());
     it.deinit();
     try std.testing.expect(it.isDeinitialized());
+    try std.testing.expect(!re.isDeinitialized());
+    re.deinit();
+    try std.testing.expect(re.isDeinitialized());
 }
 
 fn minInputLen(re: *const ast.Regexp) usize {

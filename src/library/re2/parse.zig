@@ -1832,11 +1832,3 @@ test "negateClass edges at 0 and max_rune" {
     try negateClass(gpa, &list);
     try std.testing.expectEqualSlices(u21, &[_]u21{ 0, max_rune }, list.items);
 }
-
-test "parseInt basics" {
-    var p = Parser{ .al = std.testing.allocator, .ranges = .{ .al = std.testing.allocator }, .flags = 0 };
-    const a = p.parseInt("123}");
-    try std.testing.expect(a.ok and a.n == 123);
-    const b = p.parseInt("01");
-    try std.testing.expect(!b.ok); // leading zero
-}
