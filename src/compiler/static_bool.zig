@@ -20,8 +20,8 @@ pub const Bindings = struct {
     /// where `cel.bind` can give an error.
     values: std.DynamicBitSetUnmanaged = .{},
     /// Nodes that cannot be evaluated on their own: the subtree reads a
-    /// binding of an enclosing macro or, with `folding`, reads a declared
-    /// variable or calls a function or operator that is not declared pure.
+    /// binding of an enclosing macro or, with `folding`, reads the activation
+    /// or calls a function or operator that is not declared pure.
     open: std.DynamicBitSetUnmanaged = .{},
 
     /// `folding` marks in `open` what a compile cannot evaluate, which costs a
@@ -142,11 +142,15 @@ const Walk = struct {
         return self.variable(index);
     }
 
-    /// 0 when the node reads a declared variable, such as `a.b`.
+    /// 0 when the node is a name that asks the activation, such as `a.b`: all
+    /// but a constant or a type that no full name comes before.
     fn variable(self: *const Walk, index: ast.Index) usize {
         if (!self.folding) return none;
         const name = self.program.nameAt(index) orelse return none;
-        return if (name.found == .variable) 0 else none;
+        return switch (name.found) {
+            .constant, .type_name => if (name.tries == 0) none else 0,
+            .none, .variable => 0,
+        };
     }
 
     fn invocation(self: *Walk, index: ast.Index, target: ?ast.Index, range: ast.Range) std.mem.Allocator.Error!usize {

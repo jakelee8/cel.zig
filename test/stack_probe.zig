@@ -61,6 +61,8 @@ const shapes = [_]Shape{
     .{ .kind = .receiver_call, .open = "s.replace('a', ", .core = "s", .close = ")" },
     .{ .kind = .receiver_call, .open = "math.abs(", .core = "i", .close = ")" },
     .{ .kind = .receiver_call, .core = "i", .close = ".g()" },
+    .{ .kind = .receiver_call, .core = "optional.none()", .close = ".or(optional.none())" },
+    .{ .kind = .receiver_call, .open = "optional.none().orValue(", .core = "i", .close = ")" },
     .{ .kind = .receiver_call, .open = "string(s.matches(", .core = "s", .close = "))", .others = &.{.call} },
     .{ .kind = .select, .core = "x", .close = ".a" },
     .{ .kind = .select, .core = "x", .close = ".?a" },

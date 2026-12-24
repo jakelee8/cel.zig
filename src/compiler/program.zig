@@ -268,43 +268,61 @@ pub const Program = struct {
         if (Context == *const activation_mod.Activation or Context == *activation_mod.Activation) {
             return eval_mod.evalWithOptions(allocator, self, context, options);
         } else {
-            const struct_info = @typeInfo(Context).@"struct";
             var activation = activation_mod.Activation.init(allocator);
             defer activation.deinit();
-            inline for (struct_info.field_names, struct_info.field_types) |name, FType| {
-                try self.putField(&activation, name, FType, @field(context, name));
-            }
+            try self.putContext(&activation, context);
             return eval_mod.evalWithOptions(allocator, self, &activation, options);
         }
     }
 
-    /// Gives a field of a struct context to each variable that the program
-    /// reads and that the name of the field can mean, under the prefixes of the
-    /// compile, and to the name as it is written.
-    fn putField(
-        self: *const Program,
-        activation: *activation_mod.Activation,
-        field: []const u8,
-        comptime T: type,
-        val: T,
-    ) !void {
-        var as_written = false;
+    /// Gives each variable that the program reads the field of a struct
+    /// context with the longest name that can mean it, under the prefixes of
+    /// the compile. A field that is not the full name of such a variable is
+    /// also given under its name as it is written.
+    fn putContext(self: *const Program, activation: *activation_mod.Activation, context: anytype) !void {
+        const struct_info = @typeInfo(@TypeOf(context)).@"struct";
+        const longest_first = comptime sorted: {
+            @setEvalBranchQuota(1000 + 100 * struct_info.field_names.len * struct_info.field_names.len);
+            var names: [struct_info.field_names.len][]const u8 = undefined;
+            for (&names, struct_info.field_names) |*to, from| to.* = from;
+            std.mem.sort([]const u8, &names, {}, longerThan);
+            break :sorted names;
+        };
         for (self.names.items) |*name| {
             const variable = switch (name.found) {
                 .variable => |variable| variable,
                 else => continue,
             };
-            if (!self.canMean(field, variable)) continue;
-            try putFieldValue(activation, variable.name, variable.uint, T, val);
-            as_written = as_written or variable.name.len == field.len;
+            inline for (longest_first) |field| {
+                if (self.canMean(field, variable)) {
+                    const val = @field(context, field);
+                    try putFieldValue(activation, variable.name, variable.uint, @TypeOf(val), val);
+                    break;
+                }
+            }
         }
-        if (as_written) return;
-        // No variable that the program reads has the plain name: only an
-        // unchecked program can ask for it, under a name that nothing
-        // declares. So a value that does not fit an `int` is left out.
-        putFieldValue(activation, field, false, T, val) catch |err| {
-            if (err != error.Overflow) return err;
-        };
+        inline for (struct_info.field_names) |field| {
+            if (!self.readsVariable(field)) {
+                // Only an unchecked program can ask for this name, which
+                // nothing declares. So a value that does not fit an `int` is
+                // left out.
+                const val = @field(context, field);
+                putFieldValue(activation, field, false, @TypeOf(val), val) catch |err| {
+                    if (err != error.Overflow) return err;
+                };
+            }
+        }
+    }
+
+    fn longerThan(_: void, a: []const u8, b: []const u8) bool {
+        return a.len > b.len;
+    }
+
+    fn readsVariable(self: *const Program, full: []const u8) bool {
+        for (self.names.items) |*name| {
+            if (name.found == .variable and std.mem.eql(u8, name.found.variable.name, full)) return true;
+        }
+        return false;
     }
 
     /// Whether `name` stands for the variable: as it is, after an

@@ -124,7 +124,7 @@ A compile finds what each name stands for, and the program keeps it. A later dec
 - A program reads a variable by that full name only. An activation entry that nothing declares is not read, and a declared variable without a value is `error.UndefinedVariable`. An unknown pattern applies to the full name.
 - `addConst` under a name that a constant has leaves the value of the programs that were compiled before.
 - An unchecked program also asks the activation for each name that comes before the declaration in this order, or for every one when nothing declares the name.
-- A field of a struct context goes to each variable that the program reads and that its name can mean under the container or an abbreviation, such as `acme.x` for `.x`, and to the name as it is written. It is a `uint` for a variable that is declared as one.
+- A field of a struct context goes to each variable that the program reads and that its name can mean under the container or an abbreviation, such as `acme.x` for `.x`. When several fields can mean one variable, the longest name wins. A field whose name is not the full name of such a variable is also given under the name as it is written. A value is a `uint` for a variable that is declared as one.
 - A variable that is declared `bool` and holds another value, `null` too, is `error.TypeMismatch` where the program reads it. A nullable bool is declared as a wrapper. Values of other types are not checked against their declaration.
 
 ### Calls

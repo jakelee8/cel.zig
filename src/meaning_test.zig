@@ -133,6 +133,16 @@ test "an unchecked program asks the activation for the names before the declarat
     try activation.put("c.a.b", int(7));
     try activation.put("other", int(1));
     try std.testing.expect(try holds(&program, &activation));
+
+    // A constant that a full name comes before still asks the activation, so
+    // the optimizer evaluates no macro over it.
+    try environment.setContainer("c");
+    try environment.addConst("limit", environment.types.builtins.int_type, int(10));
+    try activation.put("c.limit", int(1000));
+    var folded = try cel.compiler.compile.compileUnchecked(gpa, &environment, "[50].all(x, x <= limit)");
+    defer folded.deinit();
+    try cel.compiler.optimize.optimize(gpa, &folded, &environment, &.{cel.compiler.optimize.constantFolding});
+    try std.testing.expect(try holds(&folded, &activation));
 }
 
 test "a struct field goes to each variable that its name can mean" {
@@ -160,6 +170,13 @@ test "a struct field goes to each variable that its name can mean" {
     var unread = try other.evaluate(gpa, .{ .x = @as(u64, 1) << 63, .y = @as(i64, 1) }, .{});
     defer unread.deinit(gpa);
     try std.testing.expect(unread.bool);
+    // The longest name wins, in either order of the fields.
+    var full = try cel.compile(gpa, &environment, "acme.x == 1u && .x == 2");
+    defer full.deinit();
+    for ([_]anyerror!cel.Value{
+        full.evaluate(gpa, .{ .@"acme.x" = @as(u32, 1), .x = @as(u32, 2) }, .{}),
+        full.evaluate(gpa, .{ .x = @as(u32, 2), .@"acme.x" = @as(u32, 1) }, .{}),
+    }) |held_by_order| try std.testing.expect((try held_by_order).bool);
 }
 
 test "a struct field reaches a variable through its abbreviation" {

@@ -923,7 +923,6 @@ const Evaluator = struct {
             .macro => |macro_call| return self.evalMacro(macro_call, args_range, maybe_target),
             .iter_var => |ref| return self.readBinding(self.scope.lookupName(.{ .iter_var = ref })),
             .block_index => |ref| return self.readBinding(self.scope.slot(ref.depth, ref.index)),
-            .optional_or => |resolved| return self.evalOptionalOr(resolved.unwrap, maybe_target.?, args_range),
             else => {},
         }
 
@@ -944,11 +943,18 @@ const Evaluator = struct {
             const target = maybe_target.?;
             try args.append(try self.evalNode(target));
         }
-        for (0..args_range.len) |i| {
+        // `or` and `orValue` read their argument only when the optional holds
+        // nothing. The operands are evaluated here as those of any call, so
+        // that a level takes no frame of a helper.
+        const read = if (resolution == .optional_or)
+            try self.argumentsAfter(args.items()[0], args_range)
+        else
+            args_range.len;
+        for (0..read) |i| {
             try args.append(try self.evalNode(self.program.ast.expr_ranges.items[args_range.start + i]));
         }
 
-        if (argsContainUnknown(args.items())) {
+        if (resolution != .optional_or and argsContainUnknown(args.items())) {
             return try mergeUnknownValues(self.allocator, args.items());
         }
 
@@ -969,43 +975,48 @@ const Evaluator = struct {
                 }
                 break :blk func.implementation(self.allocator, args.items());
             },
+            .optional_or => |resolved| self.chooseOptional(resolved.unwrap, args.itemsMut()),
             .macro => unreachable,
-            .optional_or => unreachable,
             .iter_var => unreachable,
             .block_index => unreachable,
         };
     }
 
-    /// `or` and `orValue` of an optional, whose argument is read only when the
-    /// optional holds nothing.
-    fn evalOptionalOr(
-        self: *Evaluator,
-        unwrap: bool,
-        target_index: ast.Index,
-        args_range: ast.Range,
-    ) env.EvalError!value.Value {
-        const argument = self.program.ast.expr_ranges.items[args_range.start];
-        var target = try self.evalNode(target_index);
-        if (target == .unknown) return target;
-        if (target != .optional) {
-            target.deinit(self.allocator);
-            return value.RuntimeError.NoMatchingOverload;
+    /// How many arguments of `or` or `orValue` to read after the target: one
+    /// when the optional holds nothing. An exhaustive evaluation evaluates it
+    /// also otherwise, here, and drops its value and its CEL error.
+    noinline fn argumentsAfter(self: *Evaluator, target: value.Value, args_range: ast.Range) env.EvalError!u32 {
+        if (target != .optional) return 0;
+        if (target.optional.value == null) return 1;
+        if (self.exhaustive) {
+            const argument = self.program.ast.expr_ranges.items[args_range.start];
+            var dropped = try self.outcomeOf(self.evalNode(argument));
+            dropped.deinit(self.allocator);
         }
-        if (target.optional.value != null) {
-            if (self.exhaustive) {
-                // Evaluate the argument too, and drop its value and its CEL error.
-                errdefer target.deinit(self.allocator);
-                var other = try self.outcomeOf(self.evalNode(argument));
-                other.deinit(self.allocator);
-            }
-            return if (unwrap) self.unwrapOptional(target).? else target;
+        return 0;
+    }
+
+    /// What `or`, or with `unwrap` `orValue`, gives for the target and, when
+    /// it was read, the argument. It takes its result out of `operands`, which
+    /// the caller releases.
+    noinline fn chooseOptional(self: *Evaluator, unwrap: bool, operands: []value.Value) value.RuntimeError!value.Value {
+        switch (operands[0]) {
+            .unknown => return take(&operands[0]),
+            .optional => |held| if (held.value != null) {
+                const target = take(&operands[0]);
+                return if (unwrap) self.unwrapOptional(target).? else target;
+            },
+            else => return value.RuntimeError.NoMatchingOverload,
         }
-        var other = try self.evalNode(argument);
-        if (!unwrap and other != .optional and other != .unknown) {
-            other.deinit(self.allocator);
-            return value.RuntimeError.NoMatchingOverload;
-        }
-        return other;
+        const other = operands[1];
+        if (!unwrap and other != .optional and other != .unknown) return value.RuntimeError.NoMatchingOverload;
+        return take(&operands[1]);
+    }
+
+    fn take(operand: *value.Value) value.Value {
+        const taken = operand.*;
+        operand.* = .null;
+        return taken;
     }
 
     /// The one static overload of a call. It and `runSeveral` are functions of
