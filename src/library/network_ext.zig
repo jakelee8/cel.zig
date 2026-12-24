@@ -550,6 +550,7 @@ fn isIPGlobalUnicast(ip: IPValue) bool {
 test "network functions answer" {
     try expectAllTrue(library, &.{
         "isIP(ip('10.0.0.1')) && isCIDR(cidr('192.168.1.0/24'))",
+        "ip('::1').family() == 6",
         "!isIP('1.2.3.4/24') && !isCIDR('not_cidr')",
         "ip('127.255.0.1').isLoopback() && !ip('::2').isLoopback()",
         "ip('224.0.0.251').isLinkLocalMulticast() && !ip('ff01::1').isLinkLocalMulticast()",

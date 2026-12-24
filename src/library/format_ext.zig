@@ -325,6 +325,7 @@ test "format library supports validation" {
     const cases = [_][]const u8{
         "!format.dns1123Label().validate('my-name').hasValue()",
         "format.named('uuid').hasValue()",
+        "format.named('date').hasValue()",
         "!format.named('missing').hasValue()",
         "format.named('dns1123Label').value().validate('UPPER').hasValue()",
     };

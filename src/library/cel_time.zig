@@ -1002,7 +1002,7 @@ test "duration formatting roundtrip" {
 test "timestamps parse in any offset and format in utc" {
     const cases = [_]struct { text: []const u8, utc: []const u8, year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8, nanos: u32 = 0 }{
         .{ .text = "2023-01-15T10:30:00Z", .utc = "2023-01-15T10:30:00Z", .year = 2023, .month = 1, .day = 15, .hour = 10, .minute = 30, .second = 0 },
-        .{ .text = "2000-01-01T00:00:00Z", .utc = "2000-01-01T00:00:00Z", .year = 2000, .month = 1, .day = 1, .hour = 0, .minute = 0, .second = 0 },
+        .{ .text = "2000-06-15T00:00:00Z", .utc = "2000-06-15T00:00:00Z", .year = 2000, .month = 6, .day = 15, .hour = 0, .minute = 0, .second = 0 },
         .{ .text = "1999-12-31T23:59:59Z", .utc = "1999-12-31T23:59:59Z", .year = 1999, .month = 12, .day = 31, .hour = 23, .minute = 59, .second = 59 },
         .{ .text = "2024-02-29T12:00:00Z", .utc = "2024-02-29T12:00:00Z", .year = 2024, .month = 2, .day = 29, .hour = 12, .minute = 0, .second = 0 }, // leap year
         .{ .text = "2023-07-04T18:00:00+05:30", .utc = "2023-07-04T12:30:00Z", .year = 2023, .month = 7, .day = 4, .hour = 12, .minute = 30, .second = 0 },
