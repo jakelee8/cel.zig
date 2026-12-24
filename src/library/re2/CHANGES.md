@@ -18,6 +18,10 @@ A search charges the meter of the allocator of its `Scratch`, so a budget, a dea
 - The one-pass analysis gives up when its dispatch tables pass 200,000 ranges, and another engine runs the pattern with the same result.
 - The parser looks for `:]` only where the pattern has one after the `[:`, so a pattern of many `[:` compiles in linear time.
 
+## Stack
+
+`compile.zig` holds the open nodes of the tree on the heap. A counted repeat makes a tree as deep as its count, and a recursion needed over 4 MiB of Debug stack for `a{0,1000}`. The other passes recurse over the tree of the parser, whose height is at most 1000.
+
 ## Case folding
 
 The folding of a class walks the entries of the fold table inside each range, and not each code point. The class is the same.

@@ -148,6 +148,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(fuzz_tests).step);
     test_step.dependOn(&b.addRunArtifact(perf_regression_tests).step);
     if (!freestanding) addRegexPrograms(b, target, test_step);
+    addRegexSizes(b, target);
 
     addConformanceStep(b, target, optimize, cel_mod);
 
@@ -231,6 +232,46 @@ fn addRegexPrograms(b: *std.Build, target: std.Build.ResolvedTarget, test_step: 
             search.addArtifactArg(program);
             test_step.dependOn(&search.step);
         }
+    }
+}
+
+/// Adds `regex-sizes`, which installs `test/regex_size.zig` to
+/// `zig-out/regex-sizes` in each build of the regex engines, as small and
+/// stripped.
+fn addRegexSizes(b: *std.Build, target: std.Build.ResolvedTarget) void {
+    const step = b.step("regex-sizes", "Build a program with each regex engine, to measure its size");
+    const freestanding = target.result.os.tag == .freestanding;
+    for ([_]struct { name: []const u8, re2: bool, unicode: bool }{
+        .{ .name = "small", .re2 = false, .unicode = true },
+        .{ .name = "re2", .re2 = true, .unicode = true },
+        .{ .name = "re2-no-unicode", .re2 = true, .unicode = false },
+    }) |build_of| {
+        const config = b.addOptions();
+        config.addOption(bool, "re2", build_of.re2);
+        config.addOption(bool, "unicode", build_of.unicode);
+        const program = b.addExecutable(.{
+            .name = build_of.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/regex_size.zig"),
+                .target = target,
+                .optimize = .ReleaseSmall,
+                .strip = true,
+                .link_libc = if (freestanding) null else true,
+            }),
+        });
+        program.root_module.addOptions("config", config);
+        program.root_module.addImport("cel", b.createModule(.{
+            .root_source_file = b.path("src/cel.zig"),
+            .target = target,
+            .optimize = .ReleaseSmall,
+            .strip = true,
+            .link_libc = if (freestanding) null else true,
+        }));
+        if (freestanding) {
+            program.entry = .disabled;
+            program.rdynamic = true;
+        }
+        step.dependOn(&b.addInstallArtifact(program, .{ .dest_dir = .{ .override = .{ .custom = "regex-sizes" } } }).step);
     }
 }
 

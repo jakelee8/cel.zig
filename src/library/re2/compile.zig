@@ -1,5 +1,6 @@
 // Changed for cel.zig, see CHANGES.md: `size` counts the instructions of a
-// pattern before its repeats are written out.
+// pattern before its repeats are written out, and the compiler holds its open
+// nodes on the heap.
 //! The compiler: turns a simplified AST into a `Prog` of NFA instructions,
 //! faithfully porting Go's `regexp/syntax.Compile` (compile.go).
 //!
@@ -16,7 +17,7 @@ const Regexp = ast.Regexp;
 const Inst = prog.Inst;
 const Prog = prog.Prog;
 
-pub const Error = error{ OutOfMemory, NestingDepth, TooLarge };
+pub const Error = error{ OutOfMemory, TooLarge };
 
 // Go's compiler has no size limit: the parser's size estimate (checkSize)
 // is the only bound, and it is ported in parse.zig. The one limit here is
@@ -77,7 +78,6 @@ const Compiler = struct {
     al: std.mem.Allocator,
     insts: std.ArrayList(Inst) = .empty,
     ascii: std.ArrayList(u128) = .empty,
-    depth: u32 = 0,
 
     fn inst(c: *Compiler, op: prog.InstOp) Error!Frag {
         if (c.insts.items.len >= max_insts) return error.TooLarge;
@@ -193,11 +193,70 @@ const Compiler = struct {
         return f;
     }
 
-    fn compileRe(c: *Compiler, re: *Regexp) Error!Frag {
-        c.depth += 1;
-        if (c.depth > 4000) return error.NestingDepth;
-        defer c.depth -= 1;
+    /// A node whose children are being compiled.
+    const Open = struct {
+        re: *Regexp,
+        /// How many children are compiled.
+        done: usize = 0,
+        /// The opening instruction of a capture, or what the children of a
+        /// concatenation or alternation give so far.
+        frag: Frag = .{},
+    };
 
+    /// Compiles the tree of `root`, the children of a node in order before the
+    /// node. The open nodes are on the heap: a counted repeat makes a tree as
+    /// deep as its count, and a recursion would need that much stack.
+    fn compileRe(c: *Compiler, root: *Regexp) Error!Frag {
+        var open: std.ArrayList(Open) = .empty;
+        var re = root;
+        while (true) {
+            // Down to a node that has no child to compile.
+            var frag: Frag = while (true) : (re = re.sub[0]) {
+                switch (re.op) {
+                    .capture => try open.append(c.al, .{ .re = re, .frag = try c.cap(@intCast(re.cap << 1)) }),
+                    .star, .plus, .quest => try open.append(c.al, .{ .re = re }),
+                    .concat, .alternate => {
+                        if (re.sub.len == 0) break try c.leaf(re);
+                        try open.append(c.al, .{ .re = re });
+                    },
+                    else => break try c.leaf(re),
+                }
+            };
+            // Up through each node whose last child `frag` is.
+            while (true) {
+                if (open.items.len == 0) return frag;
+                const parent = &open.items[open.items.len - 1];
+                const node = parent.re;
+                const first = parent.done == 0;
+                parent.done += 1;
+                const nongreedy = node.flags & ast.NonGreedy != 0;
+                switch (node.op) {
+                    .capture => {
+                        const inner = c.cat(parent.frag, frag);
+                        frag = c.cat(inner, try c.cap(@intCast((node.cap << 1) | 1)));
+                    },
+                    .star => frag = try c.star(frag, nongreedy),
+                    .plus => frag = try c.plus(frag, nongreedy),
+                    .quest => frag = try c.quest(frag, nongreedy),
+                    .concat, .alternate => {
+                        parent.frag = if (node.op == .alternate)
+                            try c.alt(parent.frag, frag)
+                        else if (first) frag else c.cat(parent.frag, frag);
+                        if (parent.done < node.sub.len) {
+                            re = node.sub[parent.done];
+                            break;
+                        }
+                        frag = parent.frag;
+                    },
+                    else => unreachable,
+                }
+                open.items.len -= 1;
+            }
+        }
+    }
+
+    /// Compiles a node that has no child.
+    fn leaf(c: *Compiler, re: *Regexp) Error!Frag {
         switch (re.op) {
             .no_match => return c.fail(),
             .empty_match => return c.nop(),
@@ -219,31 +278,9 @@ const Compiler = struct {
             .end_text => return c.empty(prog.empty_end_text),
             .word_boundary => return c.empty(prog.empty_word_boundary),
             .no_word_boundary => return c.empty(prog.empty_no_word_boundary),
-            .capture => {
-                const bra = try c.cap(@intCast(re.cap << 1));
-                const sub = try c.compileRe(re.sub[0]);
-                const ket = try c.cap(@intCast((re.cap << 1) | 1));
-                return c.cat(c.cat(bra, sub), ket);
-            },
-            .star => return c.star(try c.compileRe(re.sub[0]), re.flags & ast.NonGreedy != 0),
-            .plus => return c.plus(try c.compileRe(re.sub[0]), re.flags & ast.NonGreedy != 0),
-            .quest => return c.quest(try c.compileRe(re.sub[0]), re.flags & ast.NonGreedy != 0),
-            .concat => {
-                if (re.sub.len == 0) return c.nop();
-                var f: Frag = .{};
-                for (re.sub, 0..) |sub, i| {
-                    const fi = try c.compileRe(sub);
-                    f = if (i == 0) fi else c.cat(f, fi);
-                }
-                return f;
-            },
-            .alternate => {
-                var f: Frag = .{};
-                for (re.sub) |sub| {
-                    f = try c.alt(f, try c.compileRe(sub));
-                }
-                return f;
-            },
+            // Without children.
+            .concat => return c.nop(),
+            .alternate => return c.fail(),
             .repeat => unreachable, // removed by simplify
             else => unreachable, // pseudo-ops are never compiled
         }

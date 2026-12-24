@@ -287,6 +287,31 @@ test "a pattern of many `[:` without `:]` compiles in linear time" {
     try std.testing.expect(times[1] < 30 * times[0]);
 }
 
+fn compileAndMatch(pattern: []const u8, failure: *?anyerror) void {
+    var regexp = re2.compile(std.heap.page_allocator, pattern) catch |err| {
+        failure.* = err;
+        return;
+    };
+    defer regexp.deinit();
+    var scratch = re2.Scratch.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    if (regexp.matchScratch(&scratch, "a")) |_| {} else |err| failure.* = err;
+}
+
+test "the deepest patterns of cel.re2 compile within a bounded stack" {
+    for ([_]struct { pattern: []const u8, stack: usize }{
+        // A counted repeat makes a tree as deep as its count.
+        .{ .pattern = "a{0,1000}", .stack = 1 << 20 },
+        // The parser bounds the height of its tree to 1000.
+        .{ .pattern = repeated("(", 999) ++ "a{0,1000}" ++ repeated(")", 999), .stack = 4 << 20 },
+    }) |case| {
+        var failure: ?anyerror = null;
+        const thread = try std.Thread.spawn(.{ .stack_size = case.stack }, compileAndMatch, .{ case.pattern, &failure });
+        thread.join();
+        try std.testing.expectEqual(null, failure);
+    }
+}
+
 test "budget, deadline and cancel stop each search loop of cel.re2" {
     var cancelled: std.atomic.Value(bool) = .init(true);
     const long = try gpa.alloc(u8, 1 << 20);
