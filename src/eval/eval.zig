@@ -4634,6 +4634,50 @@ test "eval-limits-ignore-work-size: duplicate unknowns, keys and map keys are so
         try std.testing.expect(limits.monotonicNowNs() - start < 2 * std.time.ns_per_s);
     }
 
+    // The same for a JSON object, whose keys must be text: a first block whose
+    // hash state is printable, and that state as the next eight bytes.
+    const primary: u64 = 0xa0761d6478bd642f;
+    const mix = struct {
+        fn mix(a: u64, c: u64) u64 {
+            const product = @as(u128, a) *% c;
+            return @as(u64, @truncate(product)) ^ @as(u64, @truncate(product >> 64));
+        }
+    }.mix;
+    var block: [16]u8 = @splat('x');
+    var state: [8]u8 = undefined;
+    for (0..1 << 30) |attempt| {
+        _ = try std.fmt.bufPrint(block[0..8], "{d:0>8}", .{attempt});
+        std.mem.writeInt(u64, &state, mix(
+            std.mem.readInt(u64, block[0..8], .little) ^ secret,
+            std.mem.readInt(u64, block[8..16], .little) ^ mix(primary, secret),
+        ), .little);
+        for (state) |byte| {
+            if (byte < 0x20 or byte > 0x7e or byte == '"' or byte == '\\') break;
+        } else break;
+    }
+    var object: std.ArrayListUnmanaged(u8) = .empty;
+    try object.append(arena, '{');
+    seen = null;
+    const members = 2 * count;
+    for (0..members) |i| {
+        var key: [48]u8 = @splat('x');
+        key[0..16].* = block;
+        _ = try std.fmt.bufPrint(key[16..24], "{d:0>8}", .{i});
+        key[24..32].* = state;
+        const hash = std.hash.Wyhash.hash(0, &key);
+        try std.testing.expectEqual(seen orelse hash, hash);
+        seen = hash;
+        try object.print(arena, "{s}\"{s}\":1", .{ if (i == 0) "" else ",", &key });
+    }
+    try object.append(arena, '}');
+    try activation.put("s", .{ .string = object.items });
+    var unmarshal = try checker.compile(allocator, &environment, "size(json.unmarshal(s))");
+    defer unmarshal.deinit();
+    start = limits.monotonicNowNs();
+    const members_read = try eval(allocator, &unmarshal, &activation);
+    try std.testing.expectEqual(@as(i64, members), members_read.int);
+    try std.testing.expect(limits.monotonicNowNs() - start < 3 * std.time.ns_per_s);
+
     const entries = try arena.alloc(value.MapEntry, count * 2);
     for (entries, 0..) |*entry, i| entry.* = .{
         .key = .{ .int = @intCast(entries.len - i) },

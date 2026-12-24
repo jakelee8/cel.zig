@@ -1,5 +1,6 @@
 const std = @import("std");
 const cel_time = @import("../library/cel_time.zig");
+const mergeSort = @import("../util/sort.zig").mergeSort;
 const limits = @import("../eval/limits.zig");
 const partial = @import("../eval/partial.zig");
 
@@ -545,6 +546,45 @@ pub fn indexOfEqual(allocator: std.mem.Allocator, items: []const Value, needle: 
 pub fn orderBytes(allocator: std.mem.Allocator, a: []const u8, b: []const u8) limits.Error!std.math.Order {
     if (limits.Meter.of(allocator)) |meter| try meter.spend(limits.step +| @min(a.len, b.len));
     return std.mem.order(u8, a, b);
+}
+
+/// For each item, the index of the first item with the same key. A sort finds
+/// them: a hash map with a fixed seed lets data choose keys that all collide.
+/// The caller frees the result.
+pub fn firstOfEachKey(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    items: []const T,
+    comptime keyOf: fn (T) []const u8,
+) (std.mem.Allocator.Error || limits.Error)![]u32 {
+    const Keys = struct {
+        items: []const T,
+        allocator: std.mem.Allocator,
+
+        fn order(self: @This(), a: u32, b: u32) limits.Error!std.math.Order {
+            return orderBytes(self.allocator, keyOf(self.items[a]), keyOf(self.items[b]));
+        }
+
+        fn before(self: @This(), a: u32, b: u32) limits.Error!bool {
+            return try self.order(a, b) == .lt;
+        }
+    };
+    const keys: Keys = .{ .items = items, .allocator = allocator };
+    const sorted = try allocator.alloc(u32, items.len);
+    defer allocator.free(sorted);
+    for (sorted, 0..) |*index, i| index.* = @intCast(i);
+    try mergeSort(u32, limits.Error, allocator, sorted, keys, Keys.before);
+
+    // The sort is stable, so the items of one key are next to each other with
+    // the first one in front.
+    const result = try allocator.alloc(u32, items.len);
+    errdefer allocator.free(result);
+    var first: u32 = 0;
+    for (sorted, 0..) |index, i| {
+        if (i == 0 or try keys.order(first, index) != .eq) first = index;
+        result[index] = first;
+    }
+    return result;
 }
 
 fn valuesAreSelfContained(items: []const Value) bool {

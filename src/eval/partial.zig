@@ -1,4 +1,5 @@
 const std = @import("std");
+const values = @import("../env/value.zig");
 const limits = @import("limits.zig");
 const mergeSort = @import("../util/sort.zig").mergeSort;
 
@@ -316,13 +317,13 @@ pub const UnknownCollector = struct {
             try limits.charge(self.allocator, 1 + left.trail.qualifiers.items.len);
             var order = std.math.order(left.expr_id, right.expr_id);
             if (order != .eq) return order;
-            order = std.mem.order(u8, left.trail.variable, right.trail.variable);
+            order = try values.orderBytes(self.allocator, left.trail.variable, right.trail.variable);
             if (order != .eq) return order;
             const lhs = left.trail.qualifiers.items;
             const rhs = right.trail.qualifiers.items;
             const shared = @min(lhs.len, rhs.len);
             for (lhs[0..shared], rhs[0..shared]) |x, y| {
-                order = orderQualifiers(x, y);
+                order = try orderQualifiers(self.allocator, x, y);
                 if (order != .eq) return order;
             }
             return std.math.order(lhs.len, rhs.len);
@@ -330,12 +331,12 @@ pub const UnknownCollector = struct {
     };
 };
 
-fn orderQualifiers(a: Qualifier, b: Qualifier) std.math.Order {
+fn orderQualifiers(allocator: std.mem.Allocator, a: Qualifier, b: Qualifier) limits.Error!std.math.Order {
     const tags = std.math.order(@intFromEnum(a), @intFromEnum(b));
     if (tags != .eq) return tags;
     return switch (a) {
         .wildcard => .eq,
-        .string => |text| std.mem.order(u8, text, b.string),
+        .string => |text| try values.orderBytes(allocator, text, b.string),
         .int => |v| std.math.order(v, b.int),
         .uint => |v| std.math.order(v, b.uint),
         // By bits, so that NaN has a place. Adding zero makes -0.0 the 0.0
@@ -394,6 +395,29 @@ test "a collector keeps the first of each cause, in order" {
         try std.testing.expectEqual(a.expr_id, b.expr_id);
         try std.testing.expect(a.trail.eql(&b.trail));
     }
+}
+
+test "eval-limits-ignore-work-size: the sort of causes charges the bytes it compares" {
+    const allocator = std.testing.allocator;
+    var meter = limits.Meter.init(allocator, 1 << 30, null).?;
+    const metered = meter.allocator();
+    var collector: UnknownCollector = .{};
+    defer collector.deinit(metered);
+
+    const len = 1 << 20;
+    const key = try allocator.alloc(u8, len);
+    defer allocator.free(key);
+    @memset(key, 'a');
+    for ([_]u8{ 'x', 'y' }) |last| {
+        key[len - 1] = last;
+        var set = try singletonUnknown(allocator, 1, "m", &.{.{ .string = key }});
+        defer set.deinit(allocator);
+        try collector.append(metered, &set);
+    }
+    const before = meter.spent;
+    var causes = try collector.finish(metered);
+    defer causes.deinit(metered);
+    try std.testing.expect(meter.spent - before >= len);
 }
 
 test "attribute pattern overlap handles prefix and numeric qualifiers" {

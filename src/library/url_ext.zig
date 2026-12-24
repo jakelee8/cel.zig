@@ -2,7 +2,6 @@ const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const value = @import("../env/value.zig");
 const limits = @import("../eval/limits.zig");
-const mergeSort = @import("../util/sort.zig").mergeSort;
 const compile_mod = @import("../compiler/compile.zig");
 const eval_impl = @import("../eval/eval.zig");
 const Activation = @import("../eval/activation.zig").Activation;
@@ -158,20 +157,8 @@ fn evalUrlGetQuery(allocator: std.mem.Allocator, args: []const value.Value) cel_
         pair.text = try decodeQueryText(allocator, raw_value);
     }
 
-    // A sort by key puts the pairs of one key next to each other, the first
-    // one in front. `group[i]` is then the first pair with the key of pair i.
-    const order = try allocator.alloc(u32, pairs.items.len);
-    defer allocator.free(order);
-    for (order, 0..) |*index, i| index.* = @intCast(i);
-    const context: QueryKeys = .{ .pairs = pairs.items, .allocator = allocator };
-    try mergeSort(u32, limits.Error, allocator, order, context, QueryKeys.before);
-    const group = try allocator.alloc(u32, pairs.items.len);
+    const group = try value.firstOfEachKey(QueryPair, allocator, pairs.items, QueryPair.keyText);
     defer allocator.free(group);
-    var first: u32 = 0;
-    for (order, 0..) |index, i| {
-        if (i == 0 or try value.orderBytes(allocator, pairs.items[first].key.?, pairs.items[index].key.?) != .eq) first = index;
-        group[index] = first;
-    }
 
     // In the order of the pairs, so the first pair of a key comes before the
     // others. Its `group` then holds the place of the key in `out`.
@@ -195,14 +182,9 @@ fn evalUrlGetQuery(allocator: std.mem.Allocator, args: []const value.Value) cel_
 const QueryPair = struct {
     key: ?[]u8,
     text: ?[]u8,
-};
 
-const QueryKeys = struct {
-    pairs: []const QueryPair,
-    allocator: std.mem.Allocator,
-
-    fn before(self: QueryKeys, a: u32, b: u32) limits.Error!bool {
-        return try value.orderBytes(self.allocator, self.pairs[a].key.?, self.pairs[b].key.?) == .lt;
+    fn keyText(self: QueryPair) []const u8 {
+        return self.key.?;
     }
 };
 

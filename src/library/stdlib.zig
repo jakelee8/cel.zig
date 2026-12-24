@@ -82,9 +82,7 @@ fn evalOptionalOfNonZeroValue(allocator: std.mem.Allocator, args: []const value.
 
 /// An optional that owns a copy of `item`.
 pub fn optionalClone(allocator: std.mem.Allocator, item: value.Value) cel_env.EvalError!value.Value {
-    var copy = try item.clone(allocator);
-    errdefer copy.deinit(allocator);
-    return value.optionalSome(allocator, copy);
+    return value.optionalSomeOwned(allocator, try item.clone(allocator));
 }
 
 fn evalOptionalHasValue(_: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
