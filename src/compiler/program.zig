@@ -101,6 +101,11 @@ pub const Program = struct {
         return if (self.type_overlay) |*overlay| overlay.spec(ref) else self.env.types.spec(ref);
     }
 
+    /// The text of a type of a node, which the caller owns.
+    pub fn formatType(self: *const Program, allocator: std.mem.Allocator, ref: types.TypeRef) std.mem.Allocator.Error![]u8 {
+        return formatTypeRef(allocator, if (self.type_overlay) |*overlay| overlay else self.env.types, ref);
+    }
+
     pub fn deinit(self: *Program) void {
         self.analysis_allocator.free(self.node_types);
         if (self.type_overlay) |*overlay| overlay.deinit();

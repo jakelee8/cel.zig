@@ -121,6 +121,28 @@ A name whose first segment is an abbreviation is looked up with its qualifier on
 
 A name with a leading dot is not expanded, which differs from cel-go: here the dot means the root, and the text that the unparser and partial evaluation write depends on that.
 
+### Validators
+
+```zig
+const validate = cel.checker.validate;
+var env = try cel.Env.init(allocator, &.{
+    cel.validators(&.{ validate.homogeneousLiterals, validate.nodeLimit(500) }),
+});
+
+var outcome = try cel.compileWithIssues(allocator, &env, "[1, 'a']");
+defer outcome.deinit();
+// outcome.program == null; outcome.issues holds "expected type 'int' but found 'string'"
+```
+
+A checked compile runs the validators of the parent environments and then its own, after the check and before any optimization. An issue of severity `err` makes the compile fail with `error.ValidationFailed`, and `compileWithDiagnostic` reports its line and column. `compileWithIssues` returns warnings too. A validator's error other than OutOfMemory is an issue with the name of the error. An unchecked compile runs none.
+
+| Validator | Reports |
+|-----------|---------|
+| `homogeneousLiterals` | a list, or map keys or values, of more than one static type, also `dyn` beside `int`; not in the arguments of `format` |
+| `nodeLimit(n)`, `nodeLimitValidator` | more than `n` or 10,000 nodes |
+| `comprehensionDepth(n)`, `comprehensionDepthValidator` | macros nested more than `n` or 4 deep |
+| `regexValidator`, `timeLiteralValidator` | a pattern, duration or timestamp literal that does not parse |
+
 ### Evaluation
 
 ```zig

@@ -15,6 +15,7 @@ const stdlib = @import("../library/stdlib.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
 const typing = @import("typing.zig");
+const validate = @import("validate.zig");
 
 pub const Error = parser.Error || error{
     UndefinedIdentifier,
@@ -34,6 +35,20 @@ pub const Error = parser.Error || error{
     DuplicateMessageField,
     InvalidMacro,
     InvalidOptionalLiteral,
+    /// A validator of the environment reported an error.
+    ValidationFailed,
+};
+
+/// What a checked compile found: the program, unless an issue is an error, and
+/// every issue of the validators of the environment.
+pub const CompileIssues = struct {
+    program: ?Program,
+    issues: validate.ValidationResult,
+
+    pub fn deinit(self: *CompileIssues) void {
+        if (self.program) |*program| program.deinit();
+        self.issues.deinit();
+    }
 };
 
 pub const MacroCall = compiler_program.MacroCall;
@@ -48,7 +63,16 @@ pub fn compile(
     source: []const u8,
 ) Error!Program {
     const tree = try parser.parse(allocator, source);
-    return compileParsedMode(.checked, allocator, environment, tree);
+    return compileParsed(allocator, environment, tree);
+}
+
+pub fn compileWithIssues(
+    allocator: std.mem.Allocator,
+    environment: *env.Env,
+    source: []const u8,
+) Error!CompileIssues {
+    const tree = try parser.parse(allocator, source);
+    return validated(allocator, environment, tree);
 }
 
 pub fn compileUnchecked(
@@ -65,7 +89,22 @@ pub fn compileParsed(
     environment: *env.Env,
     tree: ast.Ast,
 ) Error!Program {
-    return compileParsedMode(.checked, analysis_allocator, environment, tree);
+    var outcome = try validated(analysis_allocator, environment, tree);
+    // Only the issues: the program is the caller's.
+    defer outcome.issues.deinit();
+    return outcome.program orelse Error.ValidationFailed;
+}
+
+/// Checks `tree` and runs the validators of the environment on the program.
+fn validated(analysis_allocator: std.mem.Allocator, environment: *env.Env, tree: ast.Ast) Error!CompileIssues {
+    var program = try compileParsedMode(.checked, analysis_allocator, environment, tree);
+    errdefer program.deinit();
+    var issues: validate.ValidationResult = .{ .issues = .empty, .allocator = analysis_allocator };
+    errdefer issues.deinit();
+    try validate.runEnvValidators(analysis_allocator, environment, &program, &issues);
+    if (!issues.hasErrors()) return .{ .program = program, .issues = issues };
+    program.deinit();
+    return .{ .program = null, .issues = issues };
 }
 
 pub fn compileParsedUnchecked(

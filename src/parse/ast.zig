@@ -165,6 +165,58 @@ pub const Ast = struct {
         return self.nodes.items[@backingInt(index)];
     }
 
+    /// The children of a node, in source order.
+    pub fn children(self: *const Ast, index: Index) Children {
+        return .{ .tree = self, .data = self.node(index).data };
+    }
+
+    pub const Children = struct {
+        tree: *const Ast,
+        data: Data,
+        at: u32 = 0,
+
+        pub fn next(self: *Children) ?Index {
+            const tree = self.tree;
+            const i = self.at;
+            self.at += 1;
+            return switch (self.data) {
+                .ident, .literal_int, .literal_uint, .literal_double, .literal_string, .literal_bytes, .literal_bool, .literal_null => null,
+                .unary => |unary| if (i == 0) unary.expr else null,
+                .binary => |binary| switch (i) {
+                    0 => binary.left,
+                    1 => binary.right,
+                    else => null,
+                },
+                .conditional => |c| switch (i) {
+                    0 => c.condition,
+                    1 => c.then_expr,
+                    2 => c.else_expr,
+                    else => null,
+                },
+                .list => |range| if (i < range.len) tree.list_items.items[range.start + i].value else null,
+                // Each entry is two children.
+                .map => |range| if (i / 2 < range.len) blk: {
+                    const entry = tree.map_entries.items[range.start + i / 2];
+                    break :blk if (i % 2 == 0) entry.key else entry.value;
+                } else null,
+                .message => |msg| if (i < msg.fields.len) tree.field_inits.items[msg.fields.start + i].value else null,
+                .call => |call| if (i < call.args.len) tree.expr_ranges.items[call.args.start + i] else null,
+                .receiver_call => |call| if (i == 0)
+                    call.target
+                else if (i <= call.args.len)
+                    tree.expr_ranges.items[call.args.start + i - 1]
+                else
+                    null,
+                .select => |select| if (i == 0) select.target else null,
+                .index => |access| switch (i) {
+                    0 => access.target,
+                    1 => access.index,
+                    else => null,
+                },
+            };
+        }
+    };
+
     pub fn appendExprRange(self: *Ast, values: []const Index) !Range {
         const start: u32 = @intCast(self.expr_ranges.items.len);
         try self.expr_ranges.appendSlice(self.allocator, values);

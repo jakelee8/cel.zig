@@ -22,6 +22,7 @@ pub const Options = @import("options.zig").Options;
 pub const Env = env.Env;
 pub const EnvOption = env.EnvOption;
 pub const Library = env.Library;
+pub const CompileIssues = compiler.compile.CompileIssues;
 pub const TypeProvider = env.TypeProvider;
 pub const Activation = eval.Activation;
 pub const Program = compiler.Program;
@@ -81,6 +82,11 @@ pub fn container(scope: []const u8) EnvOption {
 /// Makes the last segment of `qualified` stand for it.
 pub fn abbreviation(qualified: []const u8) EnvOption {
     return .{ .abbreviation = qualified };
+}
+
+/// Validators that every checked compile runs on its program.
+pub fn validators(list: []const checker.validate.Validator) EnvOption {
+    return .{ .validators = list };
 }
 
 // ---------------------------------------------------------------------------
@@ -154,6 +160,16 @@ pub fn compile(
     source: []const u8,
 ) checker.Error!Program {
     return compiler.compile.compile(allocator, environment, source);
+}
+
+/// A checked compile that keeps every issue of the environment's validators,
+/// warnings too.
+pub fn compileWithIssues(
+    allocator: std.mem.Allocator,
+    environment: *Env,
+    source: []const u8,
+) checker.Error!CompileIssues {
+    return compiler.compile.compileWithIssues(allocator, environment, source);
 }
 
 pub fn compileOptimized(
@@ -344,20 +360,43 @@ pub fn compileWithDiagnostic(
     environment: *Env,
     source: []const u8,
 ) CompileResult {
-    return .{ .ok = compiler.compile.compile(allocator, environment, source) catch |err| {
-        const error_name = @errorName(err);
-        const msg = allocator.dupe(u8, error_name) catch error_name;
-        const has_alloc = if (msg.ptr != error_name.ptr) true else false;
-        return .{ .err = .{
-            .error_code = err,
-            .source = source,
-            .message = msg,
-            .offset = 0,
-            .line = 1,
-            .column = 1,
-            .allocator = if (has_alloc) allocator else null,
-        } };
-    } };
+    var outcome = compiler.compile.compileWithIssues(allocator, environment, source) catch |err| {
+        return .{ .err = diagnostic(allocator, source, err, @errorName(err), 0) };
+    };
+    // Only the issues: the program is the caller's.
+    defer outcome.issues.deinit();
+    if (outcome.program) |program| return .{ .ok = program };
+    // Without a program one issue is an error.
+    const issue = for (outcome.issues.issues.items) |issue| {
+        if (issue.severity == .err) break issue;
+    } else unreachable;
+    return .{ .err = diagnostic(allocator, source, error.ValidationFailed, issue.message, issue.offset) };
+}
+
+/// A diagnostic at the byte `offset` of `source`, with a copy of `text`.
+fn diagnostic(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    error_code: checker.Error,
+    text: []const u8,
+    offset: u32,
+) Diagnostic {
+    const before = source[0..@min(offset, source.len)];
+    const line_start = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |newline| newline + 1 else 0;
+    // Columns count code points.
+    var column: u32 = 1;
+    for (before[line_start..]) |byte| column += @intFromBool(byte & 0xC0 != 0x80);
+    const copy: ?[]u8 = allocator.dupe(u8, text) catch null;
+    return .{
+        .error_code = error_code,
+        .source = source,
+        // Without memory for a copy, only the name of the error remains.
+        .message = copy orelse @errorName(error_code),
+        .offset = offset,
+        .line = @intCast(1 + std.mem.count(u8, before, "\n")),
+        .column = column,
+        .allocator = if (copy != null) allocator else null,
+    };
 }
 
 // ---------------------------------------------------------------------------

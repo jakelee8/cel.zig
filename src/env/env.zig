@@ -1,6 +1,7 @@
 const std = @import("std");
 const ast = @import("../parse/ast.zig");
 const checker = @import("../checker/check.zig");
+const validate = @import("../checker/validate.zig");
 const schema = @import("schema.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
@@ -132,6 +133,7 @@ pub const EnvOption = union(enum) {
     custom_types: *types.TypeProvider,
     /// A qualified name whose last segment then stands for it.
     abbreviation: []const u8,
+    validators: []const validate.Validator,
 };
 
 /// The prefixes to try for a name, most qualified first. The empty one stands
@@ -193,6 +195,8 @@ pub const Env = struct {
     libraries: std.StringHashMapUnmanaged(void) = .empty,
     /// The qualified name of each abbreviation, under its last segment.
     abbreviations: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Run by a checked compile after those of the parents.
+    validators: std.ArrayListUnmanaged(validate.Validator) = .empty,
 
     pub fn initDefault(allocator: std.mem.Allocator) !Env {
         return init(allocator, &.{});
@@ -238,6 +242,7 @@ pub const Env = struct {
                 .enum_mode => |mode| environment.setEnumMode(mode),
                 .custom_types => {},
                 .abbreviation => |qualified| try environment.addAbbreviation(qualified),
+                .validators => |validators| try environment.addValidators(validators),
             }
         }
 
@@ -308,6 +313,7 @@ pub const Env = struct {
         var abbreviations_it = self.abbreviations.valueIterator();
         while (abbreviations_it.next()) |qualified| self.allocator.free(qualified.*);
         self.abbreviations.deinit(self.allocator);
+        self.validators.deinit(self.allocator);
         if (self.owns_types) {
             self.types.deinit();
             self.allocator.destroy(self.types);
@@ -394,6 +400,10 @@ pub const Env = struct {
             }
         }
         return false;
+    }
+
+    pub fn addValidators(self: *Env, validators: []const validate.Validator) !void {
+        try self.validators.appendSlice(self.allocator, validators);
     }
 
     pub fn addHostType(self: *Env, name: []const u8) !types.TypeRef {
