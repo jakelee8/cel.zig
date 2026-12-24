@@ -78,7 +78,7 @@ fn replaceWithLiteral(program: *Program, index: ast.Index, data: ast.Data) void 
     program.call_resolution.items[i] = .none;
     program.operator_resolution.items[i] = null;
     if (program.name_of.len != 0) program.name_of[i] = 0;
-    destroyPrepared(program, i);
+    program.destroyPrepared(i);
 }
 
 /// Puts the descendant at `source` in place of the node at `index`, with
@@ -92,18 +92,12 @@ fn replaceWithNode(program: *Program, index: ast.Index, source: ast.Index) void 
     program.operator_resolution.items[i] = program.operator_resolution.items[from];
     program.node_types[i] = program.node_types[from];
     if (program.name_of.len != 0) program.name_of[i] = program.name_of[from];
-    destroyPrepared(program, i);
+    program.destroyPrepared(i);
     if (from < program.prepared.items.len) {
         // Owned, so it moves.
         program.prepared.items[i] = program.prepared.items[from];
         program.prepared.items[from] = null;
     }
-}
-
-fn destroyPrepared(program: *Program, i: usize) void {
-    if (i >= program.prepared.items.len) return;
-    if (program.prepared.items[i]) |ctx| ctx.destroy(program.analysis_allocator, ctx.ptr);
-    program.prepared.items[i] = null;
 }
 
 /// Constant folding optimization pass.
@@ -360,6 +354,13 @@ fn targetIsValue(program: *const Program, index: ast.Index) bool {
     };
 }
 
+/// The units, of 1 KiB, that preparing the arguments of one program may
+/// allocate, freed memory included. So compile time and memory are bounded
+/// for any number of patterns. About 140 of the largest patterns of the small
+/// engine and 9,600 ordinary ones fit, and `zig build perf` ("prepared
+/// patterns") measures what that costs: 30 ms and 948 ms in ReleaseFast.
+const prepare_budget = 32 * 1024;
+
 /// Compile-time argument preparation pass.
 ///
 /// Walks every dynamic function call. When the function declares a
@@ -368,6 +369,9 @@ fn targetIsValue(program: *const Program, index: ast.Index) bool {
 /// decides whether it can precompile based on which slots are literal.
 /// Must run after constantFolding so that foldable arguments are
 /// already reduced to literal nodes.
+///
+/// When `prepare_budget` is spent, the other calls run without a prepared
+/// argument, under the limits of the evaluation.
 pub fn precompileArguments(
     _: std.mem.Allocator,
     program: *Program,
@@ -390,20 +394,27 @@ pub fn precompileArguments(
             else => continue,
         };
         const precompile = dyn.precompile orelse continue;
+        // A rewrite of a node drops what was prepared for it.
+        if (program.prepared.items[raw_idx] != null) continue;
 
         var arg_count: usize = 0;
         const ok = gatherArgs(program, node, &arg_buffer, &arg_count);
         if (!ok) continue;
 
+        const meter = program.prepare_meter orelse blk: {
+            const made = try program.analysis_allocator.create(limits.Meter);
+            made.* = limits.Meter.init(program.analysis_allocator, .{ .budget = prepare_budget }).?;
+            program.prepare_meter = made;
+            break :blk made;
+        };
         // `error.Skip` and an argument that the function rejects leave the
         // call to the normal implementation.
-        const prepared_ptr = precompile.prepare(program.analysis_allocator, arg_buffer[0..arg_count]) catch |err| {
+        const prepared_ptr = precompile.prepare(meter.allocator(), arg_buffer[0..arg_count]) catch |err| {
+            // A spent meter fails each later allocation too.
+            if (meter.err != null) break;
             if (env_mod.isResourceError(err)) return err;
             continue;
         };
-        // Destroy any stale context at this slot before overwriting so
-        // re-running the pass on the same Program does not leak.
-        destroyPrepared(program, raw_idx);
         program.prepared.items[raw_idx] = .{
             .ptr = prepared_ptr,
             .destroy = precompile.destroy,
@@ -948,6 +959,37 @@ test "folding runs a host function or operator only when its library is pure" {
     defer program.deinit();
     try optimize(testing.allocator, &program, &environment, &.{constantFolding});
     try testing.expect(program.ast.node(program.ast.root.?).data.literal_bool);
+}
+
+test "a pass that has spent its meter leaves the other calls to the evaluation" {
+    var environment = try Env.initDefault(testing.allocator);
+    defer environment.deinit();
+    var program = try compile_mod.compile(testing.allocator, &environment, "['a'.matches('a'), 'a'.matches('(a{100}){99}'), 'b'.matches('b')]");
+    defer program.deinit();
+    // The pass uses the meter that the program has: one with room for the
+    // first pattern only.
+    const meter = try testing.allocator.create(limits.Meter);
+    meter.* = limits.Meter.init(testing.allocator, .{ .budget = 20 }).?;
+    program.prepare_meter = meter;
+    try optimize(testing.allocator, &program, &environment, &.{precompileArguments});
+
+    var prepared: u32 = 0;
+    for (program.prepared.items) |maybe| prepared += @intFromBool(maybe != null);
+    try testing.expectEqual(1, prepared);
+    var activation = activation_mod.Activation.init(testing.allocator);
+    defer activation.deinit();
+    var result = try eval_mod.eval(testing.allocator, &program, &activation);
+    defer result.deinit(testing.allocator);
+    for (result.list.items, [_]bool{ true, false, true }) |item, want| try testing.expectEqual(want, item.bool);
+}
+
+test "precompileArguments limits what it prepares" {
+    var environment = try Env.initDefault(testing.allocator);
+    defer environment.deinit();
+    var program = try compile_mod.compile(testing.allocator, &environment, "'a'.matches('a')");
+    defer program.deinit();
+    try optimize(testing.allocator, &program, &environment, &.{precompileArguments});
+    try testing.expectEqual(prepare_budget * limits.unit + limits.unit - 1, program.prepare_meter.?.limit);
 }
 
 test "precompileArguments caches regex matches() patterns" {

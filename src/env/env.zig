@@ -70,7 +70,9 @@ pub const Precompile = struct {
     /// literal. The function returns an opaque handle if it can
     /// precompile, or `error.Skip` to fall through to the normal
     /// implementation. For receiver-style calls, args[0] is the
-    /// receiver (typically runtime data, so often null).
+    /// receiver (typically runtime data, so often null). The allocator is
+    /// for `prepare` and `destroy` only, and limits what one program holds of
+    /// prepared objects.
     prepare: *const fn (std.mem.Allocator, []const ?value.Value) anyerror!*anyopaque,
     /// Called at eval time instead of `implementation` when a handle
     /// exists. Receives the full runtime argument list.

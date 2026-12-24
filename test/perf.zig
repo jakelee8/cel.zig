@@ -193,6 +193,57 @@ pub fn main() !void {
 
     // --- Memory tracking ---
     try runMemoryBenchmarks(stdout);
+
+    try runPreparedBenchmarks(stdout);
+}
+
+/// What `compileOptimized` costs for more patterns than it prepares.
+fn runPreparedBenchmarks(writer: anytype) !void {
+    writer.writeAll("\n=== prepared patterns ===\n") catch {};
+    writer.writeAll("engine pattern calls prepared compile_ms optimized_ms peak_bytes\n") catch {};
+
+    const allocator = std.heap.page_allocator;
+    for ([_]struct { engine: []const u8, library: ?cel.Library, pattern: []const u8, calls: usize }{
+        .{ .engine = "small", .library = null, .pattern = "(a{100}){99}", .calls = 200 },
+        .{ .engine = "small", .library = null, .pattern = "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", .calls = 12_000 },
+        .{ .engine = "re2", .library = cel.re2, .pattern = "(\\\\pL|\\\\pN){300}", .calls = 200 },
+        .{ .engine = "re2", .library = cel.re2, .pattern = "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", .calls = 12_000 },
+    }) |case| {
+        var environment = try cel.Env.initDefault(allocator);
+        defer environment.deinit();
+        try environment.addVarTyped("s", environment.types.builtins.string_type);
+        if (case.library) |library| try environment.addLibrary(library);
+
+        var source: std.ArrayListUnmanaged(u8) = .empty;
+        defer source.deinit(allocator);
+        try source.append(allocator, '[');
+        for (0..case.calls) |_| {
+            try source.appendSlice(allocator, "s.matches('");
+            try source.appendSlice(allocator, case.pattern);
+            try source.appendSlice(allocator, "'),");
+        }
+        source.items[source.items.len - 1] = ']';
+
+        const unprepared = NsTimer.start();
+        var compiled = try cel.compile(allocator, &environment, source.items);
+        const compiled_ns = unprepared.read();
+        compiled.deinit();
+
+        var counter = CountingAllocator.init(allocator);
+        const timer = NsTimer.start();
+        var program = try cel.compileOptimized(counter.allocator(), &environment, source.items);
+        const optimized_ns = timer.read();
+        defer program.deinit();
+        var prepared: usize = 0;
+        for (program.prepared.items) |maybe| prepared += @intFromBool(maybe != null);
+
+        try writer.print("{s} {s} {d} {d} {d} {d} {d}\n", .{
+            case.engine,                      case.pattern,
+            case.calls,                       prepared,
+            compiled_ns / std.time.ns_per_ms, optimized_ns / std.time.ns_per_ms,
+            counter.stats.peak_in_use,
+        });
+    }
 }
 
 fn runCase(writer: anytype, case: PerfCase, borrowed_eval: bool) !void {

@@ -6,6 +6,7 @@ const activation_mod = @import("../eval/activation.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
+const limits = @import("../eval/limits.zig");
 
 pub const MacroCall = enum {
     has,
@@ -154,6 +155,10 @@ pub const Program = struct {
     /// Populated by the precompileArguments optimizer pass. null means no
     /// precompiled data for that node.
     prepared: std.ArrayListUnmanaged(?env.PreparedContext) = .empty,
+    /// Limits what `prepared` holds, and is the allocator that each of them
+    /// was made with and is destroyed with: a prepared object can keep it.
+    /// Null while nothing was prepared.
+    prepare_meter: ?*limits.Meter = null,
 
     /// The static type of the node at `index`, `dyn` where the compile knows
     /// none. It may only exist for this program: read it with `typeSpec`, not
@@ -185,6 +190,13 @@ pub const Program = struct {
         return formatTypeRef(allocator, if (self.type_overlay) |*overlay| overlay else self.env.types, ref);
     }
 
+    /// Drops the prepared argument of the node, when it has one.
+    pub fn destroyPrepared(self: *Program, node: usize) void {
+        if (node >= self.prepared.items.len) return;
+        if (self.prepared.items[node]) |ctx| ctx.destroy(self.prepare_meter.?.allocator(), ctx.ptr);
+        self.prepared.items[node] = null;
+    }
+
     pub fn deinit(self: *Program) void {
         self.analysis_allocator.free(self.node_types);
         self.analysis_allocator.free(self.name_of);
@@ -194,10 +206,9 @@ pub const Program = struct {
         self.type_arguments.deinit(self.analysis_allocator);
         self.free_branches.deinit(self.analysis_allocator);
         if (self.type_overlay) |*overlay| overlay.deinit();
-        for (self.prepared.items) |maybe| {
-            if (maybe) |ctx| ctx.destroy(self.analysis_allocator, ctx.ptr);
-        }
+        for (0..self.prepared.items.len) |i| self.destroyPrepared(i);
         self.prepared.deinit(self.analysis_allocator);
+        if (self.prepare_meter) |meter| self.analysis_allocator.destroy(meter);
         self.ast.deinit();
         self.call_resolution.deinit(self.analysis_allocator);
         self.operator_resolution.deinit(self.analysis_allocator);
