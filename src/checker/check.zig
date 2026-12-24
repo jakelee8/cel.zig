@@ -1,4 +1,5 @@
 const std = @import("std");
+const cpu_time = @import("../util/cpu_time.zig");
 const ast = @import("../parse/ast.zig");
 const check_macro = @import("check_macro.zig");
 const check_overload = @import("check_overload.zig");
@@ -1700,10 +1701,10 @@ test "checker checks each node of nested has and receiver calls once" {
         const source = try repeated(trigger[0], trigger[1], trigger[2], 100);
         defer std.testing.allocator.free(source);
 
-        const start = nanoseconds();
+        const start = cpu_time.threadNanoseconds();
         var program = try compile(std.testing.allocator, &environment, source);
         defer program.deinit();
-        try std.testing.expect(nanoseconds() - start < std.time.ns_per_s);
+        try std.testing.expect(cpu_time.threadNanoseconds() - start < std.time.ns_per_s);
     }
 }
 
@@ -1827,13 +1828,6 @@ test "compile returns OutOfMemory for each failed allocation" {
     }
 }
 
-/// The CPU time of this thread, which a loaded host does not stretch.
-fn nanoseconds() u64 {
-    var ts: std.c.timespec = undefined;
-    std.debug.assert(std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts) == 0);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
-}
-
 /// The fastest of three compiles of a list of `elements` empty lists.
 fn emptyListsCompileTime(environment: *env.Env, elements: usize) !u64 {
     var source: std.ArrayListUnmanaged(u8) = .empty;
@@ -1844,9 +1838,9 @@ fn emptyListsCompileTime(environment: *env.Env, elements: usize) !u64 {
 
     var fastest: u64 = std.math.maxInt(u64);
     for (0..3) |_| {
-        const start = nanoseconds();
+        const start = cpu_time.threadNanoseconds();
         var program = try compile(std.testing.allocator, environment, source.items);
-        fastest = @min(fastest, nanoseconds() - start);
+        fastest = @min(fastest, cpu_time.threadNanoseconds() - start);
         program.deinit();
     }
     return fastest;
@@ -1978,10 +1972,10 @@ test "compile widens a type that would nest too deep to dyn" {
     try appendDeepeningChain(&source, "[1]", 190, 240);
     try source.appendSlice(std.testing.allocator, " : ");
     try appendDeepeningChain(&source, "[1u]", 190, 240);
-    const start = nanoseconds();
+    const start = cpu_time.threadNanoseconds();
     var program = try compile(std.testing.allocator, &environment, source.items);
     defer program.deinit();
-    try std.testing.expect(nanoseconds() - start < 20 * std.time.ns_per_s);
+    try std.testing.expect(cpu_time.threadNanoseconds() - start < 20 * std.time.ns_per_s);
     const name = try program.outputType(std.testing.allocator);
     defer std.testing.allocator.free(name);
     try std.testing.expect(name.len <= types.max_derived_type_depth * "list()".len);
@@ -2006,10 +2000,10 @@ test "checker joins deep types in time linear in their depth" {
     for (0..200) |_| try source.appendSlice(std.testing.allocator, "[t, u] == [] || ");
     try source.appendSlice(std.testing.allocator, "true))");
 
-    const start = nanoseconds();
+    const start = cpu_time.threadNanoseconds();
     var program = try compile(std.testing.allocator, &environment, source.items);
     defer program.deinit();
-    try std.testing.expect(nanoseconds() - start < std.time.ns_per_s);
+    try std.testing.expect(cpu_time.threadNanoseconds() - start < std.time.ns_per_s);
 }
 
 /// `pair(x)` has the type `pair(T, T)` for the type `T` of `x`.
@@ -2045,10 +2039,10 @@ test "compile widens a type that doubles at each level" {
     for (0..levels) |_| try source.append(std.testing.allocator, ')');
 
     for ([_][]const u8{ maps, source.items }) |text| {
-        const start = nanoseconds();
+        const start = cpu_time.threadNanoseconds();
         var program = try compile(std.testing.allocator, &environment, text);
         defer program.deinit();
-        try std.testing.expect(nanoseconds() - start < std.time.ns_per_s);
+        try std.testing.expect(cpu_time.threadNanoseconds() - start < std.time.ns_per_s);
         const name = try program.outputType(std.testing.allocator);
         defer std.testing.allocator.free(name);
         try std.testing.expect(name.len <= types.max_derived_type_size * "optional_type".len);

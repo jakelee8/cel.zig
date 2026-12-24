@@ -6,6 +6,8 @@ const cel_env = @import("../env/env.zig");
 const value_mod = @import("../env/value.zig");
 const engine = @import("regex_engine.zig");
 const alloc_check = @import("../util/alloc_check.zig");
+const cpu_time = @import("../util/cpu_time.zig");
+const limits = @import("../eval/limits.zig");
 
 const Program = engine.Program;
 
@@ -534,15 +536,19 @@ fn repeated(comptime unit: []const u8, comptime count: usize) *const [unit.len *
 }
 
 test "nested repeats of nullable groups finish on long text" {
-    const gpa = std.testing.allocator;
     const text = repeated("a", 10_000);
-    const started = std.Io.Clock.awake.now(std.testing.io);
+    // The meter counts the steps of the searches. The five take under 16 steps
+    // for each character of the text, and a search that tries the ways to
+    // repeat one by one runs out of the budget.
+    var meter = limits.Meter.init(std.testing.allocator, 5 * text.len, null).?;
+    const gpa = meter.allocator();
     try std.testing.expect(try matches(gpa, text, "(a*)*"));
     try std.testing.expect(!try matches(gpa, text, "(a|a)*b"));
     try std.testing.expect(try matches(gpa, text, "(a+)+$"));
     try std.testing.expect(!try matches(gpa, text ++ "!", "(a+)+$"));
     try std.testing.expectEqual(Match{ .start = 0, .end = text.len }, (try findFirst(gpa, text, "(a*)*")).?);
-    try std.testing.expect(started.untilNow(std.testing.io, .awake).toMilliseconds() < 1000);
+    // The searches charge the meter that bounds them.
+    try std.testing.expect(meter.spent > text.len * limits.step);
 }
 
 test "regex limits on group depth, repeat counts and program size" {
@@ -570,35 +576,60 @@ test "regex limits on group depth, repeat counts and program size" {
     try std.testing.expect(try matches(gpa, "x", "((((?:){1000}){1000}){1000}){1000}x"));
 }
 
-test "regex compile time does not multiply the length by the program size" {
+/// The CPU time of the fastest of three compiles of `open`, `count` times
+/// `item` and `close`. A pattern above the program size is compiled up to the
+/// point that refuses it.
+fn timeCompile(open: []const u8, item: []const u8, count: usize, close: []const u8) !u64 {
     const gpa = std.testing.allocator;
     var pattern: std.ArrayList(u8) = .empty;
     defer pattern.deinit(gpa);
-    const started = std.Io.Clock.awake.now(std.testing.io);
+    try pattern.appendSlice(gpa, open);
+    for (0..count) |_| try pattern.appendSlice(gpa, item);
+    try pattern.appendSlice(gpa, close);
 
-    // Items that write no instruction, inside repeats that copy 9,000 times.
+    var fastest: u64 = std.math.maxInt(u64);
+    for (0..3) |_| {
+        const start = cpu_time.threadNanoseconds();
+        var program = engine.Program.compile(gpa, pattern.items) catch |err| switch (err) {
+            error.InvalidPattern => null,
+            error.OutOfMemory => return err,
+        };
+        fastest = @min(fastest, cpu_time.threadNanoseconds() - start);
+        if (program) |*compiled| compiled.deinit(gpa);
+    }
+    return fastest;
+}
+
+test "regex compile time does not multiply the length by the program size" {
+    // Items that write no instruction, inside repeats that copy 9 or 9,000
+    // times. The pattern is as long either way.
     for ([_][]const u8{ "()", "(?:)", "a{0}", "(()(){0})" }) |empty| {
-        pattern.clearRetainingCapacity();
+        errdefer std.debug.print("item {s}\n", .{empty});
+        const few = try timeCompile("(?:(?:", empty, 50_000, "a){1}){9}");
+        const many = try timeCompile("(?:(?:", empty, 50_000, "a){1000}){9}");
+        try std.testing.expect(many < 4 * few);
+    }
+
+    // `[:` with no `:]` after it is two members, in one class and in many.
+    for ([_][3][]const u8{ .{ "[", "[:", "x]" }, .{ "", "[[:x]", "" } }) |shape| {
+        errdefer std.debug.print("item {s}\n", .{shape[1]});
+        const short = try timeCompile(shape[0], shape[1], 5_000, shape[2]);
+        const long = try timeCompile(shape[0], shape[1], 50_000, shape[2]);
+        // Ten times the length: 10 times the time when linear, 100 when not.
+        try std.testing.expect(long < 30 * short);
+    }
+}
+
+test "regex compiles empty items that a counted repeat copies" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "()", "(?:)", "a{0}", "(()(){0})" }) |empty| {
+        var pattern: std.ArrayList(u8) = .empty;
+        defer pattern.deinit(gpa);
         try pattern.appendSlice(gpa, "(?:(?:");
         for (0..50_000) |_| try pattern.appendSlice(gpa, empty);
         try pattern.appendSlice(gpa, "a){1000}){9}");
         try std.testing.expect(try matches(gpa, repeated("a", 9000), pattern.items));
     }
-
-    // `[:` with no `:]` after it is two members, in one class and in many.
-    for ([_][3][]const u8{ .{ "[", "[:", "x]" }, .{ "", "[[:x]", "" } }) |shape| {
-        pattern.clearRetainingCapacity();
-        try pattern.appendSlice(gpa, shape[0]);
-        for (0..50_000) |_| try pattern.appendSlice(gpa, shape[1]);
-        try pattern.appendSlice(gpa, shape[2]);
-        _ = matches(gpa, "x", pattern.items) catch |err| switch (err) {
-            // The many classes are above the program size.
-            error.InvalidPattern => {},
-            error.OutOfMemory => return err,
-        };
-    }
-
-    try std.testing.expect(started.untilNow(std.testing.io, .awake).toMilliseconds() < 5000);
 }
 
 test "regex empty items keep their meaning" {

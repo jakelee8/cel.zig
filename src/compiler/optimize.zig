@@ -6,6 +6,7 @@ const limits = @import("../eval/limits.zig");
 const program_mod = @import("program.zig");
 const value_mod = @import("../env/value.zig");
 const activation_mod = @import("../eval/activation.zig");
+const cpu_time = @import("../util/cpu_time.zig");
 const static_bool = @import("static_bool.zig");
 
 pub const Program = program_mod.Program;
@@ -1170,10 +1171,10 @@ test "optimizer-unbounded-constant-folding: folding stops at its budget" {
     try source.appendNTimes(testing.allocator, ')', levels);
 
     const cel = @import("../cel.zig");
-    const start = limits.monotonicNowNs();
+    const start = cpu_time.threadNanoseconds();
     var program = try cel.compileOptimized(testing.allocator, &environment, source.items);
     defer program.deinit();
-    try testing.expect(limits.monotonicNowNs() - start < std.time.ns_per_s);
+    try testing.expect(cpu_time.threadNanoseconds() - start < std.time.ns_per_s);
 
     // Left as it was, and still the expression it was.
     var activation = activation_mod.Activation.init(testing.allocator);
