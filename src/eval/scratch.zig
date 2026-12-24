@@ -11,37 +11,22 @@ pub const LocalBinding = struct {
 pub const EvalState = struct {
     allocator: std.mem.Allocator,
     values: []?value.Value,
-    eval_counts: []u16,
     owns_memory: bool = true,
 
     pub fn init(allocator: std.mem.Allocator, node_count: usize) !EvalState {
         const values = try allocator.alloc(?value.Value, node_count);
-        errdefer allocator.free(values);
         @memset(values, null);
-
-        const counts = try allocator.alloc(u16, node_count);
-        errdefer allocator.free(counts);
-        @memset(counts, 0);
-
         return .{
             .allocator = allocator,
             .values = values,
-            .eval_counts = counts,
         };
     }
 
-    pub fn initBorrowed(
-        allocator: std.mem.Allocator,
-        values: []?value.Value,
-        eval_counts: []u16,
-    ) EvalState {
-        std.debug.assert(values.len == eval_counts.len);
+    pub fn initBorrowed(allocator: std.mem.Allocator, values: []?value.Value) EvalState {
         @memset(values, null);
-        @memset(eval_counts, 0);
         return .{
             .allocator = allocator,
             .values = values,
-            .eval_counts = eval_counts,
             .owns_memory = false,
         };
     }
@@ -53,36 +38,27 @@ pub const EvalState = struct {
                 maybe.* = null;
             }
         }
-        @memset(self.eval_counts, 0);
     }
 
     pub fn deinit(self: *EvalState) void {
         self.clear();
         if (!self.owns_memory) return;
         self.allocator.free(self.values);
-        self.allocator.free(self.eval_counts);
     }
 
     pub fn get(self: *const EvalState, index: ast.Index) ?*const value.Value {
         return if (self.values[@intFromEnum(index)]) |*captured| captured else null;
     }
 
+    /// Records the value of a node that is evaluated once. The evaluator does
+    /// not call this inside a comprehension body.
     pub fn capture(self: *EvalState, index: ast.Index, result: value.Value) !void {
         if (result == .unknown) return;
 
-        const raw_index = @intFromEnum(index);
-        const next_count = std.math.add(u16, self.eval_counts[raw_index], 1) catch std.math.maxInt(u16);
-        self.eval_counts[raw_index] = next_count;
-
-        if (next_count != 1) {
-            if (self.values[raw_index]) |*existing| {
-                existing.deinit(self.allocator);
-                self.values[raw_index] = null;
-            }
-            return;
-        }
-
-        self.values[raw_index] = try result.clone(self.allocator);
+        const captured = try result.clone(self.allocator);
+        const slot = &self.values[@intFromEnum(index)];
+        if (slot.*) |*existing| existing.deinit(self.allocator);
+        slot.* = captured;
     }
 };
 
@@ -91,7 +67,6 @@ pub const EvalScratch = struct {
     arena: std.heap.ArenaAllocator,
     local_bindings: std.ArrayListUnmanaged(LocalBinding) = .empty,
     tracked_values: []?value.Value = &.{},
-    tracked_eval_counts: []u16 = &.{},
     bindings_use_transient: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) EvalScratch {
@@ -106,7 +81,6 @@ pub const EvalScratch = struct {
         self.local_bindings.deinit(self.allocator);
         self.clearTracked();
         if (self.tracked_values.len != 0) self.allocator.free(self.tracked_values);
-        if (self.tracked_eval_counts.len != 0) self.allocator.free(self.tracked_eval_counts);
         self.arena.deinit();
     }
 
@@ -122,28 +96,17 @@ pub const EvalScratch = struct {
 
     pub fn prepareTracked(self: *EvalScratch, node_count: usize) !EvalState {
         try self.ensureTrackedCapacity(node_count);
-        const values = self.tracked_values[0..node_count];
-        const counts = self.tracked_eval_counts[0..node_count];
-        return EvalState.initBorrowed(self.allocator, values, counts);
+        return EvalState.initBorrowed(self.allocator, self.tracked_values[0..node_count]);
     }
 
     fn ensureTrackedCapacity(self: *EvalScratch, node_count: usize) !void {
-        if (self.tracked_values.len >= node_count and self.tracked_eval_counts.len >= node_count) return;
+        if (self.tracked_values.len >= node_count) return;
 
+        const values = try self.allocator.alloc(?value.Value, node_count);
         self.clearTracked();
         if (self.tracked_values.len != 0) self.allocator.free(self.tracked_values);
-        if (self.tracked_eval_counts.len != 0) self.allocator.free(self.tracked_eval_counts);
-
-        self.tracked_values = try self.allocator.alloc(?value.Value, node_count);
-        errdefer {
-            self.allocator.free(self.tracked_values);
-            self.tracked_values = &.{};
-        }
-        self.tracked_eval_counts = try self.allocator.alloc(u16, node_count);
-        errdefer {
-            self.allocator.free(self.tracked_eval_counts);
-            self.tracked_eval_counts = &.{};
-        }
+        @memset(values, null);
+        self.tracked_values = values;
     }
 
     fn clearLocalBindings(self: *EvalScratch) void {
@@ -159,7 +122,6 @@ pub const EvalScratch = struct {
                 maybe.* = null;
             }
         }
-        if (self.tracked_eval_counts.len != 0) @memset(self.tracked_eval_counts, 0);
     }
 };
 
@@ -228,10 +190,6 @@ test "EvalState init clear and deinit" {
     for (state.values) |maybe| {
         try std.testing.expect(maybe == null);
     }
-    // All counts start at zero
-    for (state.eval_counts) |count| {
-        try std.testing.expectEqual(@as(u16, 0), count);
-    }
 
     // Capture a value
     try state.capture(@enumFromInt(0), .{ .int = 42 });
@@ -253,20 +211,6 @@ test "EvalState capture ignores unknowns" {
 
     // Capture unknown value - should be ignored
     try state.capture(@enumFromInt(0), .{ .unknown = unknown_set });
-    try std.testing.expect(state.get(@enumFromInt(0)) == null);
-}
-
-test "EvalState capture evicts on multi-eval" {
-    var state = try EvalState.init(std.testing.allocator, 5);
-    defer state.deinit();
-
-    // First capture succeeds
-    try state.capture(@enumFromInt(0), .{ .int = 1 });
-    try std.testing.expect(state.get(@enumFromInt(0)) != null);
-    try std.testing.expectEqual(@as(i64, 1), state.get(@enumFromInt(0)).?.int);
-
-    // Second capture of same index evicts the value (multi-eval)
-    try state.capture(@enumFromInt(0), .{ .int = 2 });
     try std.testing.expect(state.get(@enumFromInt(0)) == null);
 }
 

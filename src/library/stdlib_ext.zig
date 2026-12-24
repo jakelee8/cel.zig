@@ -1,4 +1,7 @@
 const std = @import("std");
+const limits = @import("../eval/limits.zig");
+const mergeSort = @import("../util/sort.zig").mergeSort;
+const search = @import("../util/search.zig");
 const appendFormat = @import("../util/fmt.zig").appendFormat;
 const cel_env = @import("../env/env.zig");
 const cel_time = @import("cel_time.zig");
@@ -6,6 +9,9 @@ const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
 
 extern "c" fn snprintf(str: ?[*]u8, size: usize, format: [*:0]const u8, ...) c_int;
+
+/// Largest precision of a `%f` or `%e` clause.
+const max_format_precision = 1000;
 
 pub const string_library = cel_env.Library{
     .name = "cel.lib.ext.strings",
@@ -329,12 +335,12 @@ fn evalReplaceImpl(
 
 fn evalSplit(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 2) return value.RuntimeError.NoMatchingOverload;
-    return .{ .list = try splitString(allocator, args[0], args[1], null) };
+    return splitString(allocator, args[0], args[1], null);
 }
 
 fn evalSplitN(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 3) return value.RuntimeError.NoMatchingOverload;
-    return .{ .list = try splitString(allocator, args[0], args[1], args[2]) };
+    return splitString(allocator, args[0], args[1], args[2]);
 }
 
 fn evalSubstringFrom(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -371,21 +377,35 @@ fn evalTrim(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Eva
     const text = args[0].string;
     var start: usize = 0;
     while (start < text.len) {
-        const seq_len = std.unicode.utf8ByteSequenceLength(text[start]) catch return value.RuntimeError.TypeMismatch;
-        const cp = std.unicode.utf8Decode(text[start .. start + seq_len]) catch return value.RuntimeError.TypeMismatch;
-        if (!isTrimSpace(cp)) break;
-        start += seq_len;
+        const len = utf8UnitLen(text[start..]);
+        if (!isTrimUnit(text[start..][0..len])) break;
+        start += len;
     }
 
     var end: usize = text.len;
     while (end > start) {
         var prev = end - 1;
         while (prev > start and (text[prev] & 0b1100_0000) == 0b1000_0000) : (prev -= 1) {}
-        const cp = std.unicode.utf8Decode(text[prev..end]) catch return value.RuntimeError.TypeMismatch;
-        if (!isTrimSpace(cp)) break;
+        // A shorter unit means that the last byte is invalid on its own.
+        if (utf8UnitLen(text[prev..end]) != end - prev or !isTrimUnit(text[prev..end])) break;
         end = prev;
     }
     return value.string(allocator, text[start..end]);
+}
+
+/// Length of the unit that starts `text`: one valid UTF-8 sequence, or one byte
+/// of invalid input. Activation strings are not validated.
+fn utf8UnitLen(text: []const u8) usize {
+    const len = std.unicode.utf8ByteSequenceLength(text[0]) catch return 1;
+    if (len > text.len or !std.unicode.utf8ValidateSlice(text[0..len])) return 1;
+    return len;
+}
+
+/// `unit` has the length that `utf8UnitLen` gave.
+fn isTrimUnit(unit: []const u8) bool {
+    // A lone byte above 0x7f is invalid, not the code point of that number.
+    if (unit.len == 1) return unit[0] < 0x80 and isTrimSpace(unit[0]);
+    return isTrimSpace(std.unicode.utf8Decode(unit) catch unreachable);
 }
 
 fn evalReverse(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -670,11 +690,13 @@ fn replaceString(
     errdefer out.deinit(allocator);
     var cursor: usize = 0;
     var replaced: usize = 0;
+    var finder = search.Finder.init(haystack, needle);
     while (cursor < haystack.len) {
         if (limit) |max_replacements| {
             if (replaced >= max_replacements) break;
         }
-        const next = std.mem.indexOfPos(u8, haystack, cursor, needle) orelse break;
+        finder.seek(cursor);
+        const next = finder.next() orelse break;
         try out.appendSlice(allocator, haystack[cursor..next]);
         try out.appendSlice(allocator, replacement);
         cursor = next + needle.len;
@@ -689,7 +711,7 @@ fn splitString(
     text_val: value.Value,
     sep_val: value.Value,
     count_val: ?value.Value,
-) cel_env.EvalError!std.ArrayListUnmanaged(value.Value) {
+) cel_env.EvalError!value.Value {
     if (text_val != .string or sep_val != .string) return value.RuntimeError.TypeMismatch;
     const text = text_val.string;
     const sep = sep_val.string;
@@ -698,16 +720,13 @@ fn splitString(
         break :blk count.int;
     } else null;
 
-    var out: std.ArrayListUnmanaged(value.Value) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
+    var out: value.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
 
     if (limit) |n| {
         if (n == 0) return out;
         if (n == 1) {
-            try out.append(allocator, try value.string(allocator, text));
+            try appendString(allocator, &out.list, text);
             return out;
         }
     }
@@ -718,12 +737,12 @@ fn splitString(
         while (cursor < text.len) {
             if (limit) |n| {
                 if (n > 0 and count + 1 >= @as(usize, @intCast(n))) {
-                    try out.append(allocator, try value.string(allocator, text[cursor..]));
+                    try appendString(allocator, &out.list, text[cursor..]);
                     return out;
                 }
             }
-            const len = std.unicode.utf8ByteSequenceLength(text[cursor]) catch return value.RuntimeError.TypeMismatch;
-            try out.append(allocator, try value.string(allocator, text[cursor .. cursor + len]));
+            const len = utf8UnitLen(text[cursor..]);
+            try appendString(allocator, &out.list, text[cursor..][0..len]);
             cursor += len;
             count += 1;
         }
@@ -732,17 +751,28 @@ fn splitString(
 
     var cursor: usize = 0;
     var pieces: usize = 0;
+    var finder = search.Finder.init(text, sep);
     while (true) {
         if (limit) |n| {
             if (n > 0 and pieces + 1 >= @as(usize, @intCast(n))) break;
         }
-        const next = std.mem.indexOfPos(u8, text, cursor, sep) orelse break;
-        try out.append(allocator, try value.string(allocator, text[cursor..next]));
+        finder.seek(cursor);
+        const next = finder.next() orelse break;
+        try appendString(allocator, &out.list, text[cursor..next]);
         cursor = next + sep.len;
         pieces += 1;
     }
-    try out.append(allocator, try value.string(allocator, text[cursor..]));
+    try appendString(allocator, &out.list, text[cursor..]);
     return out;
+}
+
+fn appendString(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(value.Value),
+    text: []const u8,
+) std.mem.Allocator.Error!void {
+    try out.ensureUnusedCapacity(allocator, 1);
+    out.appendAssumeCapacity(.{ .string = try allocator.dupe(u8, text) });
 }
 
 fn quoteString(allocator: std.mem.Allocator, text: []const u8) cel_env.EvalError![]u8 {
@@ -752,8 +782,9 @@ fn quoteString(allocator: std.mem.Allocator, text: []const u8) cel_env.EvalError
 
     var cursor: usize = 0;
     while (cursor < text.len) {
-        const len = std.unicode.utf8ByteSequenceLength(text[cursor]) catch return value.RuntimeError.TypeMismatch;
-        const cp = std.unicode.utf8Decode(text[cursor .. cursor + len]) catch return value.RuntimeError.TypeMismatch;
+        const len = utf8UnitLen(text[cursor..]);
+        // An invalid byte is copied as it is.
+        const cp: u21 = if (len == 1) text[cursor] else std.unicode.utf8Decode(text[cursor..][0..len]) catch unreachable;
         switch (cp) {
             '\n' => try out.appendSlice(allocator, "\\n"),
             '\r' => try out.appendSlice(allocator, "\\r"),
@@ -767,12 +798,8 @@ fn quoteString(allocator: std.mem.Allocator, text: []const u8) cel_env.EvalError
             else => {
                 if (cp >= 0x20 and cp != 0x7f) {
                     try out.appendSlice(allocator, text[cursor .. cursor + len]);
-                } else if (cp <= 0xff) {
-                    try appendFormat(&out, allocator,"\\x{X:0>2}", .{@as(u8, @intCast(cp))});
-                } else if (cp <= 0xffff) {
-                    try appendFormat(&out, allocator,"\\u{X:0>4}", .{@as(u16, @intCast(cp))});
                 } else {
-                    try appendFormat(&out, allocator,"\\U{X:0>8}", .{@as(u32, cp)});
+                    try appendFormat(&out, allocator, "\\x{X:0>2}", .{@as(u8, @intCast(cp))});
                 }
             },
         }
@@ -911,7 +938,7 @@ fn appendStringifiedValue(
                     .value_ptr = &entry.value,
                 });
             }
-            insertionSortMapKeys(rendered.items);
+            try mergeSort(RenderedMapEntry, limits.Error, allocator, rendered.items, allocator, renderedKeyBefore);
             try out.appendSlice(allocator, "{");
             for (rendered.items, 0..) |entry, i| {
                 if (i != 0) try out.appendSlice(allocator, ", ");
@@ -1015,6 +1042,9 @@ fn appendFloatValue(
     precision: ?usize,
     arg: value.Value,
 ) cel_env.EvalError!void {
+    const resolved_precision = precision orelse 6;
+    if (resolved_precision > max_format_precision) return value.RuntimeError.TypeMismatch;
+
     const num: f64 = switch (arg) {
         .double => arg.double,
         .int => @floatFromInt(arg.int),
@@ -1039,8 +1069,7 @@ fn appendFloatValue(
         .decimal => "%.*f",
         .scientific => "%.*e",
     };
-    const resolved_precision = precision orelse 6;
-    const c_precision: c_int = std.math.cast(c_int, resolved_precision) orelse return value.RuntimeError.TypeMismatch;
+    const c_precision: c_int = @intCast(resolved_precision);
 
     var stack_buffer: [128]u8 = undefined;
     const needed = snprintf(stack_buffer[0..].ptr, stack_buffer.len, clause, c_precision, num);
@@ -1058,16 +1087,8 @@ fn appendFloatValue(
     try out.appendSlice(allocator, heap_buffer[0..needed_len]);
 }
 
-fn insertionSortMapKeys(items: []RenderedMapEntry) void {
-    var i: usize = 1;
-    while (i < items.len) : (i += 1) {
-        const current = items[i];
-        var j = i;
-        while (j > 0 and std.mem.order(u8, items[j - 1].key, current.key) == .gt) : (j -= 1) {
-            items[j] = items[j - 1];
-        }
-        items[j] = current;
-    }
+fn renderedKeyBefore(allocator: std.mem.Allocator, a: RenderedMapEntry, b: RenderedMapEntry) limits.Error!bool {
+    return try value.orderBytes(allocator, a.key, b.key) == .lt;
 }
 
 fn normalizeCodepointIndex(raw_index: i64, total: usize, allow_end: bool) cel_env.EvalError!usize {
@@ -1102,15 +1123,15 @@ fn byteOffsetForCodepointIndex(text: []const u8, target: usize) cel_env.EvalErro
 fn indexOfCodepoints(text: []const u8, needle: []const u8, start_index: usize) cel_env.EvalError!i64 {
     if (needle.len == 0) return @intCast(start_index);
     const start_byte = try byteOffsetForCodepointIndex(text, start_index);
-    var codepoint_index = start_index;
-    var cursor = start_byte;
-    while (cursor < text.len) {
-        if (std.mem.startsWith(u8, text[cursor..], needle)) return @intCast(codepoint_index);
-        const len = std.unicode.utf8ByteSequenceLength(text[cursor]) catch return value.RuntimeError.TypeMismatch;
-        cursor += len;
-        codepoint_index += 1;
-    }
-    return -1;
+    if (startsInsideCodepoint(needle)) return -1;
+    const at = search.find(text[start_byte..], needle) orelse return -1;
+    return @intCast(start_index + try codepointCount(text[start_byte..][0..at]));
+}
+
+/// A needle that starts with a continuation byte begins at no code point of a
+/// valid text. Any other needle matches only where a code point starts.
+fn startsInsideCodepoint(needle: []const u8) bool {
+    return needle[0] & 0b1100_0000 == 0b1000_0000;
 }
 
 fn lastIndexOfCodepoints(text: []const u8, needle: []const u8, from_index: ?usize) cel_env.EvalError!i64 {
@@ -1119,16 +1140,12 @@ fn lastIndexOfCodepoints(text: []const u8, needle: []const u8, from_index: ?usiz
     if (last_allowed > total) return value.RuntimeError.InvalidIndex;
     if (needle.len == 0) return @intCast(last_allowed);
 
+    if (startsInsideCodepoint(needle)) return -1;
+    const last_start = try byteOffsetForCodepointIndex(text, last_allowed);
+    var finder = search.Finder.init(text[0..@min(text.len, last_start +| needle.len)], needle);
     var best: ?usize = null;
-    var cursor: usize = 0;
-    var index: usize = 0;
-    while (cursor < text.len and index <= last_allowed) {
-        if (std.mem.startsWith(u8, text[cursor..], needle)) best = index;
-        const len = std.unicode.utf8ByteSequenceLength(text[cursor]) catch return value.RuntimeError.TypeMismatch;
-        cursor += len;
-        index += 1;
-    }
-    return if (best) |found| @intCast(found) else -1;
+    while (finder.next()) |at| best = at;
+    return if (best) |at| @intCast(try codepointCount(text[0..at])) else -1;
 }
 
 fn isTrimSpace(cp: u21) bool {
@@ -1776,3 +1793,57 @@ test "ext math.bitShift" {
         try expectCelResult(&env, c[0], c[1]);
     }
 }
+
+test "strings-invalid-utf8-oob: an invalid byte is a unit of one byte" {
+    var truncated = "a\xf0".*;
+    var empty = "".*;
+    var parts = try evalSplit(std.testing.allocator, &.{ .{ .string = &truncated }, .{ .string = &empty } });
+    defer parts.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), parts.list.items.len);
+    try std.testing.expectEqualStrings("a", parts.list.items[0].string);
+    try std.testing.expectEqualStrings("\xf0", parts.list.items[1].string);
+
+    const trims = [_][2][]const u8{
+        .{ " a\xf0", "a\xf0" },
+        .{ "\xe2\x80 ", "\xe2\x80" },
+        .{ " \x80\x80\x80\x80\x80 ", "\x80\x80\x80\x80\x80" },
+        // A lone 0x85 byte is not U+0085, which is a space.
+        .{ "\x85a\x85", "\x85a\x85" },
+        .{ "\xc2\x85a\xc2\x85", "a" },
+    };
+    for (trims) |case| {
+        var trimmed = try evalTrim(std.testing.allocator, &.{.{ .string = @constCast(case[0]) }});
+        defer trimmed.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(case[1], trimmed.string);
+    }
+
+    var quoted = try evalQuote(std.testing.allocator, &.{.{ .string = &truncated }});
+    defer quoted.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("\"a\xf0\"", quoted.string);
+}
+
+test "format-precision-unbounded: a precision above 1000 is an error" {
+    var environment = try makeStringEnv();
+    defer environment.deinit();
+
+    try expectCelError(&environment, "'%.1001f'.format([1.0])");
+    try expectCelError(&environment, "'%.1001e'.format([1.0])");
+    try expectCelResult(&environment, "'%.1000f'.format([1.0]).size()", .{ .int = 1002 });
+}
+
+test "allocation-failure-double-free: string splits own each part once" {
+    var text = "a,b,c".*;
+    var comma = ",".*;
+    var empty = "".*;
+    for ([_][]const value.Value{
+        &.{ .{ .string = &text }, .{ .string = &comma } },
+        &.{ .{ .string = &text }, .{ .string = &empty } },
+        &.{ .{ .string = &text }, .{ .string = &empty }, .{ .int = 2 } },
+        &.{ .{ .string = &text }, .{ .string = &comma }, .{ .int = 1 } },
+    }) |args| {
+        const function: *const fn (std.mem.Allocator, []const value.Value) cel_env.EvalError!value.Value = if (args.len == 2) &evalSplit else &evalSplitN;
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ function, args });
+    }
+}
+
+const callAndFree = @import("../util/alloc_check.zig").callAndFree;

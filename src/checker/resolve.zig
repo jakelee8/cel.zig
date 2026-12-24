@@ -67,23 +67,23 @@ fn appendQualifiedExpr(
 }
 
 pub fn joinQualifiedCallName(comptime ErrorType: type, self: anytype, target: ast.Index, field: strings.StringTable.Id) ErrorType!?QualifiedName {
-    var qualified = try joinQualifiedExpr(ErrorType, self, target) orelse return null;
-    errdefer self.allocator.free(qualified.text);
-    var buffer: std.ArrayListUnmanaged(u8) = .empty;
-    defer buffer.deinit(self.allocator);
-    try buffer.appendSlice(self.allocator, qualified.text);
-    try buffer.append(self.allocator, '.');
-    try buffer.appendSlice(self.allocator, self.ast.strings.get(field));
-    self.allocator.free(qualified.text);
-    qualified.text = try buffer.toOwnedSlice(self.allocator);
-    return qualified;
+    const prefix = try joinQualifiedExpr(ErrorType, self, target) orelse return null;
+    defer self.allocator.free(prefix.text);
+    return .{
+        .absolute = prefix.absolute,
+        .text = try std.mem.concat(self.allocator, u8, &.{ prefix.text, ".", self.ast.strings.get(field) }),
+    };
 }
 
-pub fn joinNameRef(comptime ErrorType: type, self: anytype, name_ref: ast.NameRef) ErrorType![]u8 {
-    var buffer: std.ArrayListUnmanaged(u8) = .empty;
-    defer buffer.deinit(self.allocator);
-    const joined = try joinNameRefInto(ErrorType, self, name_ref, &buffer, &.{});
-    return try self.allocator.dupe(u8, joined);
+/// The name of a node that is a relative identifier of one segment.
+pub fn extractSimpleIdent(self: anytype, index: ast.Index) ?strings.StringTable.Id {
+    return switch (self.ast.node(index).data) {
+        .ident => |name_ref| blk: {
+            if (name_ref.absolute or name_ref.segments.len != 1) break :blk null;
+            break :blk self.ast.name_segments.items[name_ref.segments.start];
+        },
+        else => null,
+    };
 }
 
 pub fn joinNameRefInto(

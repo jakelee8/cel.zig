@@ -4,6 +4,8 @@ const lexer = @import("lexer.zig");
 const span = @import("span.zig");
 const token = @import("token.zig");
 const strings = @import("string_table.zig");
+const InlineList = @import("../util/inline_list.zig").InlineList;
+const repeated = @import("test_source.zig").repeated;
 
 pub const Error = std.mem.Allocator.Error ||
     std.fmt.ParseIntError ||
@@ -22,6 +24,13 @@ pub fn parse(allocator: std.mem.Allocator, source: []const u8) Error!ast.Ast {
     var p = try Parser.init(allocator, source);
     errdefer p.deinit();
 
+    // A node takes at least one token of its own, so one weight per token is
+    // enough. A short expression needs no allocation for them.
+    var small_weights: [128]u32 = undefined;
+    const tokens = p.tokens.items.len;
+    p.weights = if (tokens <= small_weights.len) &small_weights else try allocator.alloc(u32, tokens);
+    defer if (tokens > small_weights.len) allocator.free(p.weights);
+
     const root = try p.parseExpr();
     _ = try p.expectTag(.eof);
     p.ast.root = root;
@@ -32,6 +41,93 @@ pub fn parse(allocator: std.mem.Allocator, source: []const u8) Error!ast.Ast {
 
 pub const max_nesting_depth: u32 = 250;
 
+/// The kinds of node that `stackWeight` tells apart.
+pub const StackKind = enum {
+    leaf,
+    unary,
+    arithmetic,
+    comparison,
+    logical,
+    conditional,
+    list,
+    map,
+    message,
+    call,
+    receiver_call,
+    select,
+    index,
+    // Macros.
+    has,
+    bind,
+    block,
+    all,
+    exists,
+    exists_one,
+    filter,
+    map_macro,
+    map_filter,
+    sort_by,
+    opt_map,
+    opt_flat_map,
+    transform_list,
+    transform_list_filter,
+    transform_map,
+    transform_map_filter,
+    transform_map_entry,
+    transform_map_entry_filter,
+};
+
+/// The largest stack weight of an expression. The weight is the Debug stack,
+/// in bytes, that checking, optimizing, evaluating, estimating, unparsing and
+/// freeing recurse through, so this leaves a quarter of the 8 MiB default
+/// stack of a main thread.
+pub const max_stack_weight: u32 = 6 * 1024 * 1024;
+
+/// The Debug stack, in bytes, that one node of `kind` adds to the recursion
+/// over an expression. `zig build stack-probe` (test/stack_probe.zig) measures
+/// each kind and fails when a number here is too low. Run it again when a
+/// function that recurses over the tree changes.
+pub fn stackWeight(kind: StackKind) u32 {
+    return switch (kind) {
+        // A leaf does not recurse.
+        .leaf => 0,
+        .unary => 5120,
+        .arithmetic => 9216,
+        .comparison => 9216,
+        .logical => 11008,
+        .conditional => 5632,
+        .list => 6400,
+        .map => 8704,
+        .message => 8704,
+        .call => 7936,
+        .receiver_call => 7936,
+        .select => 7424,
+        .index => 7424,
+        .has => 6400,
+        .bind => 9472,
+        .block => 9984,
+        .all => 24320,
+        .exists => 24320,
+        .exists_one => 24320,
+        .filter => 24320,
+        .map_macro => 24832,
+        .map_filter => 25088,
+        .sort_by => 24832,
+        .opt_map => 20992,
+        .opt_flat_map => 20992,
+        .transform_list => 25856,
+        .transform_list_filter => 25856,
+        .transform_map => 27904,
+        .transform_map_filter => 27904,
+        .transform_map_entry => 27392,
+        .transform_map_entry_filter => 27392,
+    };
+}
+
+/// A `&&` or `||` chain with more operands than this is built as a balanced
+/// tree, so that its height and weight grow with the logarithm of its length.
+const max_left_deep_operands = 64;
+
 const Parser = struct {
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -39,6 +135,9 @@ const Parser = struct {
     index: usize = 0,
     depth: u32 = 0,
     ast: ast.Ast,
+    /// The stack weight of each node: the weight of its kind plus the largest
+    /// weight of a child. `parse` owns the memory.
+    weights: []u32 = &.{},
 
     fn init(allocator: std.mem.Allocator, source: []const u8) !Parser {
         var result = Parser{
@@ -56,6 +155,118 @@ const Parser = struct {
     fn deinit(self: *Parser) void {
         self.tokens.deinit(self.allocator);
         self.ast.deinit();
+    }
+
+    /// Adds a node, or rejects an expression too tall for the stack of the
+    /// functions that recurse over it.
+    fn addNode(self: *Parser, node: ast.Node) Error!ast.Index {
+        const weight = stackWeight(self.stackKind(node.data)) + self.childWeight(node.data);
+        if (weight > max_stack_weight) return Error.ExpressionNestingExceeded;
+        const index = try self.ast.addNode(node);
+        self.weights[@intFromEnum(index)] = weight;
+        return index;
+    }
+
+    fn childWeight(self: *const Parser, data: ast.Data) u32 {
+        var max: u32 = 0;
+        switch (data) {
+            .ident, .literal_int, .literal_uint, .literal_double, .literal_string, .literal_bytes, .literal_bool, .literal_null => {},
+            .unary => |unary| max = self.weightOf(unary.expr),
+            .binary => |binary| max = @max(self.weightOf(binary.left), self.weightOf(binary.right)),
+            .conditional => |c| max = @max(self.weightOf(c.condition), self.weightOf(c.then_expr), self.weightOf(c.else_expr)),
+            .list => |range| for (self.ast.list_items.items[range.start..][0..range.len]) |item| {
+                max = @max(max, self.weightOf(item.value));
+            },
+            .map => |range| for (self.ast.map_entries.items[range.start..][0..range.len]) |entry| {
+                max = @max(max, self.weightOf(entry.key), self.weightOf(entry.value));
+            },
+            .message => |msg| for (self.ast.field_inits.items[msg.fields.start..][0..msg.fields.len]) |field| {
+                max = @max(max, self.weightOf(field.value));
+            },
+            .call => |call| max = self.maxWeight(call.args),
+            .receiver_call => |call| max = @max(self.weightOf(call.target), self.maxWeight(call.args)),
+            .select => |select| max = self.weightOf(select.target),
+            .index => |access| max = @max(self.weightOf(access.target), self.weightOf(access.index)),
+        }
+        return max;
+    }
+
+    fn weightOf(self: *const Parser, index: ast.Index) u32 {
+        return self.weights[@intFromEnum(index)];
+    }
+
+    fn maxWeight(self: *const Parser, range: ast.Range) u32 {
+        var max: u32 = 0;
+        for (self.ast.expr_ranges.items[range.start..][0..range.len]) |index| {
+            max = @max(max, self.weightOf(index));
+        }
+        return max;
+    }
+
+    /// A call with the name and argument count of a macro counts as the macro,
+    /// also when the environment holds a function of that name instead.
+    fn stackKind(self: *const Parser, data: ast.Data) StackKind {
+        return switch (data) {
+            .ident, .literal_int, .literal_uint, .literal_double, .literal_string, .literal_bytes, .literal_bool, .literal_null => .leaf,
+            .unary => .unary,
+            .binary => |binary| switch (binary.op) {
+                .logical_or, .logical_and => .logical,
+                .less, .less_equal, .greater, .greater_equal, .equal, .not_equal, .in_set => .comparison,
+                .add, .subtract, .multiply, .divide, .remainder => .arithmetic,
+            },
+            .conditional => .conditional,
+            .list => .list,
+            .map => .map,
+            .message => .message,
+            .select => .select,
+            .index => .index,
+            .call => |call| if (call.args.len == 1 and std.mem.eql(u8, self.ast.strings.get(self.ast.name_segments.items[call.name.segments.start]), "has"))
+                .has
+            else
+                .call,
+            .receiver_call => |call| self.receiverKind(call),
+        };
+    }
+
+    fn receiverKind(self: *const Parser, call: ast.ReceiverCall) StackKind {
+        const name = self.ast.strings.get(call.name);
+        const args = call.args.len;
+        const Macro = struct { name: []const u8, args: u32, kind: StackKind };
+        const macros = [_]Macro{
+            .{ .name = "all", .args = 2, .kind = .all },
+            .{ .name = "all", .args = 3, .kind = .all },
+            .{ .name = "exists", .args = 2, .kind = .exists },
+            .{ .name = "exists", .args = 3, .kind = .exists },
+            .{ .name = "exists_one", .args = 2, .kind = .exists_one },
+            .{ .name = "exists_one", .args = 3, .kind = .exists_one },
+            .{ .name = "existsOne", .args = 2, .kind = .exists_one },
+            .{ .name = "existsOne", .args = 3, .kind = .exists_one },
+            .{ .name = "filter", .args = 2, .kind = .filter },
+            .{ .name = "map", .args = 2, .kind = .map_macro },
+            .{ .name = "map", .args = 3, .kind = .map_filter },
+            .{ .name = "sortBy", .args = 2, .kind = .sort_by },
+            .{ .name = "optMap", .args = 2, .kind = .opt_map },
+            .{ .name = "optFlatMap", .args = 2, .kind = .opt_flat_map },
+            .{ .name = "transformList", .args = 3, .kind = .transform_list },
+            .{ .name = "transformList", .args = 4, .kind = .transform_list_filter },
+            .{ .name = "transformMap", .args = 3, .kind = .transform_map },
+            .{ .name = "transformMap", .args = 4, .kind = .transform_map_filter },
+            .{ .name = "transformMapEntry", .args = 3, .kind = .transform_map_entry },
+            .{ .name = "transformMapEntry", .args = 4, .kind = .transform_map_entry_filter },
+        };
+        for (macros) |macro| {
+            if (macro.args == args and std.mem.eql(u8, macro.name, name)) return macro.kind;
+        }
+        // `cel.bind`, `cel.block`, `cel.index` and `cel.iterVar` are written
+        // as receiver calls.
+        const target = self.ast.node(call.target).data;
+        if (target == .ident and target.ident.segments.len == 1 and
+            std.mem.eql(u8, self.ast.strings.get(self.ast.name_segments.items[target.ident.segments.start]), "cel"))
+        {
+            if (args == 3 and std.mem.eql(u8, name, "bind")) return .bind;
+            if (args == 2 and std.mem.eql(u8, name, "block")) return .block;
+        }
+        return .receiver_call;
     }
 
     fn releaseAst(self: *Parser) ast.Ast {
@@ -112,7 +323,7 @@ const Parser = struct {
         const else_expr = try self.parseExpr();
 
         const where = mergeSpans(self.ast.node(cond).where, self.ast.node(else_expr).where);
-        cond = try self.ast.addNode(.{
+        cond = try self.addNode(.{
             .where = where,
             .data = .{ .conditional = .{
                 .condition = cond,
@@ -124,11 +335,51 @@ const Parser = struct {
     }
 
     fn parseLogicalOr(self: *Parser) Error!ast.Index {
-        return self.parseBinaryChain(parseLogicalAnd, &.{.{ .tag = .logical_or, .op = .logical_or }});
+        return self.parseLogicalChain(parseLogicalAnd, .logical_or, .logical_or);
     }
 
     fn parseLogicalAnd(self: *Parser) Error!ast.Index {
-        return self.parseBinaryChain(parseRelation, &.{.{ .tag = .logical_and, .op = .logical_and }});
+        return self.parseLogicalChain(parseRelation, .logical_and, .logical_and);
+    }
+
+    fn parseLogicalChain(
+        self: *Parser,
+        comptime subexpr_fn: fn (*Parser) Error!ast.Index,
+        tag_: token.Tag,
+        op: ast.BinaryOp,
+    ) Error!ast.Index {
+        const first = try subexpr_fn(self);
+        if (self.current().tag != tag_) return first;
+
+        var operands = InlineList(ast.Index, 8).init(self.allocator);
+        defer operands.deinit();
+        try operands.append(first);
+        while (self.matchTag(tag_)) try operands.append(try subexpr_fn(self));
+
+        const all = operands.items();
+        if (all.len > max_left_deep_operands) return self.balance(op, all);
+        var left = all[0];
+        for (all[1..]) |right| left = try self.addBinary(op, left, right);
+        return left;
+    }
+
+    /// Joins `operands` in source order. `&&` and `||` are associative and
+    /// their errors are commutative, so the result is that of a left-deep tree.
+    fn balance(self: *Parser, op: ast.BinaryOp, operands: []const ast.Index) Error!ast.Index {
+        if (operands.len == 1) return operands[0];
+        const mid = (operands.len + 1) / 2;
+        return self.addBinary(op, try self.balance(op, operands[0..mid]), try self.balance(op, operands[mid..]));
+    }
+
+    fn addBinary(self: *Parser, op: ast.BinaryOp, left: ast.Index, right: ast.Index) Error!ast.Index {
+        return self.addNode(.{
+            .where = mergeSpans(self.ast.node(left).where, self.ast.node(right).where),
+            .data = .{ .binary = .{
+                .op = op,
+                .left = left,
+                .right = right,
+            } },
+        });
     }
 
     fn parseRelation(self: *Parser) Error!ast.Index {
@@ -180,15 +431,7 @@ const Parser = struct {
             }
             const op = matched orelse break;
 
-            const right = try subexpr_fn(self);
-            left = try self.ast.addNode(.{
-                .where = mergeSpans(self.ast.node(left).where, self.ast.node(right).where),
-                .data = .{ .binary = .{
-                    .op = op,
-                    .left = left,
-                    .right = right,
-                } },
-            });
+            left = try self.addBinary(op, left, try subexpr_fn(self));
         }
         return left;
     }
@@ -200,7 +443,7 @@ const Parser = struct {
             defer self.depth -= 1;
             const expr = try self.parseUnary();
             const op_tok = self.previous();
-            return self.ast.addNode(.{
+            return self.addNode(.{
                 .where = mergeSpans(op_tok.where, self.ast.node(expr).where),
                 .data = .{ .unary = .{
                     .op = .logical_not,
@@ -216,13 +459,13 @@ const Parser = struct {
             const tok = self.current();
             if (tok.tag == .int_lit and tok.data == .uint_value and tok.data.uint_value == @as(u64, std.math.maxInt(i64)) + 1) {
                 _ = self.advance();
-                return self.ast.addNode(.{
+                return self.addNode(.{
                     .where = mergeSpans(op_tok.where, tok.where),
                     .data = .{ .literal_int = std.math.minInt(i64) },
                 });
             }
             const expr = try self.parseUnary();
-            return self.ast.addNode(.{
+            return self.addNode(.{
                 .where = mergeSpans(op_tok.where, self.ast.node(expr).where),
                 .data = .{ .unary = .{
                     .op = .negate,
@@ -246,7 +489,7 @@ const Parser = struct {
                         if (optional) return Error.UnexpectedToken;
                         const args = try self.parseArgumentList();
                         const end_tok = self.previous();
-                        expr = try self.ast.addNode(.{
+                        expr = try self.addNode(.{
                             .where = mergeSpans(self.ast.node(expr).where, end_tok.where),
                             .data = .{ .receiver_call = .{
                                 .target = expr,
@@ -256,7 +499,7 @@ const Parser = struct {
                         });
                     } else {
                         const field_tok = self.previous();
-                        expr = try self.ast.addNode(.{
+                        expr = try self.addNode(.{
                             .where = mergeSpans(self.ast.node(expr).where, field_tok.where),
                             .data = .{ .select = .{
                                 .target = expr,
@@ -271,7 +514,7 @@ const Parser = struct {
                     const optional = self.matchTag(.question);
                     const index_expr = try self.parseExpr();
                     const end_tok = try self.expectTag(.r_bracket);
-                    expr = try self.ast.addNode(.{
+                    expr = try self.addNode(.{
                         .where = mergeSpans(self.ast.node(expr).where, end_tok.where),
                         .data = .{ .index = .{
                             .target = expr,
@@ -298,56 +541,56 @@ const Parser = struct {
                     return Error.IntegerOverflow;
                 }
                 _ = self.advance();
-                return self.ast.addNode(.{
+                return self.addNode(.{
                     .where = tok.where,
                     .data = .{ .literal_int = tok.data.int_value },
                 });
             },
             .uint_lit => {
                 _ = self.advance();
-                return self.ast.addNode(.{
+                return self.addNode(.{
                     .where = tok.where,
                     .data = .{ .literal_uint = tok.data.uint_value },
                 });
             },
             .float_lit => {
                 _ = self.advance();
-                return self.ast.addNode(.{
+                return self.addNode(.{
                     .where = tok.where,
                     .data = .{ .literal_double = tok.data.float_value },
                 });
             },
             .string_lit => {
                 _ = self.advance();
-                return self.ast.addNode(.{
+                return self.addNode(.{
                     .where = tok.where,
                     .data = .{ .literal_string = tok.data.string_id },
                 });
             },
             .bytes_lit => {
                 _ = self.advance();
-                return self.ast.addNode(.{
+                return self.addNode(.{
                     .where = tok.where,
                     .data = .{ .literal_bytes = tok.data.string_id },
                 });
             },
             .bool_true => {
                 _ = self.advance();
-                return self.ast.addNode(.{
+                return self.addNode(.{
                     .where = tok.where,
                     .data = .{ .literal_bool = true },
                 });
             },
             .bool_false => {
                 _ = self.advance();
-                return self.ast.addNode(.{
+                return self.addNode(.{
                     .where = tok.where,
                     .data = .{ .literal_bool = false },
                 });
             },
             .null_lit => {
                 _ = self.advance();
-                return self.ast.addNode(.{
+                return self.addNode(.{
                     .where = tok.where,
                     .data = .literal_null,
                 });
@@ -377,7 +620,7 @@ const Parser = struct {
         if (self.matchTag(.l_paren)) {
             const args = try self.parseArgumentList();
             const end_tok = self.previous();
-            return self.ast.addNode(.{
+            return self.addNode(.{
                 .where = mergeSpans(start_tok.where, end_tok.where),
                 .data = .{ .call = .{
                     .name = name_ref,
@@ -387,7 +630,7 @@ const Parser = struct {
         }
 
         const end_span = self.previous().where;
-        return self.ast.addNode(.{
+        return self.addNode(.{
             .where = mergeSpans(start_tok.where, end_span),
             .data = .{ .ident = name_ref },
         });
@@ -428,7 +671,7 @@ const Parser = struct {
 
         const end_tok = self.previous();
         const range = try self.ast.appendListItems(items.items);
-        return self.ast.addNode(.{
+        return self.addNode(.{
             .where = mergeSpans(start_tok.where, end_tok.where),
             .data = .{ .list = range },
         });
@@ -458,7 +701,7 @@ const Parser = struct {
 
         const end_tok = self.previous();
         const range = try self.ast.appendMapEntries(entries.items);
-        return self.ast.addNode(.{
+        return self.addNode(.{
             .where = mergeSpans(start_tok.where, end_tok.where),
             .data = .{ .map = range },
         });
@@ -504,7 +747,7 @@ const Parser = struct {
 
         const end_tok = self.previous();
         const range = try self.ast.appendFieldInits(fields.items);
-        return self.ast.addNode(.{
+        return self.addNode(.{
             .where = mergeSpans(start_tok.where, end_tok.where),
             .data = .{ .message = .{
                 .name = name,
@@ -1049,4 +1292,37 @@ test "parse accepts expressions at exactly max nesting depth" {
     }
     var tree = try parse(std.testing.allocator, expr.items);
     tree.deinit();
+}
+
+test "parse rejects chains that are too tall for the stack" {
+    const chains = [_][2][]const u8{
+        .{ "1", "+1" },
+        .{ "1", "-1" },
+        .{ "1", "*1" },
+        .{ "true", "==true" },
+        .{ "x", ".a" },
+        .{ "x", "[0]" },
+        .{ "x", ".f()" },
+        .{ "x", ".map(a, a)" },
+    };
+    for (chains) |chain| {
+        for ([_]usize{ 10_000, 200_000 }) |terms| {
+            const source = try repeated("", chain[0], chain[1], terms);
+            defer std.testing.allocator.free(source);
+            try std.testing.expectError(Error.ExpressionNestingExceeded, parse(std.testing.allocator, source));
+        }
+    }
+}
+
+test "parse adds the weights of the nodes on the deepest path" {
+    // 200 levels of the lightest nest fit. 200 of the same nest under a chain
+    // that fills most of the limit do not.
+    const nest = try repeated("[", "1", "]", 200);
+    defer std.testing.allocator.free(nest);
+    var accepted = try parse(std.testing.allocator, nest);
+    accepted.deinit();
+
+    const chain = try repeated("", nest, ".f()", (max_stack_weight - 100 * stackWeight(.list)) / stackWeight(.receiver_call));
+    defer std.testing.allocator.free(chain);
+    try std.testing.expectError(Error.ExpressionNestingExceeded, parse(std.testing.allocator, chain));
 }

@@ -1,9 +1,6 @@
 const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const value = @import("../env/value.zig");
-const compile_mod = @import("../compiler/compile.zig");
-const eval_impl = @import("../eval/eval.zig");
-const Activation = @import("../eval/activation.zig").Activation;
 
 pub const urls_library = cel_env.Library{
     .name = "cel.lib.ext.urls",
@@ -44,7 +41,10 @@ fn evalUrl(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Eval
 
 fn evalIsUrl(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1 or args[0] != .string) return value.RuntimeError.TypeMismatch;
-    const parsed = parseUrlText(allocator, args[0].string) catch return .{ .bool = false };
+    const parsed = parseUrlText(allocator, args[0].string) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .bool = false },
+    };
     allocator.free(parsed.raw);
     return .{ .bool = true };
 }
@@ -71,11 +71,10 @@ fn evalUrlGetHost(allocator: std.mem.Allocator, args: []const value.Value) cel_e
 fn evalUrlGetHostname(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     const url = try extractUrl(args);
     if (url.uri.host) |component| {
-        var host = try std.fmt.allocPrint(allocator, "{f}", .{std.fmt.alt(component, .formatRaw)});
+        const host = try std.fmt.allocPrint(allocator, "{f}", .{std.fmt.alt(component, .formatRaw)});
         if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
-            const stripped = try allocator.dupe(u8, host[1 .. host.len - 1]);
-            allocator.free(host);
-            host = stripped;
+            defer allocator.free(host);
+            return value.string(allocator, host[1 .. host.len - 1]);
         }
         return .{ .string = host };
     }
@@ -90,97 +89,134 @@ fn evalUrlGetPort(allocator: std.mem.Allocator, args: []const value.Value) cel_e
 
 fn evalUrlGetEscapedPath(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     const url = try extractUrl(args);
-    if (url.uri.path.isEmpty()) return value.string(allocator, "");
-    const raw_path = try std.fmt.allocPrint(allocator, "{f}", .{std.fmt.alt(url.uri.path, .formatRaw)});
-    defer allocator.free(raw_path);
-    return .{ .string = try std.fmt.allocPrint(allocator, "{f}", .{std.fmt.alt(std.Uri.Component{ .raw = raw_path }, .formatPath)}) };
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    writeEscapedPath(&out.writer, encodedText(url.uri.path)) catch return error.OutOfMemory;
+    return .{ .string = try out.toOwnedSlice() };
+}
+
+/// Writes `path` as the URL spells it: each `%XX` stays, so that `%2F` does not
+/// become a separator. Bytes that a path cannot hold are escaped.
+fn writeEscapedPath(writer: *std.Io.Writer, path: []const u8) std.Io.Writer.Error!void {
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i + 2 < path.len) : (i += 1) {
+        if (path[i] != '%' or !std.ascii.isHex(path[i + 1]) or !std.ascii.isHex(path[i + 2])) continue;
+        try (std.Uri.Component{ .raw = path[start..i] }).formatPath(writer);
+        try writer.writeAll(path[i..][0..3]);
+        start = i + 3;
+        i += 2;
+    }
+    try (std.Uri.Component{ .raw = path[start..] }).formatPath(writer);
+}
+
+/// The text of a component as it stands in the URL. `parseUri` leaves every
+/// component encoded.
+fn encodedText(component: std.Uri.Component) []const u8 {
+    return switch (component) {
+        .raw, .percent_encoded => |text| text,
+    };
 }
 
 fn evalUrlGetQuery(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     const url = try extractUrl(args);
-    var out: std.ArrayListUnmanaged(value.MapEntry) = .empty;
-    errdefer {
-        for (out.items) |*entry| {
-            entry.key.deinit(allocator);
-            entry.value.deinit(allocator);
+    var out: value.Value = .{ .map = .empty };
+    errdefer out.deinit(allocator);
+
+    const query_component = url.uri.query orelse return out;
+
+    // Split the encoded text, then decode each part: an escaped `&` or `=` is
+    // part of a key or a value.
+    var pairs: std.ArrayListUnmanaged(QueryPair) = .empty;
+    defer {
+        for (pairs.items) |pair| {
+            if (pair.key) |key| allocator.free(key);
+            if (pair.text) |text| allocator.free(text);
         }
-        out.deinit(allocator);
+        pairs.deinit(allocator);
     }
-
-    const query_component = url.uri.query orelse return .{ .map = out };
-    const query_text = try std.fmt.allocPrint(allocator, "{f}", .{std.fmt.alt(query_component, .formatRaw)});
-    defer allocator.free(query_text);
-
-    var it = std.mem.splitScalar(u8, query_text, '&');
+    var it = std.mem.splitScalar(u8, encodedText(query_component), '&');
     while (it.next()) |segment| {
         if (segment.len == 0) continue;
         const eq_idx = std.mem.indexOfScalar(u8, segment, '=') orelse segment.len;
-        const key_text = segment[0..eq_idx];
         const raw_value = if (eq_idx < segment.len) segment[eq_idx + 1 ..] else "";
-        const key = try plusToSpace(allocator, key_text);
-        errdefer allocator.free(key);
-        const val_text = try plusToSpace(allocator, raw_value);
-        errdefer allocator.free(val_text);
-
-        var found = false;
-        for (out.items) |*entry| {
-            if (entry.key == .string and std.mem.eql(u8, entry.key.string, key)) {
-                try entry.value.list.append(allocator, .{ .string = val_text });
-                found = true;
-                allocator.free(key);
-                break;
-            }
-        }
-        if (!found) {
-            var list: std.ArrayListUnmanaged(value.Value) = .empty;
-            errdefer {
-                for (list.items) |*item| item.deinit(allocator);
-                list.deinit(allocator);
-            }
-            try list.append(allocator, .{ .string = val_text });
-            try out.append(allocator, .{
-                .key = .{ .string = key },
-                .value = .{ .list = list },
-            });
-        }
+        try pairs.ensureUnusedCapacity(allocator, 1);
+        const pair = pairs.addOneAssumeCapacity();
+        pair.* = .{ .key = null, .text = null };
+        pair.key = try decodeQueryText(allocator, segment[0..eq_idx]);
+        pair.text = try decodeQueryText(allocator, raw_value);
     }
 
-    return .{ .map = out };
+    const group = try value.firstOfEachKey(QueryPair, allocator, pairs.items, QueryPair.keyText);
+    defer allocator.free(group);
+
+    // In the order of the pairs, so the first pair of a key comes before the
+    // others. Its `group` then holds the place of the key in `out`.
+    for (pairs.items, 0..) |*pair, i| {
+        const entry = if (group[i] == i) first: {
+            try out.map.ensureUnusedCapacity(allocator, 1);
+            group[i] = @intCast(out.map.items.len);
+            out.map.appendAssumeCapacity(.{ .key = .{ .string = pair.key.? }, .value = .{ .list = .empty } });
+            pair.key = null;
+            break :first group[i];
+        } else group[group[i]];
+        try out.map.items[entry].value.list.append(allocator, .{ .string = pair.text.? });
+        pair.text = null;
+    }
+
+    return out;
 }
+
+/// One `key=value` of a query, decoded. A part that moved to the result is
+/// null.
+const QueryPair = struct {
+    key: ?[]u8,
+    text: ?[]u8,
+
+    fn keyText(self: QueryPair) []const u8 {
+        return self.key.?;
+    }
+};
 
 pub fn parseUrlText(allocator: std.mem.Allocator, text: []const u8) cel_env.EvalError!UrlValue {
     if (text.len == 0) return value.RuntimeError.TypeMismatch;
     const raw = try allocator.dupe(u8, text);
     errdefer allocator.free(raw);
+    return .{ .raw = raw, .uri = try parseUri(raw) };
+}
+
+/// The result borrows `raw`.
+fn parseUri(raw: []const u8) value.RuntimeError!std.Uri {
     if (std.mem.startsWith(u8, raw, "/") and !std.mem.startsWith(u8, raw, "//")) {
         var path_end = raw.len;
         var fragment: ?std.Uri.Component = null;
         if (std.mem.indexOfScalar(u8, raw, '#')) |fragment_idx| {
-            fragment = .{ .raw = raw[fragment_idx + 1 ..] };
+            fragment = .{ .percent_encoded = raw[fragment_idx + 1 ..] };
             path_end = fragment_idx;
         }
 
         var query: ?std.Uri.Component = null;
         if (std.mem.indexOfScalar(u8, raw[0..path_end], '?')) |query_idx| {
-            query = .{ .raw = raw[query_idx + 1 .. path_end] };
+            query = .{ .percent_encoded = raw[query_idx + 1 .. path_end] };
             path_end = query_idx;
         }
 
-        return .{ .raw = raw, .uri = .{
+        return .{
             .scheme = "",
-            .path = .{ .raw = raw[0..path_end] },
+            .path = .{ .percent_encoded = raw[0..path_end] },
             .query = query,
             .fragment = fragment,
-        } };
+        };
     }
     const uri = std.Uri.parse(raw) catch return value.RuntimeError.TypeMismatch;
-    if (uri.scheme.len == 0) {
-        if (!std.mem.startsWith(u8, raw, "/") or std.mem.startsWith(u8, raw, "//")) return value.RuntimeError.TypeMismatch;
-    }
-    return .{ .raw = raw, .uri = uri };
+    // A path without a scheme took the branch above.
+    if (uri.scheme.len == 0) return value.RuntimeError.TypeMismatch;
+    return uri;
 }
 
+/// Takes ownership of `url.raw`, also when it fails.
 fn wrapUrl(allocator: std.mem.Allocator, url: UrlValue) std.mem.Allocator.Error!value.Value {
+    errdefer allocator.free(url.raw);
     const ptr = try allocator.create(UrlValue);
     ptr.* = url;
     return value.hostValue(ptr, &url_vtable);
@@ -195,7 +231,9 @@ fn cloneUrlValue(allocator: std.mem.Allocator, ptr: *const anyopaque) std.mem.Al
     const typed: *const UrlValue = @ptrCast(@alignCast(ptr));
     const out = try allocator.create(UrlValue);
     errdefer allocator.destroy(out);
-    out.* = parseUrlText(allocator, typed.raw) catch unreachable;
+    const raw = try allocator.dupe(u8, typed.raw);
+    // `raw` is a copy of a URL that parsed.
+    out.* = .{ .raw = raw, .uri = parseUri(raw) catch unreachable };
     return out;
 }
 
@@ -211,37 +249,25 @@ fn eqlUrlValue(lhs: *const anyopaque, rhs: *const anyopaque) bool {
     return std.mem.eql(u8, left.raw, right.raw);
 }
 
-fn plusToSpace(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+/// Decodes a query key or value: `+` is a space, and `%XX` is a byte.
+fn decodeQueryText(allocator: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]u8 {
     const out = try allocator.dupe(u8, text);
-    for (out) |*ch| {
-        if (ch.* == '+') ch.* = ' ';
-    }
-    return out;
+    errdefer allocator.free(out);
+    std.mem.replaceScalar(u8, out, '+', ' ');
+    const decoded = std.Uri.percentDecodeInPlace(out);
+    std.mem.copyForwards(u8, out, decoded);
+    return allocator.realloc(out, decoded.len);
 }
 
 test "urls library exposes parsed components" {
-    var environment = try cel_env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(urls_library);
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_][]const u8{
+    try expectAllTrue(urls_library, &.{
         "isURL('https://example.com/path?k=a&k=b')",
         "url('https://[::1]:80/path?k=a&k=b').getHost() == '[::1]:80'",
         "url('https://[::1]:80/path?k=a&k=b').getHostname() == '::1'",
         "url('https://[::1]:80/path?k=a&k=b').getPort() == '80'",
         "url('https://example.com/path with spaces/').getEscapedPath() == '/path%20with%20spaces/'",
         "url('https://example.com/path?k=a&k=b').getQuery()['k'] == ['a', 'b']",
-    };
-    for (cases) |expr| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expect(result.bool);
-    }
+    });
 }
 
 test "url parsing accepts absolute paths and rejects protocol-relative text" {
@@ -288,3 +314,34 @@ test "url helpers decode queries and expose empty hosts" {
     try std.testing.expect(saw_empty);
     try std.testing.expect(saw_k);
 }
+
+test "url-decode-before-split: escaped separators stay inside their part" {
+    try expectAllTrue(urls_library, &.{
+        "url('https://h/?x=1%26approved=true').getQuery() == {'x': ['1&approved=true']}",
+        "url('/p?x=1%26approved=true').getQuery() == {'x': ['1&approved=true']}",
+        "url('/p?role=%61dmin&a%3Db=c').getQuery() == {'role': ['admin'], 'a=b': ['c']}",
+        "url('https://h/?q=a+b%2Bc&q=%zz').getQuery() == {'q': ['a b+c', '%zz']}",
+        "url('https://h/a%2Fb/c d/%zz').getEscapedPath() == '/a%2Fb/c%20d/%25zz'",
+        "url('/a%2Fb/c d/%zz?x=1#f').getEscapedPath() == '/a%2Fb/c%20d/%25zz'",
+    });
+}
+
+test "allocation-failure-double-free: url values report OutOfMemory" {
+    var text = "https://[::1]:80/a%2Fb c?k=a&k=b&other=%61".*;
+    const args: []const value.Value = &.{.{ .string = &text }};
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ evalUrl, args });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ evalIsUrl, args });
+
+    var source = try evalUrl(std.testing.allocator, args);
+    defer source.deinit(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneAndFree, .{source});
+    for ([_]*const fn (std.mem.Allocator, []const value.Value) cel_env.EvalError!value.Value{
+        evalUrlGetHostname, evalUrlGetEscapedPath, evalUrlGetQuery,
+    }) |getter| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ getter, @as([]const value.Value, &.{source}) });
+    }
+}
+
+const expectAllTrue = @import("../util/eval_check.zig").expectAllTrue;
+const callAndFree = @import("../util/alloc_check.zig").callAndFree;
+const cloneAndFree = @import("../util/alloc_check.zig").cloneAndFree;

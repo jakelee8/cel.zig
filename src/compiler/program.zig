@@ -69,12 +69,30 @@ pub const Program = struct {
     call_resolution: std.ArrayListUnmanaged(CallResolution) = .empty,
     operator_resolution: std.ArrayListUnmanaged(?env.ResolutionRef) = .empty,
     result_type: types.TypeRef,
+    /// The static type of each node, read through `nodeType`. A rewrite of a
+    /// node moves or keeps it with the node.
+    node_types: []types.TypeRef = &.{},
+    /// Holds the node types that the compile derived and `env` does not have.
+    type_overlay: ?types.TypeProvider = null,
     /// Precompiled data for dynamic function calls, indexed by AST node.
     /// Populated by the precompileArguments optimizer pass. null means no
     /// precompiled data for that node.
     prepared: std.ArrayListUnmanaged(?env.PreparedContext) = .empty,
 
+    /// The static type of the node at `index`, `dyn` where the compile knows
+    /// none. It may only exist for this program: read it with `typeSpec`, not
+    /// with `env.types`.
+    pub fn nodeType(self: *const Program, index: ast.Index) types.TypeRef {
+        return self.node_types[@intFromEnum(index)];
+    }
+
+    pub fn typeSpec(self: *const Program, ref: types.TypeRef) types.TypeSpec {
+        return if (self.type_overlay) |*overlay| overlay.spec(ref) else self.env.types.spec(ref);
+    }
+
     pub fn deinit(self: *Program) void {
+        self.analysis_allocator.free(self.node_types);
+        if (self.type_overlay) |*overlay| overlay.deinit();
         for (self.prepared.items) |maybe| {
             if (maybe) |ctx| ctx.destroy(self.analysis_allocator, ctx.ptr);
         }
@@ -140,21 +158,21 @@ pub const Program = struct {
             defer activation.deinit();
             inline for (struct_info.field_names, struct_info.field_types) |name, FType| {
                 const val = @field(context, name);
-                try putFieldValue(&activation, allocator, name, FType, val);
+                try self.putFieldValue(&activation, name, FType, val);
             }
             return eval_mod.evalWithOptions(allocator, self, &activation, options);
         }
     }
 
     fn putFieldValue(
+        self: *const Program,
         activation: *activation_mod.Activation,
-        allocator: std.mem.Allocator,
         name: []const u8,
         comptime T: type,
         val: T,
     ) !void {
         switch (@typeInfo(T)) {
-            .int, .comptime_int => try activation.put(name, .{ .int = @intCast(val) }),
+            .int, .comptime_int => try activation.put(name, try self.integerValue(name, val)),
             .float, .comptime_float => try activation.put(name, .{ .double = @floatCast(val) }),
             .bool => try activation.put(name, .{ .bool = val }),
             .pointer => |ptr_info| {
@@ -171,16 +189,35 @@ pub const Program = struct {
                     @compileError("unsupported field type for CEL context: " ++ @typeName(T));
                 }
             },
-            .@"enum" => try activation.put(name, .{ .int = @intFromEnum(val) }),
+            .@"enum" => try activation.put(name, try self.integerValue(name, @intFromEnum(val))),
             .optional => {
                 if (val) |v| {
-                    try putFieldValue(activation, allocator, name, @TypeOf(v), v);
+                    try self.putFieldValue(activation, name, @TypeOf(v), v);
                 } else {
                     try activation.put(name, .null);
                 }
             },
             else => @compileError("unsupported field type for CEL context: " ++ @typeName(T)),
         }
+    }
+
+    /// An unsigned host integer is a `uint` when the variable is declared as
+    /// one, and an `int` otherwise. A value that does not fit is an error.
+    fn integerValue(self: *const Program, name: []const u8, val: anytype) value.RuntimeError!value.Value {
+        const info = @typeInfo(@TypeOf(val));
+        if (info == .int and info.int.signedness == .unsigned and self.declaresUint(name)) {
+            return .{ .uint = std.math.cast(u64, val) orelse return value.RuntimeError.Overflow };
+        }
+        return .{ .int = std.math.cast(i64, val) orelse return value.RuntimeError.Overflow };
+    }
+
+    fn declaresUint(self: *const Program, name: []const u8) bool {
+        const declared = self.env.lookupVar(name) orelse return false;
+        const uint_type = self.env.types.builtins.uint_type;
+        return switch (self.env.types.spec(declared)) {
+            .wrapper => |inner| inner == uint_type,
+            else => declared == uint_type,
+        };
     }
 };
 
@@ -300,4 +337,28 @@ test "Program.deinit does not leak on empty program" {
     };
     prog.deinit();
     // If we reach here without a leak, the test passes (testing.allocator checks leaks).
+}
+
+test "struct-context-unsigned-cast: unsigned fields follow the declared type" {
+    const compile_mod = @import("compile.zig");
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    const t = environment.types.builtins;
+    try environment.addVarTyped("u", t.uint_type);
+    try environment.addVarTyped("w", try environment.types.wrapperOf(t.uint_type));
+    try environment.addVarTyped("i", t.int_type);
+    try environment.addVarTyped("d", t.dyn_type);
+
+    var unsigned = try compile_mod.compile(std.testing.allocator, &environment, "u + 1u > 9223372036854775807u && w + 0u == u");
+    defer unsigned.deinit();
+    const large: u64 = 1 << 63;
+    const matched = try unsigned.evaluate(std.testing.allocator, .{ .u = large, .w = @as(?u64, large) }, .{});
+    try std.testing.expect(matched.bool);
+
+    var signed = try compile_mod.compile(std.testing.allocator, &environment, "i < 10 && d < 10");
+    defer signed.deinit();
+    const small = try signed.evaluate(std.testing.allocator, .{ .i = @as(u64, 5), .d = @as(u32, 5) }, .{});
+    try std.testing.expect(small.bool);
+    try std.testing.expectError(error.Overflow, signed.evaluate(std.testing.allocator, .{ .i = large, .d = @as(u64, 1) }, .{}));
+    try std.testing.expectError(error.Overflow, signed.evaluate(std.testing.allocator, .{ .i = @as(u64, 1), .d = large }, .{}));
 }

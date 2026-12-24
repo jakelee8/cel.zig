@@ -5,6 +5,8 @@ const compiler_program = @import("../compiler/program.zig");
 const checker = @import("../checker/check.zig");
 const env = @import("../env/env.zig");
 const eval = @import("eval.zig");
+const static_bool = @import("../compiler/static_bool.zig");
+const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
 
 pub const PartialEvaluation = struct {
@@ -25,7 +27,11 @@ pub fn residualize(
     program: *const compiler_program.Program,
     state: *const eval.EvalState,
 ) ![]u8 {
+    var bindings = try static_bool.Bindings.init(allocator, program, false);
+    defer bindings.deinit(allocator);
     var ctx = ResidualCtx{
+        .program = program,
+        .bindings = &bindings,
         .state = state,
     };
     var writer = unparse_mod.Writer{
@@ -33,17 +39,31 @@ pub fn residualize(
         .tree = &program.ast,
         .override = overrideNode,
         .override_ctx = @ptrCast(&ctx),
+        .absolute_names = program.env.container != null and program.env.container.?.len != 0,
     };
+    errdefer writer.buffer.deinit(allocator);
     try writer.writeNode(program.ast.root.?, 0, .none);
     return writer.buffer.toOwnedSlice(allocator);
 }
 
+/// Evaluates what the activation knows and writes the rest as an expression.
 pub fn partialEvaluate(
     allocator: std.mem.Allocator,
     program: *const compiler_program.Program,
     activation: *const eval.Activation,
 ) env.EvalError!PartialEvaluation {
-    var tracked = try eval.evalTracked(allocator, program, activation);
+    return partialEvaluateWithOptions(allocator, program, activation, .{});
+}
+
+/// `partialEvaluate` within the limits of `options`, which apply to the
+/// evaluation: the residual is linear in the program and the captured values.
+pub fn partialEvaluateWithOptions(
+    allocator: std.mem.Allocator,
+    program: *const compiler_program.Program,
+    activation: *const eval.Activation,
+    options: eval.EvalOptions,
+) env.EvalError!PartialEvaluation {
+    var tracked = try eval.evalTrackedWithOptions(allocator, program, activation, options);
     errdefer tracked.deinit();
 
     return .{
@@ -54,58 +74,106 @@ pub fn partialEvaluate(
 }
 
 const ResidualCtx = struct {
+    program: *const compiler_program.Program,
+    bindings: *const static_bool.Bindings,
     state: *const eval.EvalState,
 };
 
-fn overrideNode(ctx_ptr: *anyopaque, writer: *unparse_mod.Writer, index: ast.Index) std.mem.Allocator.Error!bool {
+/// Writes `known` as text whose static type is exactly `ty`, the type of the
+/// node that it replaces, so that the text compiles and the checker resolves
+/// every function around it as it did. False, and nothing written, when there
+/// is no such text: an empty list or map, a wrapper, or a value that the type
+/// of its node does not describe.
+fn writeTyped(
+    ctx: *const ResidualCtx,
+    writer: *unparse_mod.Writer,
+    ty: types.TypeRef,
+    known: value.Value,
+    parent_prec: u8,
+    pos: unparse_mod.Position,
+) std.mem.Allocator.Error!bool {
+    const checkpoint = writer.buffer.items.len;
+    const spec = ctx.program.typeSpec(ty);
+    const written = switch (spec) {
+        .dyn => blk: {
+            try writer.appendName("dyn(");
+            if (!try writer.appendValueLiteral(known)) break :blk false;
+            try writer.buffer.append(writer.allocator, ')');
+            break :blk true;
+        },
+        .list => |element| blk: {
+            if (known != .list or known.list.items.len == 0) break :blk false;
+            try writer.buffer.append(writer.allocator, '[');
+            for (known.list.items, 0..) |item, i| {
+                if (i != 0) try writer.buffer.appendSlice(writer.allocator, ", ");
+                if (!try writeTyped(ctx, writer, element, item, 0, .none)) break :blk false;
+            }
+            try writer.buffer.append(writer.allocator, ']');
+            break :blk true;
+        },
+        .map => |map| blk: {
+            if (known != .map or known.map.items.len == 0) break :blk false;
+            try writer.buffer.append(writer.allocator, '{');
+            for (known.map.items, 0..) |entry, i| {
+                if (i != 0) try writer.buffer.appendSlice(writer.allocator, ", ");
+                if (!try writeTyped(ctx, writer, map.key, entry.key, 0, .none)) break :blk false;
+                try writer.buffer.appendSlice(writer.allocator, ": ");
+                if (!try writeTyped(ctx, writer, map.value, entry.value, 0, .none)) break :blk false;
+            }
+            try writer.buffer.append(writer.allocator, '}');
+            break :blk true;
+        },
+        .abstract => |abstract| blk: {
+            if (abstract.params.len != 1 or !std.mem.eql(u8, abstract.name, "optional_type")) break :blk false;
+            if (known != .optional) break :blk false;
+            const inner = known.optional.value orelse break :blk false;
+            try writer.appendName("optional.of(");
+            if (!try writeTyped(ctx, writer, abstract.params[0], inner.*, 0, .none)) break :blk false;
+            try writer.buffer.append(writer.allocator, ')');
+            break :blk true;
+        },
+        // A type is written as a name, which cannot be a target.
+        else => !(pos == .target and known == .type_name) and static_bool.literalHasType(spec, known) and
+            try writer.appendValueOperand(known, parent_prec, pos),
+    };
+    if (!written) writer.buffer.items.len = checkpoint;
+    return written;
+}
+
+fn overrideNode(
+    ctx_ptr: *anyopaque,
+    writer: *unparse_mod.Writer,
+    index: ast.Index,
+    parent_prec: u8,
+    pos: unparse_mod.Position,
+) std.mem.Allocator.Error!bool {
     const ctx: *ResidualCtx = @ptrCast(@alignCast(ctx_ptr));
 
-    // If we have a known value for this node, emit it as a literal.
+    const node = writer.tree.node(index);
+
+    // If we have a known value for this node, emit it as a literal. A list or
+    // map that the source constructs stays, with its elements substituted.
     if (ctx.state.get(index)) |known| {
-        if (try writer.appendValueLiteral(known.*)) return true;
+        if (node.data != .list and node.data != .map and
+            try writeTyped(ctx, writer, ctx.program.nodeType(index), known.*, parent_prec, pos)) return true;
     }
 
     // Try simplification rewrites.
-    const node = writer.tree.node(index);
     switch (node.data) {
         .binary => |binary| switch (binary.op) {
-            .logical_or => {
-                if (knownBool(ctx.state, binary.left)) |known| {
-                    if (known) {
-                        try writer.buffer.appendSlice(writer.allocator, "true");
-                        return true;
-                    }
-                    try writer.writeNode(binary.right, 0, .none);
-                    return true;
-                }
-                if (knownBool(ctx.state, binary.right)) |known| {
-                    if (known) {
-                        try writer.buffer.appendSlice(writer.allocator, "true");
-                        return true;
-                    }
-                    try writer.writeNode(binary.left, 0, .none);
+            .logical_or, .logical_and => {
+                // The bool that gives the result on its own.
+                const deciding = binary.op == .logical_or;
+                for ([_][2]ast.Index{ .{ binary.left, binary.right }, .{ binary.right, binary.left } }) |side| {
+                    const known = knownBool(ctx.state, side[0]) orelse continue;
+                    if (known != deciding) return writeAlone(ctx, writer, side[1], parent_prec, pos);
+                    try writer.buffer.appendSlice(writer.allocator, if (deciding) "true" else "false");
                     return true;
                 }
             },
-            .logical_and => {
-                if (knownBool(ctx.state, binary.left)) |known| {
-                    if (!known) {
-                        try writer.buffer.appendSlice(writer.allocator, "false");
-                        return true;
-                    }
-                    try writer.writeNode(binary.right, 0, .none);
-                    return true;
-                }
-                if (knownBool(ctx.state, binary.right)) |known| {
-                    if (!known) {
-                        try writer.buffer.appendSlice(writer.allocator, "false");
-                        return true;
-                    }
-                    try writer.writeNode(binary.left, 0, .none);
-                    return true;
-                }
-            },
-            .in_set => if (knownEmptyList(ctx.state, binary.right)) {
+            .in_set => if (ctx.program.operator_resolution.items[@intFromEnum(index)] == null and knownEmptyList(ctx.state, binary.right) and
+                try static_bool.cannotFail(writer.allocator, ctx.program, ctx.bindings, binary.left))
+            {
                 try writer.buffer.appendSlice(writer.allocator, "false");
                 return true;
             },
@@ -113,13 +181,39 @@ fn overrideNode(ctx_ptr: *anyopaque, writer: *unparse_mod.Writer, index: ast.Ind
         },
         .conditional => |conditional| {
             if (knownBool(ctx.state, conditional.condition)) |known| {
-                try writer.writeNode(if (known) conditional.then_expr else conditional.else_expr, 0, .none);
+                const branch = if (known) conditional.then_expr else conditional.else_expr;
+                if (pos == .target and static_bool.isName(writer.tree, branch)) return false;
+                // The branch stands for the conditional only with its type.
+                const ty = ctx.program.nodeType(index);
+                if (ctx.program.nodeType(branch) == ty) {
+                    try writer.writeNode(branch, parent_prec, pos);
+                } else if (ctx.program.typeSpec(ty) == .dyn) {
+                    try writer.appendName("dyn(");
+                    try writer.writeNode(branch, 0, .none);
+                    try writer.buffer.append(writer.allocator, ')');
+                } else return false;
                 return true;
             }
         },
         else => {},
     }
     return false;
+}
+
+/// Writes the other operand of `&&` or `||` in place of the operator, which
+/// drops the operator's bool check. False, and nothing written, when the
+/// operand could then give a value that is not a bool.
+fn writeAlone(
+    ctx: *const ResidualCtx,
+    writer: *unparse_mod.Writer,
+    operand: ast.Index,
+    parent_prec: u8,
+    pos: unparse_mod.Position,
+) std.mem.Allocator.Error!bool {
+    if (pos == .target and static_bool.isName(writer.tree, operand)) return false;
+    if (!try static_bool.isStaticBool(writer.allocator, ctx.program, ctx.bindings, operand)) return false;
+    try writer.writeNode(operand, parent_prec, pos);
+    return true;
 }
 
 fn knownBool(state: *const eval.EvalState, index: ast.Index) ?bool {
@@ -1056,5 +1150,889 @@ test "partialEvaluate unknown vs known result state" {
         try std.testing.expect(partial_eval.value == .bool);
         try std.testing.expectEqual(true, partial_eval.value.bool);
         try std.testing.expectEqualStrings("true", partial_eval.residual);
+    }
+}
+
+/// One value of each variable of the equivalence cases.
+const Assignment = struct {
+    p: bool,
+    q: bool,
+    r: []const u8,
+    n: i64,
+    y: value.Value,
+
+    const variables = [_][]const u8{ "p", "q", "r", "n", "y" };
+
+    fn all() [32]Assignment {
+        var out: [32]Assignment = undefined;
+        for (&out, 0..) |*assignment, i| assignment.* = .{
+            .p = i & 1 != 0,
+            .q = i & 2 != 0,
+            .r = if (i & 4 != 0) "a" else "b",
+            .n = if (i & 8 != 0) 3 else -3,
+            .y = if (i & 16 != 0) .{ .bool = true } else .{ .string = @constCast("no") },
+        };
+        return out;
+    }
+
+    /// Binds each variable whose bit is not in `unknown`, and marks the rest
+    /// unknown.
+    fn bind(self: Assignment, activation: *eval.Activation, unknown: usize) !void {
+        const values = [_]value.Value{
+            .{ .bool = self.p },
+            .{ .bool = self.q },
+            .{ .string = @constCast(self.r) },
+            .{ .int = self.n },
+            self.y,
+        };
+        for (variables, values, 0..) |name, val, i| {
+            if (unknown & (@as(usize, 1) << @intCast(i)) == 0) {
+                try activation.put(name, val);
+            } else {
+                try activation.addUnknownVariable(name);
+            }
+        }
+    }
+};
+
+const equivalence_cases = [_][]const u8{
+    "p && q || !p",
+    "(p || q) && r == 'a'",
+    "!(p && (q || r == 'a'))",
+    "p && (q || r == 'a') && n > 0",
+    "true && y",
+    "y || false",
+    "p && y",
+    "!y || p",
+    "(p ? y : q) && true",
+    "p ? q : r == 'b'",
+    "(p ? q : true) && (q ? false : p)",
+    "p ? (q ? r : 'c') : 'd'",
+    "n - (p ? n - 1 : 0)",
+    "-(p ? n : 0 - 4)",
+    "(p ? 0 - 5 : n).abs() + (0 - 5).plus(n)",
+    "!['a', 'b'].exists(e, e == 'b' && r == 'a')",
+    "['a', 'b'].all(e, e != r || p)",
+    "['a', 'b'].map(e, e + r)",
+    "['a', 'b'].filter(e, p && e == r || q)",
+    "[1, 2].exists(i, [1, 2].all(j, i != j || p && j == 2))",
+    "['x', r].exists_one(e, e == 'a')",
+    "[p, q].all(e, e || r == 'a')",
+    "cel.bind(v, r == 'a', v && p || !v)",
+    "cel.bind(v, ['a', 'b'], v.exists(e, e == r && q))",
+    "optional.of(n).optMap(v, v - (0 - n)).value() > 0 || p",
+    "p || 1 / (n - n) > 0",
+    "[r, 'é\\n'].exists(e, e == 'é\\n') && q",
+    // `users` holds no 'b', so these fail for half of the assignments.
+    "!(users[r] in [])",
+    "!(users[r] in [true].filter(e, false))",
+    "cel.bind(v, users[r], q)",
+    "cel.bind(v, users[r], q) && p",
+    "cel.block([users[r]], q)",
+    "cel.block([users[r], cel.index(0)], n > 0)",
+    "r.startsWith(string([0 - 2, 0].filter(e, p)[0 + n]))",
+    "p || y == 'no'",
+    "p || y + 'x' == r",
+    "[n, n].filter(e, p)[0 - 2] in [n]",
+    "[[n].filter(e, p), [n]][0].size() == 0 && q",
+    "{r: n}.filter(k, p).size() == 0 || [q].filter(e, e)[n]",
+    "cel.bind(dyn, 1, y == 'no' || p)",
+    "cel.bind(k, n, k + 1) > 0 || p",
+    "cel.block([n], cel.index(0) + 1) > 0 || p",
+    "size([r, r]) + size(r) + int('1') > n && q",
+};
+
+fn equivalenceEnvironment() !env.Env {
+    const Receivers = struct {
+        fn abs(_: std.mem.Allocator, args: []const value.Value) env.EvalError!value.Value {
+            return .{ .int = @intCast(@abs(args[0].int)) };
+        }
+        fn plus(_: std.mem.Allocator, args: []const value.Value) env.EvalError!value.Value {
+            return .{ .int = args[0].int + args[1].int };
+        }
+    };
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    errdefer environment.deinit();
+    const b = environment.types.builtins;
+    try environment.addVarTyped("p", b.bool_type);
+    try environment.addVarTyped("q", b.bool_type);
+    try environment.addVarTyped("r", b.string_type);
+    try environment.addVarTyped("n", b.int_type);
+    try environment.addVarTyped("y", b.dyn_type);
+    var users = [_]value.MapEntry{.{ .key = .{ .string = @constCast("a") }, .value = .{ .bool = true } }};
+    try environment.addConst(
+        "users",
+        try environment.types.mapOf(b.string_type, b.bool_type),
+        try (value.Value{ .map = .fromOwnedSlice(&users) }).clone(std.testing.allocator),
+    );
+    _ = try environment.addFunction("abs", true, &.{b.int_type}, b.int_type, Receivers.abs);
+    _ = try environment.addFunction("plus", true, &.{ b.int_type, b.int_type }, b.int_type, Receivers.plus);
+    return environment;
+}
+
+/// The result of an evaluation, or the error that it gave.
+const Outcome = union(enum) {
+    value: value.Value,
+    err: env.EvalError,
+
+    fn of(program: *const compiler_program.Program, activation: *const eval.Activation) Outcome {
+        if (eval.eval(std.testing.allocator, program, activation)) |result| {
+            return .{ .value = result };
+        } else |err| return .{ .err = err };
+    }
+
+    fn deinit(self: *Outcome) void {
+        if (self.* == .value) self.value.deinit(std.testing.allocator);
+    }
+
+    fn expectEqual(expected: Outcome, actual: Outcome) !void {
+        switch (expected) {
+            .err => |err| try std.testing.expectEqual(Outcome{ .err = err }, actual),
+            .value => |val| {
+                try std.testing.expect(actual == .value);
+                try std.testing.expect(val.eql(actual.value));
+            },
+        }
+    }
+};
+
+/// Evaluates `program` as `expected` under every assignment.
+fn expectEquivalent(expected: *const compiler_program.Program, program: *const compiler_program.Program) !void {
+    for (Assignment.all()) |assignment| {
+        var activation = eval.Activation.init(std.testing.allocator);
+        defer activation.deinit();
+        try assignment.bind(&activation, 0);
+        var want = Outcome.of(expected, &activation);
+        defer want.deinit();
+        var got = Outcome.of(program, &activation);
+        defer got.deinit();
+        try want.expectEqual(got);
+    }
+}
+
+test "a residual decides as the original under every assignment of the unknowns" {
+    const allocator = std.testing.allocator;
+    var environment = try equivalenceEnvironment();
+    defer environment.deinit();
+
+    for (equivalence_cases) |expr| {
+        errdefer std.debug.print("expression: {s}\n", .{expr});
+        var program = try checker.compile(allocator, &environment, expr);
+        defer program.deinit();
+        for (Assignment.all()) |assignment| {
+            for (1..1 << Assignment.variables.len) |unknown| {
+                errdefer std.debug.print("expression: {s}, unknown mask: {d}, {any}\n", .{ expr, unknown, assignment });
+                var full = eval.Activation.init(allocator);
+                defer full.deinit();
+                try assignment.bind(&full, 0);
+                var want = Outcome.of(&program, &full);
+                defer want.deinit();
+
+                var partly = eval.Activation.init(allocator);
+                defer partly.deinit();
+                try assignment.bind(&partly, unknown);
+                try expectResidualDecides(&environment, &program, &partly, &full, want);
+            }
+        }
+    }
+}
+
+test "residuals of select and index chains decide as the original" {
+    const allocator = std.testing.allocator;
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    const map = try environment.types.mapOf(b.string_type, b.dyn_type);
+    try environment.addVarTyped("a", map);
+    try environment.addVarTyped("a.b", map);
+    try environment.addVarTyped("m", map);
+    try environment.addVarTyped("l", try environment.types.listOf(b.dyn_type));
+    try environment.addVarTyped("i", b.string_type);
+    try environment.addVarTyped("n", b.int_type);
+
+    // `{'a': {'a': 1}, 'b': [1], 'c': 'a'}` and values that hold it.
+    var one = [_]value.Value{.{ .int = 1 }};
+    var inner = [_]value.MapEntry{.{ .key = .{ .string = @constCast("a") }, .value = .{ .int = 1 } }};
+    var entries = [_]value.MapEntry{
+        .{ .key = .{ .string = @constCast("a") }, .value = .{ .map = .fromOwnedSlice(&inner) } },
+        .{ .key = .{ .string = @constCast("b") }, .value = .{ .list = .fromOwnedSlice(&one) } },
+        .{ .key = .{ .string = @constCast("c") }, .value = .{ .string = @constCast("a") } },
+    };
+    const nested: value.Value = .{ .map = .fromOwnedSlice(&entries) };
+    var items = [_]value.Value{ nested, .{ .string = @constCast("a") } };
+    const variables = [_]struct { []const u8, value.Value }{
+        .{ "a", nested },
+        .{ "a.b", nested },
+        .{ "m", nested },
+        .{ "l", .{ .list = .fromOwnedSlice(&items) } },
+        .{ "i", .{ .string = @constCast("a") } },
+        .{ "n", .{ .int = 0 } },
+    };
+
+    const roots = [_][]const u8{ "a", "m", "l", "a.b", "{'a': m}", "[m, a]", "optional.of(m)", "optional.none()", "dyn(m)", "(n == 0 ? a : m)" };
+    const links = [_][]const u8{
+        ".a",     ".b",    ".c",            ".?a",       ".?z",  "['a']", "['b']",    "[?'a']",     "[?'z']", "[0]",
+        "[n]",    "[i]",   "[?i]",          "[1/0]",     "[m]",  "[l]",   "[m['c']]", "[a[i]]",     "[l[0]]", "[string(1/0)]",
+        "[a.b.c]", "[m.c]",
+    };
+    var prng = std.Random.DefaultPrng.init(0);
+    const random = prng.random();
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(allocator);
+    var checked: usize = 0;
+    for (0..600) |_| {
+        source.clearRetainingCapacity();
+        const has = random.uintLessThan(u8, 4) == 0;
+        if (has) try source.appendSlice(allocator, "has(");
+        try source.appendSlice(allocator, roots[random.uintLessThan(usize, roots.len)]);
+        for (0..random.intRangeAtMost(usize, 1, 3)) |_| {
+            try source.appendSlice(allocator, links[random.uintLessThan(usize, links.len)]);
+        }
+        if (has) try source.appendSlice(allocator, ")");
+        errdefer std.debug.print("expression: {s}\n", .{source.items});
+        // The checker rejects a part of the generated chains.
+        var program = checker.compile(allocator, &environment, source.items) catch continue;
+        defer program.deinit();
+        checked += 1;
+
+        var full = eval.Activation.init(allocator);
+        defer full.deinit();
+        for (variables) |variable| try full.put(variable[0], variable[1]);
+        var want = Outcome.of(&program, &full);
+        defer want.deinit();
+
+        for (0..variables.len) |unknown| {
+            // An unknown pattern on the dotted name `a.b` does not apply to
+            // the expression `a.b`, which evaluates it as a select of `a`.
+            if (std.mem.eql(u8, variables[unknown][0], "a.b")) continue;
+            errdefer std.debug.print("unknown: {s}\n", .{variables[unknown][0]});
+            var partly = eval.Activation.init(allocator);
+            defer partly.deinit();
+            for (variables, 0..) |variable, i| {
+                if (i == unknown) {
+                    try partly.addUnknownVariable(variable[0]);
+                } else try partly.put(variable[0], variable[1]);
+            }
+            try expectResidualDecides(&environment, &program, &partly, &full, want);
+        }
+    }
+    try std.testing.expect(checked > 200);
+}
+
+test "pruning a conditional does not form a declared name" {
+    const allocator = std.testing.allocator;
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    const map = try environment.types.mapOf(b.string_type, b.int_type);
+    try environment.addVarTyped("a", map);
+    try environment.addVarTyped("m", map);
+    try environment.addVarTyped("a.b", b.int_type);
+
+    var entries = [_]value.MapEntry{.{ .key = .{ .string = @constCast("b") }, .value = .{ .int = 1 } }};
+    var full = eval.Activation.init(allocator);
+    defer full.deinit();
+    try full.put("a", .{ .map = .fromOwnedSlice(&entries) });
+    try full.put("m", .{ .map = .fromOwnedSlice(&entries) });
+    try full.put("a.b", .{ .int = 2 });
+    var partly = eval.Activation.init(allocator);
+    defer partly.deinit();
+    try partly.addUnknownVariable("a");
+
+    for ([_][]const u8{ "(true ? a : m).b", "(false ? m : a).b" }) |source| {
+        var program = try checker.compile(allocator, &environment, source);
+        defer program.deinit();
+        var want = Outcome.of(&program, &full);
+        defer want.deinit();
+        try std.testing.expectEqual(1, want.value.int);
+        try expectDecides(&environment, source, &program, &full, &partly);
+    }
+}
+
+test "unparsed text decides as the original" {
+    var environment = try equivalenceEnvironment();
+    defer environment.deinit();
+    for (equivalence_cases) |expr| {
+        errdefer std.debug.print("expression: {s}\n", .{expr});
+        var program = try checker.compile(std.testing.allocator, &environment, expr);
+        defer program.deinit();
+        const text = try unparse_mod.unparse(std.testing.allocator, &program.ast);
+        defer std.testing.allocator.free(text);
+        var again = try checker.compile(std.testing.allocator, &environment, text);
+        defer again.deinit();
+        try expectEquivalent(&program, &again);
+    }
+}
+
+fn expectResidual(environment: *env.Env, activation: *const eval.Activation, expr: []const u8, expected: []const u8) !void {
+    var program = try checker.compile(std.testing.allocator, environment, expr);
+    defer program.deinit();
+    var result = try partialEvaluate(std.testing.allocator, &program, activation);
+    defer result.deinit();
+    try std.testing.expectEqualStrings(expected, result.residual);
+}
+
+test "pruning keeps the parentheses that the grammar needs" {
+    var environment = try equivalenceEnvironment();
+    defer environment.deinit();
+    var activation = eval.Activation.init(std.testing.allocator);
+    defer activation.deinit();
+    try activation.put("p", .{ .bool = true });
+    try activation.put("q", .{ .bool = false });
+    try activation.addUnknownVariable("r");
+    try activation.addUnknownVariable("n");
+
+    for ([_][2][]const u8{
+        .{ "p && (r == 'a' || r == 'b') && n > 0", "(r == \"a\" || r == \"b\") && n > 0" },
+        .{ "!(p && (r == 'a' || r == 'b'))", "!(r == \"a\" || r == \"b\")" },
+        .{ "n - (p ? n - 1 : 0)", "n - (n - 1)" },
+        .{ "(q ? 1 : n + 1) * 2", "(n + 1) * 2" },
+        .{ "(0 - 5).plus(n)", "(-5).plus(n)" },
+        .{ "n - (0 - 5)", "n - -5" },
+    }) |case| try expectResidual(&environment, &activation, case[0], case[1]);
+}
+
+test "a comprehension body keeps the values that differ between iterations" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    try environment.addVarTyped("restricted", b.bool_type);
+    try environment.addVarTyped("roles", try environment.types.listOf(b.string_type));
+    var activation = eval.Activation.init(std.testing.allocator);
+    defer activation.deinit();
+    var roles = [_]value.Value{ .{ .string = @constCast("eng") }, .{ .string = @constCast("contractor") } };
+    try activation.put("roles", .{ .list = .fromOwnedSlice(&roles) });
+    try activation.addUnknownVariable("restricted");
+
+    // Only one iteration evaluates `restricted`, and only the other one gives
+    // the `&&` a known value.
+    try expectResidual(
+        &environment,
+        &activation,
+        "!roles.exists(r, r == 'contractor' && restricted)",
+        "![\"eng\", \"contractor\"].exists(r, r == \"contractor\" && restricted)",
+    );
+}
+
+/// Host overloads whose decision shows which one a text resolved.
+const Pick = struct {
+    fn ofString(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+        return .{ .bool = false };
+    }
+    fn ofInt(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+        return .{ .bool = true };
+    }
+
+    fn environment() !env.Env {
+        var out = try equivalenceEnvironment();
+        errdefer out.deinit();
+        const b = out.types.builtins;
+        _ = try out.addFunction("denied", false, &.{ b.string_type, b.bool_type }, b.bool_type, ofString);
+        _ = try out.addFunction("denied", false, &.{ b.int_type, b.bool_type }, b.bool_type, ofInt);
+        _ = try out.addFunction("@op_add", false, &.{ b.string_type, b.int_type }, b.bool_type, ofString);
+        _ = try out.addFunction("@op_add", false, &.{ b.int_type, b.string_type }, b.bool_type, ofInt);
+        try out.addVarTyped("ids", try out.types.listOf(b.int_type));
+        try out.addVarTyped("mixed", try out.types.listOf(b.dyn_type));
+        return out;
+    }
+
+    /// Everything but `q`, which the residual leaves open.
+    fn activation() !eval.Activation {
+        var out = eval.Activation.init(std.testing.allocator);
+        errdefer out.deinit();
+        var ids = [_]value.Value{.{ .int = 7 }};
+        var mixed = [_]value.Value{ .{ .int = 1 }, .{ .int = 2 } };
+        try out.put("ids", .{ .list = .fromOwnedSlice(&ids) });
+        try out.put("mixed", .{ .list = .fromOwnedSlice(&mixed) });
+        try out.put("p", .{ .bool = false });
+        try out.put("n", .{ .int = 3 });
+        try out.putString("r", "a");
+        try out.putString("y", "no");
+        return out;
+    }
+};
+
+test "a known value is written only as text of the type of its node" {
+    const allocator = std.testing.allocator;
+    var environment = try Pick.environment();
+    defer environment.deinit();
+    var partly = try Pick.activation();
+    defer partly.deinit();
+    try partly.addUnknownVariable("q");
+
+    for ([_][2][]const u8{
+        .{ "[y == 'x', y, q]", "[false, dyn(\"no\"), q]" },
+        .{ "[mixed, q]", "[[dyn(1), dyn(2)], q]" },
+        .{ "[ids, size(ids), q]", "[[7], 1, q]" },
+        // No literal is an empty `list(int)`, so the expression stays.
+        .{ "[[n].filter(e, p), q]", "[[3].filter(e, p), q]" },
+        .{ "cel.bind(dyn, 1, [y, q])", "cel.bind(dyn, 1, [dyn(\"no\"), q])" },
+        // A branch of another type than its conditional keeps that type.
+        .{ "[p ? 'a' : n, q]", "[dyn(3), q]" },
+        .{ "denied(p ? y : n, q)", "denied(dyn(3), q)" },
+        // Static type bool, value "no".
+        .{ "[optional.ofNonZeroValue(false).orValue(y), q]", "[optional.ofNonZeroValue(false).orValue(dyn(\"no\")), q]" },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case[0]});
+        try expectResidual(&environment, &partly, case[0], case[1]);
+        var program = try checker.compile(allocator, &environment, case[1]);
+        program.deinit();
+    }
+}
+
+test "residual, optimized and unparsed text resolve the functions of the original" {
+    const allocator = std.testing.allocator;
+    const compileOptimized = @import("../cel.zig").compileOptimized;
+    var environment = try Pick.environment();
+    defer environment.deinit();
+    var full = try Pick.activation();
+    defer full.deinit();
+    try full.put("q", .{ .bool = true });
+    var partly = try Pick.activation();
+    defer partly.deinit();
+    try partly.addUnknownVariable("q");
+
+    for ([_][]const u8{
+        "!denied(ids.map(x, x + 1)[0], q)",
+        "!denied(ids.filter(x, x > 1)[0], q)",
+        "!denied(ids.map(x, x)[0] + (q ? 0 : 1), q)",
+        "!denied(mixed[0], q)",
+        "!denied(dyn(8), q)",
+        "!denied(dyn(8), true)",
+        "!denied(true ? dyn(8) : 'a', q)",
+        "!denied(false ? 'a' : 8, true)",
+        "(ids.map(x, x)[0] + y) && q",
+        "(dyn(8) + 'a') || q",
+        "[1, 2] == mixed && denied(mixed[1], q)",
+        "true && optional.ofNonZeroValue(false).orValue(y)",
+        "q && optional.ofNonZeroValue(false).orValue(y)",
+    }) |expr| {
+        errdefer std.debug.print("expression: {s}\n", .{expr});
+        var program = try checker.compile(allocator, &environment, expr);
+        defer program.deinit();
+        var want = Outcome.of(&program, &full);
+        defer want.deinit();
+        try expectResidualDecides(&environment, &program, &partly, &full, want);
+
+        var optimized = try compileOptimized(allocator, &environment, expr);
+        defer optimized.deinit();
+        var got = Outcome.of(&optimized, &full);
+        defer got.deinit();
+        try want.expectEqual(got);
+        const text = try unparse_mod.unparse(allocator, &optimized.ast);
+        defer allocator.free(text);
+        errdefer std.debug.print("unparsed: {s}\n", .{text});
+        var again = try checker.compile(allocator, &environment, text);
+        defer again.deinit();
+        var got_again = Outcome.of(&again, &full);
+        defer got_again.deinit();
+        try want.expectEqual(got_again);
+    }
+}
+
+test "a container function named dyn does not take the place of dyn" {
+    var environment = try Pick.environment();
+    defer environment.deinit();
+    try environment.setContainer("acme");
+    _ = try environment.addFunction("acme.dyn", false, &.{environment.types.builtins.string_type}, environment.types.builtins.bool_type, Pick.ofInt);
+    var activation = try Pick.activation();
+    defer activation.deinit();
+    try activation.addUnknownVariable("q");
+    try expectResidual(&environment, &activation, "[y, q]", "[.dyn(\"no\"), q]");
+}
+
+test "a rewrite joins no two parts into a declared message or function" {
+    const Functions = struct {
+        fn yes(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return .{ .bool = true };
+        }
+        fn no(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return .{ .bool = false };
+        }
+    };
+    const allocator = std.testing.allocator;
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    const map = try environment.types.mapOf(b.string_type, b.int_type);
+    try environment.addVarTyped("a", map);
+    try environment.addVarTyped("m", map);
+    try environment.addVarTyped("p", b.bool_type);
+    _ = try environment.addMessage("a.b");
+    _ = try environment.addFunction("a.f", false, &.{b.int_type}, b.bool_type, Functions.yes);
+    _ = try environment.addFunction("f", true, &.{ map, b.int_type }, b.bool_type, Functions.no);
+
+    var entries = [_]value.MapEntry{.{ .key = .{ .string = @constCast("b") }, .value = .{ .int = 1 } }};
+    var full = eval.Activation.init(allocator);
+    defer full.deinit();
+    try full.put("a", .{ .map = .fromOwnedSlice(&entries) });
+    try full.put("m", .{ .map = .fromOwnedSlice(&entries) });
+    try full.put("p", .{ .bool = true });
+    var partly = eval.Activation.init(allocator);
+    defer partly.deinit();
+    try partly.addUnknownVariable("a");
+
+    for ([_][]const u8{
+        "(true ? a : m).b == 1",
+        "(true ? (false ? m : a) : m).b == 1",
+        "(true ? a : m).f(1)",
+    }) |source| {
+        errdefer std.debug.print("expression: {s}\n", .{source});
+        var program = try checker.compile(allocator, &environment, source);
+        defer program.deinit();
+        try expectDecides(&environment, source, &program, &full, &partly);
+    }
+}
+
+test "a written literal keeps its meaning in a container and under a binding" {
+    const Functions = struct {
+        fn early(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return .{ .timestamp = .{ .seconds = 0, .nanos = 0 } };
+        }
+        fn none(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return .{ .duration = .{ .seconds = 0, .nanos = 0 } };
+        }
+        fn absent(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return .{ .optional = .{ .value = null } };
+        }
+    };
+    const allocator = std.testing.allocator;
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    environment.setEnumMode(.strong);
+    try environment.setContainer("acme");
+    const b = environment.types.builtins;
+    _ = try environment.addMessage("Msg");
+    try environment.addMessageField("Msg", "x", b.int_type);
+    _ = try environment.addMessage("acme.Msg");
+    try environment.addEnumValue("Color", "RED", 1);
+    try environment.addEnumValue("acme.Color", "RED", 1);
+    _ = try environment.addFunction("acme.timestamp", false, &.{b.string_type}, b.timestamp_type, Functions.early);
+    _ = try environment.addFunction("acme.duration", false, &.{b.string_type}, b.duration_type, Functions.none);
+    _ = try environment.addFunction("acme.optional.of", false, &.{b.string_type}, try environment.types.optionalOf(b.string_type), Functions.absent);
+    try environment.addVarTyped("t", b.timestamp_type);
+    try environment.addVarTyped("d", b.duration_type);
+    try environment.addVarTyped("w", b.string_type);
+    try environment.addVarTyped("n", b.int_type);
+
+    var full = eval.Activation.init(allocator);
+    defer full.deinit();
+    try full.put("t", .{ .timestamp = .{ .seconds = 1_000_000_000, .nanos = 0 } });
+    try full.put("d", .{ .duration = .{ .seconds = 100, .nanos = 0 } });
+    try full.put("w", .{ .string = @constCast("2001-09-09T01:46:40Z") });
+    try full.put("n", .{ .int = 0 });
+
+    // Each expression, and the variable that is unknown: every other one is
+    // written as a literal where its name would have another meaning.
+    for ([_][2][]const u8{
+        .{ "t > timestamp(w)", "w" },
+        .{ "d > duration(w)", "w" },
+        .{ "type([.Msg{x: 1}][n]) == .Msg", "n" },
+        .{ "cel.bind(int, 5, dyn(type(n)) == dyn(type(size(w))))", "w" },
+        .{ "dyn(.Color(1)) == dyn(.Color(size(w) - size(w) + 1))", "w" },
+        .{ "[.optional.of(w)][n].hasValue()", "n" },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case[0]});
+        var program = try checker.compile(allocator, &environment, case[0]);
+        defer program.deinit();
+        var partly = eval.Activation.init(allocator);
+        defer partly.deinit();
+        for ([_][]const u8{ "t", "d", "n", "w" }) |name| {
+            if (std.mem.eql(u8, name, case[1])) {
+                try partly.addUnknownVariable(name);
+            } else try partly.put(name, full.get(name).?);
+        }
+        try expectDecides(&environment, case[0], &program, &full, &partly);
+    }
+}
+
+test "a type name stands for the full name of the message it finds" {
+    const allocator = std.testing.allocator;
+    for ([_]bool{ false, true }) |root_message| {
+        var environment = try env.Env.initDefault(allocator);
+        defer environment.deinit();
+        try environment.setContainer("acme.v1");
+        const b = environment.types.builtins;
+        for ([_][]const u8{ "acme.v1.Msg", "acme.v1.sub.Msg" }) |name| {
+            _ = try environment.addMessage(name);
+            try environment.addMessageField(name, "x", b.int_type);
+        }
+        if (root_message) _ = try environment.addMessage("Msg");
+        try environment.addVarTyped("w", b.int_type);
+        try environment.addVarTyped("u", b.bool_type);
+
+        var full = eval.Activation.init(allocator);
+        defer full.deinit();
+        try full.put("w", .{ .int = 0 });
+        try full.put("u", .{ .bool = false });
+        var partly = eval.Activation.init(allocator);
+        defer partly.deinit();
+        try partly.addUnknownVariable("w");
+        try partly.addUnknownVariable("u");
+
+        for ([_][]const u8{
+            "type(Msg{}) == Msg || u",
+            "type(Msg{x: w}) == Msg || u",
+            "type(sub.Msg{x: w}) == sub.Msg || u",
+            "[Msg, int][w] == Msg",
+        }) |source| {
+            errdefer std.debug.print("expression: {s}\n", .{source});
+            var program = try checker.compile(allocator, &environment, source);
+            defer program.deinit();
+            var want = Outcome.of(&program, &full);
+            defer want.deinit();
+            try std.testing.expect(want.value.bool);
+            try expectDecides(&environment, source, &program, &full, &partly);
+        }
+    }
+}
+
+/// The residual of `program` under `partly` decides as `want` under `full`. An
+/// error that the partial evaluation gives is one that no unknown can change.
+fn expectResidualDecides(
+    environment: *env.Env,
+    program: *const compiler_program.Program,
+    partly: *const eval.Activation,
+    full: *const eval.Activation,
+    want: Outcome,
+) !void {
+    const allocator = std.testing.allocator;
+    var partial_result = partialEvaluate(allocator, program, partly) catch |err|
+        return want.expectEqual(.{ .err = err });
+    defer partial_result.deinit();
+    errdefer std.debug.print("residual: {s}\n", .{partial_result.residual});
+    var residual = try checker.compile(allocator, environment, partial_result.residual);
+    defer residual.deinit();
+    var got = Outcome.of(&residual, full);
+    defer got.deinit();
+    try want.expectEqual(got);
+}
+
+/// The optimized program and the residual of `partly` both compile and decide
+/// as `program` does under `full`.
+fn expectDecides(
+    environment: *env.Env,
+    source: []const u8,
+    program: *const compiler_program.Program,
+    full: *const eval.Activation,
+    partly: *const eval.Activation,
+) !void {
+    const allocator = std.testing.allocator;
+    var want = Outcome.of(program, full);
+    defer want.deinit();
+
+    var optimized = try @import("../cel.zig").compileOptimized(allocator, environment, source);
+    defer optimized.deinit();
+    var folded = Outcome.of(&optimized, full);
+    defer folded.deinit();
+    try want.expectEqual(folded);
+    try expectResidualDecides(environment, program, partly, full, want);
+}
+
+test "bindings that read the one before twice are residualized in linear time" {
+    const allocator = std.testing.allocator;
+    var environment = try Pick.environment();
+    defer environment.deinit();
+    var activation = try Pick.activation();
+    defer activation.deinit();
+    try activation.addUnknownVariable("q");
+
+    const levels = 40;
+    for ([_]bool{ false, true }) |block| {
+        var source: std.ArrayListUnmanaged(u8) = .empty;
+        defer source.deinit(allocator);
+        if (block) {
+            try source.appendSlice(allocator, "cel.block([n");
+            for (1..levels) |i| try source.print(allocator, ", true ? cel.index({d}) : cel.index({d})", .{ i - 1, i - 1 });
+            try source.print(allocator, "], [cel.index({d}), q])", .{levels - 1});
+        } else {
+            try source.appendSlice(allocator, "cel.bind(v0, n, ");
+            for (1..levels) |i| try source.print(allocator, "cel.bind(v{d}, true ? v{d} : v{d}, ", .{ i, i - 1, i - 1 });
+            try source.print(allocator, "[v{d}, q]", .{levels - 1});
+            try source.appendNTimes(allocator, ')', levels);
+        }
+        var program = try checker.compile(allocator, &environment, source.items);
+        defer program.deinit();
+        var result = try partialEvaluate(allocator, &program, &activation);
+        defer result.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, result.residual, "[3, q]") != null);
+    }
+}
+
+test "a macro form that the evaluator rejects does not crash a rewrite" {
+    const allocator = std.testing.allocator;
+    var environment = try Pick.environment();
+    defer environment.deinit();
+    var activation = try Pick.activation();
+    defer activation.deinit();
+    try activation.addUnknownVariable("q");
+
+    for ([_][]const u8{
+        "cel.block(1, 2)",
+        "cel.index(0)",
+        "cel.block([1], cel.index(1))",
+        "cel.block([1], cel.block([], cel.index(0)))",
+        "cel.iterVar(0, 0)",
+        "cel.bind(1, 2, 3)",
+        "cel.bind(x)",
+        "has(1)",
+        "has()",
+        "[1].all()",
+        "[1].all(1, true)",
+        "[1].exists(x)",
+        "[1].exists_one(x, y, z, w)",
+        "[1].map(1, 2)",
+        "[1].map(x)",
+        "[1].filter()",
+        "[1].sortBy(1, 2)",
+        "[1].transformList(1, 2, 3)",
+        "[1].transformMap(x)",
+        "[1].transformMapEntry(1, 2, 3)",
+        "optional.of(1).optMap(1, 2)",
+        "optional.of(1).optFlatMap()",
+    }) |expr| {
+        errdefer std.debug.print("expression: {s}\n", .{expr});
+        const source = try std.fmt.allocPrint(allocator, "q || {s}", .{expr});
+        defer allocator.free(source);
+        var program = try checker.compileUnchecked(allocator, &environment, source);
+        defer program.deinit();
+        if (partialEvaluate(allocator, &program, &activation)) |partial_result| {
+            var result = partial_result;
+            result.deinit();
+        } else |_| {}
+        const optimize = @import("../compiler/optimize.zig");
+        try optimize.optimize(allocator, &program, &environment, &.{optimize.constantFolding});
+        if (eval.eval(allocator, &program, &activation)) |result| {
+            var owned = result;
+            owned.deinit(allocator);
+        } else |_| {}
+    }
+}
+
+test "a value without a literal form stays an expression" {
+    var environment = try equivalenceEnvironment();
+    defer environment.deinit();
+    var activation = eval.Activation.init(std.testing.allocator);
+    defer activation.deinit();
+    try activation.putString("r", "a\xff");
+    try activation.addUnknownVariable("p");
+    try environment.addVarTyped("w", environment.types.builtins.double_type);
+    try activation.put("w", .{ .double = std.math.inf(f64) });
+
+    try expectResidual(&environment, &activation, "[r, p]", "[r, p]");
+    try expectResidual(&environment, &activation, "[{'k': r}, p]", "[{\"k\": r}, p]");
+    try expectResidual(&environment, &activation, "[w, [w], 1e999, p]", "[w, [w], 1e999, p]");
+}
+
+fn partialEvaluateAndUnparse(
+    allocator: std.mem.Allocator,
+    program: *const compiler_program.Program,
+    activation: *const eval.Activation,
+) !void {
+    var result = try partialEvaluate(allocator, program, activation);
+    result.deinit();
+    const text = try unparse_mod.unparse(allocator, &program.ast);
+    allocator.free(text);
+}
+
+test "every allocation failure in partial evaluation is returned and leaves nothing behind" {
+    const corpus = try eval.Corpus.init();
+    defer corpus.deinit();
+    for (eval.Corpus.expressions) |expr| {
+        errdefer std.debug.print("expression: {s}\n", .{expr});
+        var program = try checker.compile(std.testing.allocator, &corpus.environment, expr);
+        defer program.deinit();
+        for ([_]*const eval.Activation{ &corpus.activation, &corpus.unknown }) |activation| {
+            try std.testing.checkAllAllocationFailures(std.testing.allocator, partialEvaluateAndUnparse, .{ &program, activation });
+        }
+    }
+}
+
+test "an optimized program and its unparsed text decide as the original" {
+    const compileOptimized = @import("../cel.zig").compileOptimized;
+    var environment = try equivalenceEnvironment();
+    defer environment.deinit();
+    for (equivalence_cases ++ [_][]const u8{
+        "r.matches('a') || true",
+        "true && y && (false || y)",
+        "(true ? y : q) || false",
+        "1.0 / 0.0 > 1.0 && p",
+        "(0 - 5).plus(n) < (1 - 6).abs()",
+    }) |expr| {
+        errdefer std.debug.print("expression: {s}\n", .{expr});
+        var program = try checker.compile(std.testing.allocator, &environment, expr);
+        defer program.deinit();
+        var optimized = try compileOptimized(std.testing.allocator, &environment, expr);
+        defer optimized.deinit();
+        try expectEquivalent(&program, &optimized);
+
+        const text = try unparse_mod.unparse(std.testing.allocator, &optimized.ast);
+        defer std.testing.allocator.free(text);
+        errdefer std.debug.print("unparsed: {s}\n", .{text});
+        var again = try checker.compile(std.testing.allocator, &environment, text);
+        defer again.deinit();
+        try expectEquivalent(&program, &again);
+    }
+}
+
+/// Fails each allocation that `compileOptimized` makes after those of
+/// `compile`, which is each allocation of the optimizer passes.
+fn expectOptimizerReturnsOutOfMemory(environment: *env.Env, expr: []const u8) !void {
+    const cel = @import("../cel.zig");
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var compiled = try cel.compile(counting.allocator(), environment, expr);
+    compiled.deinit();
+
+    var fail_index = counting.alloc_index;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        if (cel.compileOptimized(failing.allocator(), environment, expr)) |program| {
+            var finished = program;
+            finished.deinit();
+            try std.testing.expect(!failing.has_induced_failure);
+            return;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        }
+    }
+}
+
+/// A function whose argument preparation allocates and frees cleanly.
+const Prepared = struct {
+    fn match(environment: *const env.Env, params: []const types.TypeRef) ?types.TypeRef {
+        return if (params.len == 1) environment.types.builtins.bool_type else null;
+    }
+    fn prepare(allocator: std.mem.Allocator, _: []const ?value.Value) anyerror!*anyopaque {
+        return @ptrCast(try allocator.create(u64));
+    }
+    fn call(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+        return .{ .bool = true };
+    }
+    fn callPrepared(allocator: std.mem.Allocator, _: *anyopaque, args: []const value.Value) env.EvalError!value.Value {
+        return call(allocator, args);
+    }
+    fn destroy(allocator: std.mem.Allocator, ptr: *anyopaque) void {
+        allocator.destroy(@as(*u64, @ptrCast(@alignCast(ptr))));
+    }
+};
+
+test "every allocation failure in the optimizer is returned and leaves nothing behind" {
+    const corpus = try eval.Corpus.init();
+    defer corpus.deinit();
+    _ = try corpus.environment.addDynamicFunctionEx("prepared", false, Prepared.match, Prepared.call, .{
+        .prepare = Prepared.prepare,
+        .eval = Prepared.callPrepared,
+        .destroy = Prepared.destroy,
+    });
+    for (eval.Corpus.expressions ++ [_][]const u8{
+        "1 + 2 == 3 && prepared(s)",
+        "true && prepared('a')",
+        "[1, 2].map(i, i * 2)[0] + size('ab' + 'c')",
+        "true ? {'a': b'x'}.a : b'y'",
+        "true && b && Color.RED == Color.RED",
+    }) |expr| {
+        errdefer std.debug.print("expression: {s}\n", .{expr});
+        try expectOptimizerReturnsOutOfMemory(&corpus.environment, expr);
     }
 }

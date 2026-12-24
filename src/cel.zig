@@ -157,7 +157,10 @@ pub fn compileOptimized(
     compiler.optimize.optimize(allocator, &program, environment, &.{
         compiler.optimize.constantFolding,
         compiler.optimize.precompileArguments,
-    }) catch return error.OptimizationFailed;
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.OptimizationFailed,
+    };
     return program;
 }
 
@@ -210,6 +213,15 @@ pub fn evaluateWithScratch(
     return eval.eval.evalWithScratch(scratch, program, activation);
 }
 
+pub fn evaluateWithScratchOptions(
+    scratch: *EvalScratch,
+    program: *const Program,
+    activation: *const Activation,
+    options: EvalOptions,
+) env.EvalError!Value {
+    return eval.eval.evalWithScratchOptions(scratch, program, activation, options);
+}
+
 pub fn evaluateBorrowedWithScratch(
     scratch: *EvalScratch,
     program: *const Program,
@@ -218,12 +230,32 @@ pub fn evaluateBorrowedWithScratch(
     return eval.eval.evalBorrowedWithScratch(scratch, program, activation);
 }
 
+pub fn evaluateBorrowedWithScratchOptions(
+    scratch: *EvalScratch,
+    program: *const Program,
+    activation: *const Activation,
+    options: EvalOptions,
+) env.EvalError!Value {
+    return eval.eval.evalBorrowedWithScratchOptions(scratch, program, activation, options);
+}
+
+/// Evaluates and keeps the value of each node. A node in the body of a
+/// comprehension macro has none, also when the loop ran once.
 pub fn evaluateTracked(
     allocator: std.mem.Allocator,
     program: *const Program,
     activation: *const Activation,
 ) env.EvalError!eval.TrackedResult {
     return eval.eval.evalTracked(allocator, program, activation);
+}
+
+pub fn evaluateTrackedWithOptions(
+    allocator: std.mem.Allocator,
+    program: *const Program,
+    activation: *const Activation,
+    options: EvalOptions,
+) env.EvalError!eval.TrackedResult {
+    return eval.eval.evalTrackedWithOptions(allocator, program, activation, options);
 }
 
 pub fn evaluateTrackedWithScratch(
@@ -234,6 +266,17 @@ pub fn evaluateTrackedWithScratch(
     return eval.eval.evalTrackedWithScratch(scratch, program, activation);
 }
 
+pub fn evaluateTrackedWithScratchOptions(
+    scratch: *EvalScratch,
+    program: *const Program,
+    activation: *const Activation,
+    options: EvalOptions,
+) env.EvalError!eval.TrackedResult {
+    return eval.eval.evalTrackedWithScratchOptions(scratch, program, activation, options);
+}
+
+/// The static cost in evaluated nodes. The size of the data is not in the
+/// estimate, while `EvalOptions.budget` also counts it.
 pub fn estimateCost(program: *const Program) CostEstimate {
     return eval.cost.estimateCost(program);
 }

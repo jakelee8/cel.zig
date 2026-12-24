@@ -1,9 +1,6 @@
 const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const value = @import("../env/value.zig");
-const compile_mod = @import("../compiler/compile.zig");
-const eval_impl = @import("../eval/eval.zig");
-const Activation = @import("../eval/activation.zig").Activation;
 
 pub const semver_library = cel_env.Library{
     .name = "cel.lib.ext.semver",
@@ -49,14 +46,19 @@ fn evalSemverNormalized(allocator: std.mem.Allocator, args: []const value.Value)
 
 fn evalIsSemver(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1 or args[0] != .string) return value.RuntimeError.TypeMismatch;
-    const parsed = parseSemver(allocator, args[0].string, false) catch return .{ .bool = false };
-    allocator.free(parsed.raw);
-    return .{ .bool = true };
+    return isValidSemver(allocator, args[0].string, false);
 }
 
 fn evalIsSemverNormalized(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 2 or args[0] != .string or args[1] != .bool) return value.RuntimeError.TypeMismatch;
-    const parsed = parseSemver(allocator, args[0].string, args[1].bool) catch return .{ .bool = false };
+    return isValidSemver(allocator, args[0].string, args[1].bool);
+}
+
+fn isValidSemver(allocator: std.mem.Allocator, text: []const u8, normalize: bool) std.mem.Allocator.Error!value.Value {
+    const parsed = parseSemver(allocator, text, normalize) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .bool = false },
+    };
     allocator.free(parsed.raw);
     return .{ .bool = true };
 }
@@ -64,19 +66,23 @@ fn evalIsSemverNormalized(allocator: std.mem.Allocator, args: []const value.Valu
 fn evalSemverMajor(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     _ = allocator;
     const semver = try extractSemver(args);
-    return .{ .int = @intCast(semver.version.major) };
+    return componentValue(semver.version.major);
 }
 
 fn evalSemverMinor(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     _ = allocator;
     const semver = try extractSemver(args);
-    return .{ .int = @intCast(semver.version.minor) };
+    return componentValue(semver.version.minor);
 }
 
 fn evalSemverPatch(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     _ = allocator;
     const semver = try extractSemver(args);
-    return .{ .int = @intCast(semver.version.patch) };
+    return componentValue(semver.version.patch);
+}
+
+fn componentValue(component: usize) value.RuntimeError!value.Value {
+    return .{ .int = std.math.cast(i64, component) orelse return value.RuntimeError.Overflow };
 }
 
 fn evalSemverGreaterThan(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -119,12 +125,10 @@ fn normalizeSemverText(allocator: std.mem.Allocator, text: []const u8) std.mem.A
     var parts_it = std.mem.splitScalar(u8, without_v, '.');
     var parts: [3][]const u8 = .{ "", "", "" };
     var count: usize = 0;
-    while (parts_it.next()) |part| {
-        if (count == 3) break;
-        parts[count] = part;
-        count += 1;
+    while (count < 3 and parts_it.peek() != null) : (count += 1) {
+        // The third part keeps every later dot, so the strict parser sees it all.
+        parts[count] = if (count == 2) parts_it.rest() else parts_it.next().?;
     }
-    if (count == 0) return allocator.dupe(u8, without_v);
     if (count < 3 and std.mem.indexOfAny(u8, parts[count - 1], "+-") != null) {
         return allocator.dupe(u8, without_v);
     }
@@ -132,20 +136,22 @@ fn normalizeSemverText(allocator: std.mem.Allocator, text: []const u8) std.mem.A
     var normalized: std.ArrayListUnmanaged(u8) = .empty;
     errdefer normalized.deinit(allocator);
 
-    for (0..@max(count, 3)) |i| {
+    for (0..3) |i| {
         if (i != 0) try normalized.append(allocator, '.');
         const part = if (i < count) parts[i] else "0";
         const trimmed = std.mem.trimStart(u8, part, "0");
         if (trimmed.len == 0 or !std.ascii.isDigit(trimmed[0])) {
             try normalized.append(allocator, '0');
         }
-        try normalized.appendSlice(allocator, if (trimmed.len == 0) "" else trimmed);
+        try normalized.appendSlice(allocator, trimmed);
     }
 
     return normalized.toOwnedSlice(allocator);
 }
 
+/// Takes ownership of `semver.raw`, also when it fails.
 fn wrapSemver(allocator: std.mem.Allocator, semver: SemverValue) std.mem.Allocator.Error!value.Value {
+    errdefer allocator.free(semver.raw);
     const ptr = try allocator.create(SemverValue);
     ptr.* = semver;
     return value.hostValue(ptr, &semver_vtable);
@@ -160,7 +166,9 @@ fn cloneSemverValue(allocator: std.mem.Allocator, ptr: *const anyopaque) std.mem
     const typed: *const SemverValue = @ptrCast(@alignCast(ptr));
     const out = try allocator.create(SemverValue);
     errdefer allocator.destroy(out);
-    out.* = parseSemver(allocator, typed.raw, false) catch unreachable;
+    const raw = try allocator.dupe(u8, typed.raw);
+    // `raw` is a copy of a version that parsed.
+    out.* = .{ .raw = raw, .version = std.SemanticVersion.parse(raw) catch unreachable };
     return out;
 }
 
@@ -177,25 +185,11 @@ fn eqlSemverValue(lhs: *const anyopaque, rhs: *const anyopaque) bool {
 }
 
 test "semver library supports validation and comparison" {
-    var environment = try cel_env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(semver_library);
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_][]const u8{
+    try expectAllTrue(semver_library, &.{
         "isSemver('v1.0', true)",
         "semver('v01.01', true) == semver('1.1.0')",
         "semver('1.2.3').compareTo(semver('2.0.0')) == -1",
-    };
-    for (cases) |expr| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expect(result.bool);
-    }
+    });
 }
 
 test "semver normalization helper handles prefixes padding and prerelease" {
@@ -225,3 +219,39 @@ test "semver helpers reject invalid versions and compare prereleases" {
     const comparison = try evalSemverCompareTo(std.testing.allocator, &.{ alpha, release });
     try std.testing.expectEqual(@as(i64, -1), comparison.int);
 }
+
+test "semver-component-cast: a component above the int range is an overflow" {
+    var large = try wrapSemver(std.testing.allocator, try parseSemver(std.testing.allocator, "9223372036854775808.9223372036854775808.9223372036854775808", false));
+    defer large.deinit(std.testing.allocator);
+    for ([_]*const fn (std.mem.Allocator, []const value.Value) cel_env.EvalError!value.Value{ evalSemverMajor, evalSemverMinor, evalSemverPatch }) |component| {
+        try std.testing.expectError(value.RuntimeError.Overflow, component(std.testing.allocator, &.{large}));
+    }
+}
+
+test "semver-normalize-truncation: normalization keeps the text after the third dot" {
+    try expectAllTrue(semver_library, &.{
+        "semver('1.2.3-rc.1', true) != semver('1.2.3-rc.9', true)",
+        "semver('1.2.3-rc.1', true).isLessThan(semver('1.2.3-rc.9', true))",
+        "semver('v01.2.3-rc.1', true) == semver('1.2.3-rc.1')",
+        "!isSemver('1.2.3.anything', true)",
+        "!isSemver('1.2.3.4', true)",
+        "isSemver('1.2.3+build.4.5', true)",
+    });
+}
+
+test "allocation-failure-double-free: semver values report OutOfMemory" {
+    var text = "v1.2-rc".*;
+    var strict = "1.2.3-rc.1".*;
+    const args: []const value.Value = &.{ .{ .string = &text }, .{ .bool = true } };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ evalSemver, @as([]const value.Value, &.{.{ .string = &strict }}) });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ evalIsSemver, @as([]const value.Value, &.{.{ .string = &strict }}) });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ evalIsSemverNormalized, args });
+
+    var source = try evalSemver(std.testing.allocator, &.{.{ .string = &strict }});
+    defer source.deinit(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneAndFree, .{source});
+}
+
+const expectAllTrue = @import("../util/eval_check.zig").expectAllTrue;
+const callAndFree = @import("../util/alloc_check.zig").callAndFree;
+const cloneAndFree = @import("../util/alloc_check.zig").cloneAndFree;

@@ -71,9 +71,7 @@ fn makeFormatFactory(comptime kind: FormatKind) cel_env.FunctionImpl {
     return &struct {
         fn f(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
             if (args.len != 0) return value.RuntimeError.TypeMismatch;
-            const ptr = try allocator.create(FormatValue);
-            ptr.* = .{ .kind = kind };
-            return value.hostValue(ptr, &format_vtable);
+            return wrapFormat(allocator, kind);
         }
     }.f;
 }
@@ -81,20 +79,18 @@ fn makeFormatFactory(comptime kind: FormatKind) cel_env.FunctionImpl {
 fn evalFormatNamed(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1 or args[0] != .string) return value.RuntimeError.TypeMismatch;
     const kind = formatKindByName(args[0].string) orelse return value.optionalNone();
-    const ptr = try allocator.create(FormatValue);
-    ptr.* = .{ .kind = kind };
-    return value.optionalSome(allocator, value.hostValue(ptr, &format_vtable));
+    return value.optionalSomeOwned(allocator, try wrapFormat(allocator, kind));
 }
 
 fn evalFormatValidate(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 2 or args[1] != .string) return value.RuntimeError.TypeMismatch;
     const fmt = try extractFormat(args[0..1]);
     var messages = try validateFormat(allocator, fmt.kind, args[1].string);
-    if (messages.items.len == 0) {
+    if (messages.list.items.len == 0) {
         messages.deinit(allocator);
         return value.optionalNone();
     }
-    return value.optionalSome(allocator, .{ .list = messages });
+    return value.optionalSomeOwned(allocator, messages);
 }
 
 fn wrapFormat(allocator: std.mem.Allocator, kind: FormatKind) std.mem.Allocator.Error!value.Value {
@@ -148,33 +144,32 @@ fn formatKindByName(name: []const u8) ?FormatKind {
     return null;
 }
 
-fn validateFormat(allocator: std.mem.Allocator, kind: FormatKind, text: []const u8) !std.ArrayListUnmanaged(value.Value) {
-    var out: std.ArrayListUnmanaged(value.Value) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
+/// The list of what is wrong with `text`.
+fn validateFormat(allocator: std.mem.Allocator, kind: FormatKind, text: []const u8) !value.Value {
+    var out: value.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
 
     const addError = struct {
         fn f(list: *std.ArrayListUnmanaged(value.Value), alloc: std.mem.Allocator, message: []const u8) !void {
-            try list.append(alloc, try value.string(alloc, message));
+            try list.ensureUnusedCapacity(alloc, 1);
+            list.appendAssumeCapacity(try value.string(alloc, message));
         }
     }.f;
 
     switch (kind) {
-        .dns1123_label => if (!isDns1123Label(text)) try addError(&out, allocator, "must be a DNS-1123 label"),
-        .dns1123_subdomain => if (!isDns1123Subdomain(text)) try addError(&out, allocator, "must be a DNS-1123 subdomain"),
-        .dns1035_label => if (!isDns1035Label(text)) try addError(&out, allocator, "must be a DNS-1035 label"),
-        .qualified_name => if (!isQualifiedName(text)) try addError(&out, allocator, "must be a qualified name"),
-        .dns1123_label_prefix => if (!isDns1123LabelPrefix(text)) try addError(&out, allocator, "must be a DNS-1123 label prefix"),
-        .dns1123_subdomain_prefix => if (!isDns1123SubdomainPrefix(text)) try addError(&out, allocator, "must be a DNS-1123 subdomain prefix"),
-        .dns1035_label_prefix => if (!isDns1035LabelPrefix(text)) try addError(&out, allocator, "must be a DNS-1035 label prefix"),
-        .label_value => if (!isLabelValue(text)) try addError(&out, allocator, "must be a valid label value"),
-        .uri => if (!isUri(text)) try addError(&out, allocator, "invalid URI"),
-        .uuid => if (!isUuid(text)) try addError(&out, allocator, "does not match the UUID format"),
-        .byte => if (!isBase64(allocator, text)) try addError(&out, allocator, "invalid base64"),
-        .date => if (!isDate(text)) try addError(&out, allocator, "invalid date"),
-        .datetime => if (!isDateTime(text)) try addError(&out, allocator, "invalid datetime"),
+        .dns1123_label => if (!isDns1123Label(text)) try addError(&out.list, allocator, "must be a DNS-1123 label"),
+        .dns1123_subdomain => if (!isDns1123Subdomain(text)) try addError(&out.list, allocator, "must be a DNS-1123 subdomain"),
+        .dns1035_label => if (!isDns1035Label(text)) try addError(&out.list, allocator, "must be a DNS-1035 label"),
+        .qualified_name => if (!isQualifiedName(text)) try addError(&out.list, allocator, "must be a qualified name"),
+        .dns1123_label_prefix => if (!isDns1123LabelPrefix(text)) try addError(&out.list, allocator, "must be a DNS-1123 label prefix"),
+        .dns1123_subdomain_prefix => if (!isDns1123SubdomainPrefix(text)) try addError(&out.list, allocator, "must be a DNS-1123 subdomain prefix"),
+        .dns1035_label_prefix => if (!isDns1035LabelPrefix(text)) try addError(&out.list, allocator, "must be a DNS-1035 label prefix"),
+        .label_value => if (!isLabelValue(text)) try addError(&out.list, allocator, "must be a valid label value"),
+        .uri => if (!isUri(text)) try addError(&out.list, allocator, "invalid URI"),
+        .uuid => if (!isUuid(text)) try addError(&out.list, allocator, "does not match the UUID format"),
+        .byte => if (!try isBase64(allocator, text)) try addError(&out.list, allocator, "invalid base64"),
+        .date => if (!isDate(text)) try addError(&out.list, allocator, "invalid date"),
+        .datetime => if (!isDateTime(text)) try addError(&out.list, allocator, "invalid datetime"),
     }
     return out;
 }
@@ -270,12 +265,12 @@ fn isUuid(text: []const u8) bool {
     return true;
 }
 
-fn isBase64(allocator: std.mem.Allocator, text: []const u8) bool {
+fn isBase64(allocator: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!bool {
     // Delegate to std.base64.standard so canonical-form rules and edge
     // cases (last-char bit constraints, padding length) match the spec.
     // The decoded bytes are thrown away — we only need the success bit.
     const len = std.base64.standard.Decoder.calcSizeForSlice(text) catch return false;
-    const buf = allocator.alloc(u8, len) catch return false;
+    const buf = try allocator.alloc(u8, len);
     defer allocator.free(buf);
     std.base64.standard.Decoder.decode(buf, text) catch return false;
     return true;
@@ -363,55 +358,40 @@ test "format named lookup returns optional some or none" {
 
 test "format validation covers leap dates uri paths and base64" {
     var leap_date = try validateFormat(std.testing.allocator, .date, "2024-02-29");
-    defer {
-        for (leap_date.items) |*item| item.deinit(std.testing.allocator);
-        leap_date.deinit(std.testing.allocator);
-    }
-    try std.testing.expectEqual(@as(usize, 0), leap_date.items.len);
+    defer leap_date.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), leap_date.list.items.len);
 
     var invalid_date = try validateFormat(std.testing.allocator, .date, "2023-02-29");
-    defer {
-        for (invalid_date.items) |*item| item.deinit(std.testing.allocator);
-        invalid_date.deinit(std.testing.allocator);
-    }
-    try std.testing.expectEqual(@as(usize, 1), invalid_date.items.len);
-    try std.testing.expectEqualStrings("invalid date", invalid_date.items[0].string);
+    defer invalid_date.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), invalid_date.list.items.len);
+    try std.testing.expectEqualStrings("invalid date", invalid_date.list.items[0].string);
 
     var relative_uri = try validateFormat(std.testing.allocator, .uri, "/namespaces/default");
-    defer {
-        for (relative_uri.items) |*item| item.deinit(std.testing.allocator);
-        relative_uri.deinit(std.testing.allocator);
-    }
-    try std.testing.expectEqual(@as(usize, 0), relative_uri.items.len);
+    defer relative_uri.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), relative_uri.list.items.len);
 
     var protocol_relative = try validateFormat(std.testing.allocator, .uri, "//example.com");
-    defer {
-        for (protocol_relative.items) |*item| item.deinit(std.testing.allocator);
-        protocol_relative.deinit(std.testing.allocator);
-    }
-    try std.testing.expectEqual(@as(usize, 1), protocol_relative.items.len);
-    try std.testing.expectEqualStrings("invalid URI", protocol_relative.items[0].string);
+    defer protocol_relative.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), protocol_relative.list.items.len);
+    try std.testing.expectEqualStrings("invalid URI", protocol_relative.list.items[0].string);
 
     var invalid_base64 = try validateFormat(std.testing.allocator, .byte, "%");
-    defer {
-        for (invalid_base64.items) |*item| item.deinit(std.testing.allocator);
-        invalid_base64.deinit(std.testing.allocator);
-    }
-    try std.testing.expectEqual(@as(usize, 1), invalid_base64.items.len);
-    try std.testing.expectEqualStrings("invalid base64", invalid_base64.items[0].string);
+    defer invalid_base64.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), invalid_base64.list.items.len);
+    try std.testing.expectEqualStrings("invalid base64", invalid_base64.list.items[0].string);
 }
 
 test "isBase64 routes through caller's allocator and matches std.base64" {
     const alloc = std.testing.allocator;
     // Valid standard base64.
-    try std.testing.expect(isBase64(alloc, "aGVsbG8=")); // "hello"
-    try std.testing.expect(isBase64(alloc, "YWJjZA==")); // "abcd"
-    try std.testing.expect(isBase64(alloc, "YWJjZGVm")); // "abcdef"
-    try std.testing.expect(isBase64(alloc, "Zm9vYmFy")); // "foobar"
+    try std.testing.expect(try isBase64(alloc, "aGVsbG8=")); // "hello"
+    try std.testing.expect(try isBase64(alloc, "YWJjZA==")); // "abcd"
+    try std.testing.expect(try isBase64(alloc, "YWJjZGVm")); // "abcdef"
+    try std.testing.expect(try isBase64(alloc, "Zm9vYmFy")); // "foobar"
     // Invalid.
-    try std.testing.expect(!isBase64(alloc, "abc")); // length not multiple of 4
-    try std.testing.expect(!isBase64(alloc, "ab~d")); // out-of-alphabet char
-    try std.testing.expect(!isBase64(alloc, "ab cd")); // whitespace
-    try std.testing.expect(!isBase64(alloc, "%")); // matches the existing
+    try std.testing.expect(!try isBase64(alloc, "abc")); // length not multiple of 4
+    try std.testing.expect(!try isBase64(alloc, "ab~d")); // out-of-alphabet char
+    try std.testing.expect(!try isBase64(alloc, "ab cd")); // whitespace
+    try std.testing.expect(!try isBase64(alloc, "%")); // matches the existing
                                                    // validateFormat case
 }

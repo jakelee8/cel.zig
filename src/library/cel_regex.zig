@@ -1,87 +1,45 @@
+//! The `matches` builtin and the regex extension library. `regex_engine.zig`
+//! holds the syntax and the matcher.
+
 const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const value_mod = @import("../env/value.zig");
+const engine = @import("regex_engine.zig");
+const alloc_check = @import("../util/alloc_check.zig");
 
-pub const Error = std.mem.Allocator.Error || error{
-    InvalidPattern,
-};
+const Program = engine.Program;
 
-const Index = enum(u32) { _ };
+pub const Error = engine.Error;
 
-const Range = struct {
-    start: u32,
-    len: u32,
-};
+/// A match span in byte coordinates.
+pub const Match = engine.Match;
 
-const Repeat = struct {
-    child: Index,
-    min: usize,
-    max: ?usize,
-};
-
-const Node = union(enum) {
-    empty,
-    literal: u21,
-    any,
-    concat: Range,
-    alt: Range,
-    repeat: Repeat,
-};
-
-const Pattern = struct {
-    allocator: std.mem.Allocator,
-    nodes: std.ArrayListUnmanaged(Node) = .empty,
-    ranges: std.ArrayListUnmanaged(Index) = .empty,
-    root: Index,
-
-    fn deinit(self: *Pattern) void {
-        self.nodes.deinit(self.allocator);
-        self.ranges.deinit(self.allocator);
-    }
-
-    fn addNode(self: *Pattern, node: Node) !Index {
-        const idx: u32 = @intCast(self.nodes.items.len);
-        try self.nodes.append(self.allocator, node);
-        return @enumFromInt(idx);
-    }
-
-    fn appendRange(self: *Pattern, values: []const Index) !Range {
-        const start: u32 = @intCast(self.ranges.items.len);
-        try self.ranges.appendSlice(self.allocator, values);
-        return .{
-            .start = start,
-            .len = @intCast(values.len),
-        };
-    }
-};
-
-pub fn matches(allocator: std.mem.Allocator, text: []const u8, pattern_text: []const u8) Error!bool {
-    var compiled = try compilePattern(allocator, pattern_text);
-    defer compiled.deinit();
-
-    const text_runes = try decodeUtf8(allocator, text);
-    defer allocator.free(text_runes);
-
-    return try matcherMatches(allocator, &compiled, text_runes);
+/// The error that an expression sees.
+pub fn evalError(err: Error) cel_env.EvalError {
+    return switch (err) {
+        error.InvalidPattern => value_mod.RuntimeError.TypeMismatch,
+        error.OutOfMemory => error.OutOfMemory,
+    };
 }
 
-fn compilePattern(allocator: std.mem.Allocator, pattern_text: []const u8) Error!Pattern {
-    const pattern_runes = try decodeUtf8(allocator, pattern_text);
-    defer allocator.free(pattern_runes);
+pub fn matches(allocator: std.mem.Allocator, text: []const u8, pattern_text: []const u8) Error!bool {
+    var program = try Program.compile(allocator, pattern_text);
+    defer program.deinit(allocator);
+    return programMatches(allocator, &program, text);
+}
 
-    var parser = Parser{
-        .allocator = allocator,
-        .pattern = pattern_runes,
-    };
-    return parser.parse();
+fn programMatches(allocator: std.mem.Allocator, program: *const Program, text: []const u8) Error!bool {
+    var searcher = try engine.Searcher.init(allocator, program, text);
+    defer searcher.deinit(allocator);
+    return searcher.exists();
 }
 
 // ---------------------------------------------------------------------------
 // Compile-time precompile interface for the matches() builtin.
 //
 // Allows the optimizer to compile a literal regex pattern once at program
-// creation time. The compiled Pattern is stored on the Program as an
-// opaque artifact and reused on every eval call, skipping re-parsing.
+// creation time. The CEL program keeps the compiled `engine.Program` as an
+// opaque artifact and every eval call reuses it, skipping re-parsing.
 // ---------------------------------------------------------------------------
 
 /// Called at compile time. args[0] is the receiver text (typically
@@ -91,8 +49,9 @@ pub fn prepareMatches(allocator: std.mem.Allocator, args: []const ?value_mod.Val
     if (args.len != 2) return error.Skip;
     const pattern_val = args[1] orelse return error.Skip;
     if (pattern_val != .string) return error.Skip;
-    const compiled = try compilePattern(allocator, pattern_val.string);
-    const ptr = try allocator.create(Pattern);
+    var compiled = try Program.compile(allocator, pattern_val.string);
+    errdefer compiled.deinit(allocator);
+    const ptr = try allocator.create(Program);
     ptr.* = compiled;
     return @ptrCast(ptr);
 }
@@ -104,22 +63,17 @@ pub fn evalMatchesPrepared(
     ctx: *anyopaque,
     args: []const value_mod.Value,
 ) cel_env.EvalError!value_mod.Value {
-    const pattern: *const Pattern = @ptrCast(@alignCast(ctx));
+    const program: *const Program = @ptrCast(@alignCast(ctx));
     if (args.len < 1 or args[0] != .string) return value_mod.RuntimeError.TypeMismatch;
-    const text_runes = decodeUtf8(allocator, args[0].string) catch return error.OutOfMemory;
-    defer allocator.free(text_runes);
-    const result = matcherMatches(allocator, pattern, text_runes) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return value_mod.RuntimeError.TypeMismatch,
-    };
+    const result = programMatches(allocator, program, args[0].string) catch |err| return evalError(err);
     return .{ .bool = result };
 }
 
 /// Called once when the Program is deinit'd.
 pub fn destroyMatchesPattern(allocator: std.mem.Allocator, ctx: *anyopaque) void {
-    const pattern: *Pattern = @ptrCast(@alignCast(ctx));
-    pattern.deinit();
-    allocator.destroy(pattern);
+    const program: *Program = @ptrCast(@alignCast(ctx));
+    program.deinit(allocator);
+    allocator.destroy(program);
 }
 
 pub const matches_precompile = cel_env.Precompile{
@@ -128,384 +82,45 @@ pub const matches_precompile = cel_env.Precompile{
     .destroy = destroyMatchesPattern,
 };
 
-const Parser = struct {
-    allocator: std.mem.Allocator,
-    pattern: []const u21,
-    pos: usize = 0,
-    scratch: std.ArrayListUnmanaged(Index) = .empty,
-
-    fn parse(self: *Parser) Error!Pattern {
-        var compiled = Pattern{
-            .allocator = self.allocator,
-            .root = undefined,
-        };
-        errdefer compiled.deinit();
-        defer self.scratch.deinit(self.allocator);
-
-        compiled.root = try self.parseAlternation(&compiled);
-        if (self.pos != self.pattern.len) return Error.InvalidPattern;
-        return compiled;
+/// The program of a function that returns match spans. A quantifier that
+/// prefers the shorter match has no meaning under longest match.
+fn compileLongest(allocator: std.mem.Allocator, pattern_text: []const u8) Error!Program {
+    var program = try Program.compile(allocator, pattern_text);
+    if (program.has_lazy) {
+        program.deinit(allocator);
+        return error.InvalidPattern;
     }
-
-    fn parseAlternation(self: *Parser, compiled: *Pattern) Error!Index {
-        var parts: std.ArrayListUnmanaged(Index) = .empty;
-        defer parts.deinit(self.allocator);
-
-        try parts.append(self.allocator, try self.parseConcat(compiled));
-        while (self.pos < self.pattern.len and self.pattern[self.pos] == '|') {
-            self.pos += 1;
-            try parts.append(self.allocator, try self.parseConcat(compiled));
-        }
-
-        if (parts.items.len == 1) return parts.items[0];
-        const range = try compiled.appendRange(parts.items);
-        return compiled.addNode(.{ .alt = range });
-    }
-
-    fn parseConcat(self: *Parser, compiled: *Pattern) Error!Index {
-        var parts: std.ArrayListUnmanaged(Index) = .empty;
-        defer parts.deinit(self.allocator);
-
-        while (self.pos < self.pattern.len) {
-            const rune = self.pattern[self.pos];
-            if (rune == ')' or rune == '|') break;
-            try parts.append(self.allocator, try self.parseQuantified(compiled));
-        }
-
-        if (parts.items.len == 0) return compiled.addNode(.empty);
-        if (parts.items.len == 1) return parts.items[0];
-        const range = try compiled.appendRange(parts.items);
-        return compiled.addNode(.{ .concat = range });
-    }
-
-    fn parseQuantified(self: *Parser, compiled: *Pattern) Error!Index {
-        const atom = try self.parseAtom(compiled);
-        if (self.pos >= self.pattern.len) return atom;
-
-        return switch (self.pattern[self.pos]) {
-            '*' => blk: {
-                self.pos += 1;
-                break :blk compiled.addNode(.{ .repeat = .{
-                    .child = atom,
-                    .min = 0,
-                    .max = null,
-                } });
-            },
-            '+' => blk: {
-                self.pos += 1;
-                break :blk compiled.addNode(.{ .repeat = .{
-                    .child = atom,
-                    .min = 1,
-                    .max = null,
-                } });
-            },
-            '?' => blk: {
-                self.pos += 1;
-                break :blk compiled.addNode(.{ .repeat = .{
-                    .child = atom,
-                    .min = 0,
-                    .max = 1,
-                } });
-            },
-            '{' => blk: {
-                self.pos += 1;
-                const min = try self.parseCount();
-                var max: ?usize = min;
-                if (self.pos >= self.pattern.len) return Error.InvalidPattern;
-                if (self.pattern[self.pos] == ',') {
-                    self.pos += 1;
-                    if (self.pos >= self.pattern.len) return Error.InvalidPattern;
-                    if (self.pattern[self.pos] == '}') {
-                        max = null;
-                    } else {
-                        max = try self.parseCount();
-                    }
-                }
-                if (self.pos >= self.pattern.len or self.pattern[self.pos] != '}') return Error.InvalidPattern;
-                self.pos += 1;
-                if (max) |upper| if (upper < min) return Error.InvalidPattern;
-                break :blk compiled.addNode(.{ .repeat = .{
-                    .child = atom,
-                    .min = min,
-                    .max = max,
-                } });
-            },
-            else => atom,
-        };
-    }
-
-    fn parseAtom(self: *Parser, compiled: *Pattern) Error!Index {
-        if (self.pos >= self.pattern.len) return Error.InvalidPattern;
-        const rune = self.pattern[self.pos];
-        switch (rune) {
-            '(' => {
-                self.pos += 1;
-                const expr = try self.parseAlternation(compiled);
-                if (self.pos >= self.pattern.len or self.pattern[self.pos] != ')') return Error.InvalidPattern;
-                self.pos += 1;
-                return expr;
-            },
-            ')' => return Error.InvalidPattern,
-            '.' => {
-                self.pos += 1;
-                return compiled.addNode(.any);
-            },
-            '\\' => {
-                self.pos += 1;
-                if (self.pos >= self.pattern.len) return Error.InvalidPattern;
-                const escaped = self.pattern[self.pos];
-                self.pos += 1;
-                return compiled.addNode(.{ .literal = escaped });
-            },
-            else => {
-                self.pos += 1;
-                return compiled.addNode(.{ .literal = rune });
-            },
-        }
-    }
-
-    fn parseCount(self: *Parser) Error!usize {
-        if (self.pos >= self.pattern.len or !isAsciiDigit(self.pattern[self.pos])) return Error.InvalidPattern;
-        var count: usize = 0;
-        while (self.pos < self.pattern.len and isAsciiDigit(self.pattern[self.pos])) : (self.pos += 1) {
-            const digit: usize = @intCast(self.pattern[self.pos] - '0');
-            count = std.math.add(usize, std.math.mul(usize, count, 10) catch return Error.InvalidPattern, digit) catch return Error.InvalidPattern;
-        }
-        return count;
-    }
-};
-
-fn matcherMatches(allocator: std.mem.Allocator, compiled: *const Pattern, text: []const u21) Error!bool {
-    var end_positions: std.ArrayListUnmanaged(usize) = .empty;
-    defer end_positions.deinit(allocator);
-
-    var start: usize = 0;
-    while (start <= text.len) : (start += 1) {
-        end_positions.clearRetainingCapacity();
-        try matchInto(allocator, compiled, compiled.root, text, start, &end_positions);
-        if (end_positions.items.len != 0) return true;
-    }
-    return false;
+    return program;
 }
 
-fn matchInto(
-    allocator: std.mem.Allocator,
-    compiled: *const Pattern,
-    node_index: Index,
-    text: []const u21,
-    start: usize,
-    out: *std.ArrayListUnmanaged(usize),
-) Error!void {
-    switch (compiled.nodes.items[@intFromEnum(node_index)]) {
-        .empty => try appendUnique(allocator, out, start),
-        .literal => |rune| {
-            if (start < text.len and text[start] == rune) {
-                try appendUnique(allocator, out, start + 1);
-            }
-        },
-        .any => {
-            if (start < text.len) try appendUnique(allocator, out, start + 1);
-        },
-        .concat => |range| {
-            var current: std.ArrayListUnmanaged(usize) = .empty;
-            defer current.deinit(allocator);
-            var next: std.ArrayListUnmanaged(usize) = .empty;
-            defer next.deinit(allocator);
-
-            try appendUnique(allocator, &current, start);
-            for (0..range.len) |i| {
-                next.clearRetainingCapacity();
-                const child = compiled.ranges.items[range.start + i];
-                for (current.items) |pos| {
-                    try matchInto(allocator, compiled, child, text, pos, &next);
-                }
-                current.clearRetainingCapacity();
-                for (next.items) |pos| {
-                    try appendUnique(allocator, &current, pos);
-                }
-                if (current.items.len == 0) break;
-            }
-            for (current.items) |pos| {
-                try appendUnique(allocator, out, pos);
-            }
-        },
-        .alt => |range| {
-            for (0..range.len) |i| {
-                try matchInto(allocator, compiled, compiled.ranges.items[range.start + i], text, start, out);
-            }
-        },
-        .repeat => |rep| try matchRepeat(allocator, compiled, rep, text, start, out),
-    }
-}
-
-fn matchRepeat(
-    allocator: std.mem.Allocator,
-    compiled: *const Pattern,
-    rep: Repeat,
-    text: []const u21,
-    start: usize,
-    out: *std.ArrayListUnmanaged(usize),
-) Error!void {
-    var frontier: std.ArrayListUnmanaged(usize) = .empty;
-    defer frontier.deinit(allocator);
-    var next: std.ArrayListUnmanaged(usize) = .empty;
-    defer next.deinit(allocator);
-
-    try appendUnique(allocator, &frontier, start);
-    var count: usize = 0;
-    while (true) {
-        if (count >= rep.min) {
-            for (frontier.items) |pos| {
-                try appendUnique(allocator, out, pos);
-            }
-        }
-        if (rep.max) |max| {
-            if (count >= max) break;
-        }
-
-        next.clearRetainingCapacity();
-        var any_progress = false;
-        for (frontier.items) |pos| {
-            var child_positions: std.ArrayListUnmanaged(usize) = .empty;
-            defer child_positions.deinit(allocator);
-            try matchInto(allocator, compiled, rep.child, text, pos, &child_positions);
-            for (child_positions.items) |child_pos| {
-                if (child_pos != pos) any_progress = true;
-                try appendUnique(allocator, &next, child_pos);
-            }
-        }
-        if (next.items.len == 0 or !any_progress) break;
-
-        frontier.clearRetainingCapacity();
-        for (next.items) |pos| {
-            try appendUnique(allocator, &frontier, pos);
-        }
-        count += 1;
-    }
-}
-
-fn appendUnique(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged(usize), val: usize) !void {
-    for (list.items) |existing| {
-        if (existing == val) return;
-    }
-    try list.append(allocator, val);
-}
-
-fn decodeUtf8(allocator: std.mem.Allocator, text: []const u8) Error![]u21 {
-    var out: std.ArrayListUnmanaged(u21) = .empty;
-    errdefer out.deinit(allocator);
-
-    var index: usize = 0;
-    while (index < text.len) {
-        const len = std.unicode.utf8ByteSequenceLength(text[index]) catch return Error.InvalidPattern;
-        if (index + len > text.len) return Error.InvalidPattern;
-        const rune = std.unicode.utf8Decode(text[index .. index + len]) catch return Error.InvalidPattern;
-        try out.append(allocator, rune);
-        index += len;
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-fn isAsciiDigit(rune: u21) bool {
-    return rune >= '0' and rune <= '9';
-}
-
-// ---------------------------------------------------------------------------
-// Match-position helpers (rune-index -> byte-index mapping)
-// ---------------------------------------------------------------------------
-
-/// A match span in byte coordinates.
-pub const Match = struct {
-    start: usize,
-    end: usize,
-};
-
-/// Build a rune-index -> byte-offset table. Entry i gives the byte offset of
-/// rune i; an extra sentinel at the end gives text.len.
-fn runeByteOffsets(allocator: std.mem.Allocator, text: []const u8) Error![]usize {
-    var offsets: std.ArrayListUnmanaged(usize) = .empty;
-    errdefer offsets.deinit(allocator);
-
-    var byte_idx: usize = 0;
-    while (byte_idx < text.len) {
-        try offsets.append(allocator, byte_idx);
-        const len = std.unicode.utf8ByteSequenceLength(text[byte_idx]) catch return Error.InvalidPattern;
-        byte_idx += len;
-    }
-    // Sentinel for end-of-string.
-    try offsets.append(allocator, text.len);
-    return offsets.toOwnedSlice(allocator);
-}
-
-/// Find the first match of `pattern_text` in `text`. Returns null if no match.
+/// Find the first match of `pattern_text` in `text`: the longest one at the
+/// leftmost start. Returns null if no match.
 pub fn findFirst(allocator: std.mem.Allocator, text: []const u8, pattern_text: []const u8) Error!?Match {
-    const pattern_runes = try decodeUtf8(allocator, pattern_text);
-    defer allocator.free(pattern_runes);
-
-    var parser = Parser{ .allocator = allocator, .pattern = pattern_runes };
-    var compiled = try parser.parse();
-    defer compiled.deinit();
-
-    const text_runes = try decodeUtf8(allocator, text);
-    defer allocator.free(text_runes);
-
-    const offsets = try runeByteOffsets(allocator, text);
-    defer allocator.free(offsets);
-
-    var end_positions: std.ArrayListUnmanaged(usize) = .empty;
-    defer end_positions.deinit(allocator);
-
-    var start: usize = 0;
-    while (start <= text_runes.len) : (start += 1) {
-        end_positions.clearRetainingCapacity();
-        try matchInto(allocator, &compiled, compiled.root, text_runes, start, &end_positions);
-        if (end_positions.items.len != 0) {
-            // Pick the longest match from this start position.
-            var best_end: usize = end_positions.items[0];
-            for (end_positions.items[1..]) |ep| {
-                if (ep > best_end) best_end = ep;
-            }
-            return .{ .start = offsets[start], .end = offsets[best_end] };
-        }
-    }
-    return null;
+    var program = try compileLongest(allocator, pattern_text);
+    defer program.deinit(allocator);
+    var searcher = try engine.Searcher.init(allocator, &program, text);
+    defer searcher.deinit(allocator);
+    return searcher.find(0);
 }
 
-/// Find all non-overlapping matches of `pattern_text` in `text`.
+/// Find all non-overlapping matches of `pattern_text` in `text`. An empty
+/// match may follow a match directly.
 pub fn findAll(allocator: std.mem.Allocator, text: []const u8, pattern_text: []const u8) Error![]Match {
-    const pattern_runes = try decodeUtf8(allocator, pattern_text);
-    defer allocator.free(pattern_runes);
-
-    var parser = Parser{ .allocator = allocator, .pattern = pattern_runes };
-    var compiled = try parser.parse();
-    defer compiled.deinit();
-
-    const text_runes = try decodeUtf8(allocator, text);
-    defer allocator.free(text_runes);
-
-    const offsets = try runeByteOffsets(allocator, text);
-    defer allocator.free(offsets);
+    var program = try compileLongest(allocator, pattern_text);
+    defer program.deinit(allocator);
+    var searcher = try engine.Searcher.init(allocator, &program, text);
+    defer searcher.deinit(allocator);
 
     var results: std.ArrayListUnmanaged(Match) = .empty;
     errdefer results.deinit(allocator);
-
-    var end_positions: std.ArrayListUnmanaged(usize) = .empty;
-    defer end_positions.deinit(allocator);
-
-    var start: usize = 0;
-    while (start <= text_runes.len) {
-        end_positions.clearRetainingCapacity();
-        try matchInto(allocator, &compiled, compiled.root, text_runes, start, &end_positions);
-        if (end_positions.items.len != 0) {
-            var best_end: usize = end_positions.items[0];
-            for (end_positions.items[1..]) |ep| {
-                if (ep > best_end) best_end = ep;
-            }
-            try results.append(allocator, .{ .start = offsets[start], .end = offsets[best_end] });
-            // Advance past this match; ensure forward progress.
-            start = if (best_end > start) best_end else start + 1;
-        } else {
-            start += 1;
+    var from: usize = 0;
+    while (from <= text.len) {
+        const match = try searcher.find(from) orelse break;
+        try results.append(allocator, match);
+        from = match.end;
+        // Step over one character after an empty match.
+        if (match.end == match.start) {
+            from += if (from < text.len) std.unicode.utf8ByteSequenceLength(text[from]) catch unreachable else 1;
         }
     }
     return results.toOwnedSlice(allocator);
@@ -532,7 +147,7 @@ fn installRegexLibrary(environment: *cel_env.Env) !void {
     _ = try environment.addFunction("findAll", true, &.{ str, str }, list_str, evalFindAllMatches);
     _ = try environment.addFunction("findAll", true, &.{ str, str, int }, list_str, evalFindAllLimit);
     _ = try environment.addFunction("regex.extract", false, &.{ str, str }, str, evalExtract);
-    _ = try environment.addFunction("regex.extractAll", false, &.{ str, str }, list_str, evalExtractAll);
+    _ = try environment.addFunction("regex.extractAll", false, &.{ str, str }, list_str, evalFindAllMatches);
     _ = try environment.addFunction("regex.replace", false, &.{ str, str, str }, str, evalReplace);
     _ = try environment.addFunction("regex.replaceN", false, &.{ str, str, str, int }, str, evalReplaceN);
 }
@@ -540,10 +155,7 @@ fn installRegexLibrary(environment: *cel_env.Env) !void {
 fn evalFind(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
     if (args.len != 2 or args[0] != .string or args[1] != .string)
         return value_mod.RuntimeError.TypeMismatch;
-    const m = findFirst(allocator, args[0].string, args[1].string) catch |err| switch (err) {
-        error.InvalidPattern => return value_mod.RuntimeError.TypeMismatch,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
+    const m = findFirst(allocator, args[0].string, args[1].string) catch |err| return evalError(err);
     if (m) |match| return .{ .string = try allocator.dupe(u8, args[0].string[match.start..match.end]) };
     return .{ .string = try allocator.dupe(u8, "") };
 }
@@ -564,10 +176,7 @@ fn evalFindAllWithLimit(
 ) cel_env.EvalError!value_mod.Value {
     if (args.len != 2 or args[0] != .string or args[1] != .string)
         return value_mod.RuntimeError.TypeMismatch;
-    const all = findAll(allocator, args[0].string, args[1].string) catch |err| switch (err) {
-        error.InvalidPattern => return value_mod.RuntimeError.TypeMismatch,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
+    const all = findAll(allocator, args[0].string, args[1].string) catch |err| return evalError(err);
     defer allocator.free(all);
 
     const bounded_len: usize = if (limit) |n|
@@ -575,16 +184,13 @@ fn evalFindAllWithLimit(
     else
         all.len;
 
-    var out: std.ArrayListUnmanaged(value_mod.Value) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
-    try out.ensureTotalCapacity(allocator, bounded_len);
+    var out: value_mod.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
+    try out.list.ensureTotalCapacity(allocator, bounded_len);
     for (all[0..bounded_len]) |m| {
-        out.appendAssumeCapacity(.{ .string = try allocator.dupe(u8, args[0].string[m.start..m.end]) });
+        out.list.appendAssumeCapacity(.{ .string = try allocator.dupe(u8, args[0].string[m.start..m.end]) });
     }
-    return .{ .list = out };
+    return out;
 }
 
 fn evalExtract(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
@@ -593,36 +199,10 @@ fn evalExtract(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_
     const text = args[0].string;
     const pattern = args[1].string;
 
-    const m = findFirst(allocator, text, pattern) catch |err| switch (err) {
-        error.InvalidPattern => return value_mod.RuntimeError.TypeMismatch,
-        error.OutOfMemory => return error.OutOfMemory,
-    } orelse return value_mod.RuntimeError.NoMatchingOverload;
+    const found = findFirst(allocator, text, pattern) catch |err| return evalError(err);
+    const m = found orelse return value_mod.RuntimeError.NoMatchingOverload;
 
     return .{ .string = try allocator.dupe(u8, text[m.start..m.end]) };
-}
-
-fn evalExtractAll(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
-    if (args.len != 2 or args[0] != .string or args[1] != .string)
-        return value_mod.RuntimeError.TypeMismatch;
-    const text = args[0].string;
-    const pattern = args[1].string;
-
-    const all = findAll(allocator, text, pattern) catch |err| switch (err) {
-        error.InvalidPattern => return value_mod.RuntimeError.TypeMismatch,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer allocator.free(all);
-
-    var out: std.ArrayListUnmanaged(value_mod.Value) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
-    try out.ensureTotalCapacity(allocator, all.len);
-    for (all) |m| {
-        out.appendAssumeCapacity(.{ .string = try allocator.dupe(u8, text[m.start..m.end]) });
-    }
-    return .{ .list = out };
 }
 
 fn evalReplace(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
@@ -647,10 +227,7 @@ fn replaceImpl(
     replacement: []const u8,
     max_count: usize,
 ) cel_env.EvalError!value_mod.Value {
-    const all = findAll(allocator, text, pattern) catch |err| switch (err) {
-        error.InvalidPattern => return value_mod.RuntimeError.TypeMismatch,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
+    const all = findAll(allocator, text, pattern) catch |err| return evalError(err);
     defer allocator.free(all);
 
     const limit = @min(all.len, max_count);
@@ -749,12 +326,12 @@ test "matches with unicode patterns" {
 
 test "matches rejects invalid regex patterns" {
     const invalid_patterns = [_][]const u8{
-        "(abc",   // unclosed group
-        "abc)",   // unmatched close paren
-        "\\",     // trailing backslash
-        "a{",     // unclosed brace
+        "(abc", // unclosed group
+        "abc)", // unmatched close paren
+        "\\", // trailing backslash
+        "a{", // unclosed brace
         "a{3,1}", // max < min
-        "a{}",    // empty braces
+        "a{}", // empty braces
     };
     for (invalid_patterns) |pattern| {
         try std.testing.expectError(Error.InvalidPattern, matches(std.testing.allocator, "test", pattern));
@@ -945,4 +522,160 @@ test "find helpers reject invalid patterns" {
     defer bad_pattern.deinit(std.testing.allocator);
 
     try std.testing.expectError(value_mod.RuntimeError.TypeMismatch, evalFind(std.testing.allocator, &.{ text, bad_pattern }));
+}
+
+test {
+    _ = @import("regex_table_test.zig");
+}
+
+fn repeated(comptime unit: []const u8, comptime count: usize) *const [unit.len * count]u8 {
+    const units: [count][unit.len]u8 = @splat(unit[0..unit.len].*);
+    return @ptrCast(&units);
+}
+
+test "nested repeats of nullable groups finish on long text" {
+    const gpa = std.testing.allocator;
+    const text = repeated("a", 10_000);
+    const started = std.Io.Clock.awake.now(std.testing.io);
+    try std.testing.expect(try matches(gpa, text, "(a*)*"));
+    try std.testing.expect(!try matches(gpa, text, "(a|a)*b"));
+    try std.testing.expect(try matches(gpa, text, "(a+)+$"));
+    try std.testing.expect(!try matches(gpa, text ++ "!", "(a+)+$"));
+    try std.testing.expectEqual(Match{ .start = 0, .end = text.len }, (try findFirst(gpa, text, "(a*)*")).?);
+    try std.testing.expect(started.untilNow(std.testing.io, .awake).toMilliseconds() < 1000);
+}
+
+test "regex limits on group depth, repeat counts and program size" {
+    const gpa = std.testing.allocator;
+    try std.testing.expect(try matches(gpa, "a", repeated("(", 250) ++ "a" ++ repeated(")", 250)));
+    try std.testing.expectError(error.InvalidPattern, matches(gpa, "a", repeated("(", 251) ++ "a" ++ repeated(")", 251)));
+    for ([_][]const u8{ "(", "(?:", "(?i:", "(?P<n>" }) |opening| {
+        const deep = try gpa.alloc(u8, opening.len * 1_000_000);
+        defer gpa.free(deep);
+        for (0..1_000_000) |i| @memcpy(deep[i * opening.len ..][0..opening.len], opening);
+        try std.testing.expectError(error.InvalidPattern, matches(gpa, "a", deep));
+    }
+    // 10,000 instructions, of which one is the final `match`.
+    try std.testing.expect(try matches(gpa, repeated("a", 9999), repeated("a{1000}", 9) ++ "a{999}"));
+    for ([_][]const u8{
+        repeated("a{1000}", 10),
+        "((a{1000}){1000}){1000}",
+        "(((((a?){1000}){1000}){1000}){1000}){1000}",
+        repeated("a", 10_000),
+        repeated("|", 10_000),
+    }) |pattern| {
+        try std.testing.expectError(error.InvalidPattern, matches(gpa, "a", pattern));
+    }
+    // Copies of an empty group cost nothing.
+    try std.testing.expect(try matches(gpa, "x", "((((?:){1000}){1000}){1000}){1000}x"));
+}
+
+test "regex compile time does not multiply the length by the program size" {
+    const gpa = std.testing.allocator;
+    var pattern: std.ArrayList(u8) = .empty;
+    defer pattern.deinit(gpa);
+    const started = std.Io.Clock.awake.now(std.testing.io);
+
+    // Items that write no instruction, inside repeats that copy 9,000 times.
+    for ([_][]const u8{ "()", "(?:)", "a{0}", "(()(){0})" }) |empty| {
+        pattern.clearRetainingCapacity();
+        try pattern.appendSlice(gpa, "(?:(?:");
+        for (0..50_000) |_| try pattern.appendSlice(gpa, empty);
+        try pattern.appendSlice(gpa, "a){1000}){9}");
+        try std.testing.expect(try matches(gpa, repeated("a", 9000), pattern.items));
+    }
+
+    // `[:` with no `:]` after it is two members, in one class and in many.
+    for ([_][3][]const u8{ .{ "[", "[:", "x]" }, .{ "", "[[:x]", "" } }) |shape| {
+        pattern.clearRetainingCapacity();
+        try pattern.appendSlice(gpa, shape[0]);
+        for (0..50_000) |_| try pattern.appendSlice(gpa, shape[1]);
+        try pattern.appendSlice(gpa, shape[2]);
+        _ = matches(gpa, "x", pattern.items) catch |err| switch (err) {
+            // The many classes are above the program size.
+            error.InvalidPattern => {},
+            error.OutOfMemory => return err,
+        };
+    }
+
+    try std.testing.expect(started.untilNow(std.testing.io, .awake).toMilliseconds() < 5000);
+}
+
+test "regex empty items keep their meaning" {
+    const gpa = std.testing.allocator;
+    // A repeat applies to an empty group that ends a sequence.
+    for ([_][]const u8{ "^()*a$", "^a()(){0}b{0}$", "^(?:){2}a()?$" }) |pattern| {
+        errdefer std.debug.print("pattern {s}\n", .{pattern});
+        try std.testing.expect(try matches(gpa, "a", pattern));
+    }
+}
+
+test "a repeat count may have leading zeros" {
+    try std.testing.expect(try matches(std.testing.allocator, "aa", "^a{02}$"));
+}
+
+test "findAll keeps an empty match that follows a match" {
+    const all = try findAll(std.testing.allocator, "baaaé", "a*");
+    defer std.testing.allocator.free(all);
+    try std.testing.expectEqualSlices(Match, &.{
+        .{ .start = 0, .end = 0 },
+        .{ .start = 1, .end = 4 },
+        .{ .start = 4, .end = 4 },
+        .{ .start = 6, .end = 6 },
+    }, all);
+}
+
+test "matches on invalid UTF-8 text is a type mismatch, optimized or not" {
+    const cel = @import("../cel.zig");
+    const gpa = std.testing.allocator;
+
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    try environment.addVarTyped("s", environment.types.builtins.string_type);
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try activation.putString("s", "a\xFF");
+
+    inline for (.{ cel.compile, cel.compileOptimized }) |compile| {
+        var alone = try compile(gpa, &environment, "s.matches('a')");
+        defer alone.deinit();
+        try std.testing.expectError(value_mod.RuntimeError.TypeMismatch, cel.evaluate(gpa, &alone, &activation, .{}));
+
+        var absorbed = try compile(gpa, &environment, "s.matches('a') || true");
+        defer absorbed.deinit();
+        var result = try cel.evaluate(gpa, &absorbed, &activation, .{});
+        defer result.deinit(gpa);
+        try std.testing.expect(result.bool);
+    }
+}
+
+fn searchAndFree(allocator: std.mem.Allocator, text: []const u8, pattern: []const u8) !void {
+    _ = try matches(allocator, text, pattern);
+    const all = try findAll(allocator, text, pattern);
+    allocator.free(all);
+}
+
+fn prepareAndEval(allocator: std.mem.Allocator, pattern: []const u8) !void {
+    const prepared = try prepareMatches(allocator, &.{ null, .{ .string = @constCast(pattern) } });
+    defer destroyMatchesPattern(allocator, prepared);
+    _ = try evalMatchesPrepared(allocator, prepared, &.{.{ .string = @constCast("abab") }});
+}
+
+fn libraryCallsAndFree(allocator: std.mem.Allocator) !void {
+    for ([_]*const fn (std.mem.Allocator, []const value_mod.Value) cel_env.EvalError!value_mod.Value{
+        evalFind,
+        evalFindAllMatches,
+        evalExtract,
+    }) |function| {
+        try alloc_check.callAndFree(allocator, function, &.{ .{ .string = @constCast("abab") }, .{ .string = @constCast("ab") } });
+    }
+    try alloc_check.callAndFree(allocator, evalReplace, &.{ .{ .string = @constCast("abab") }, .{ .string = @constCast("ab") }, .{ .string = @constCast("c") } });
+}
+
+test "regex functions report each allocation failure as OutOfMemory" {
+    const gpa = std.testing.allocator;
+    const pattern = "(?i)[^x]\\W*(a|b){2,}";
+    try std.testing.checkAllAllocationFailures(gpa, searchAndFree, .{ "abab ab!ab", pattern });
+    try std.testing.checkAllAllocationFailures(gpa, prepareAndEval, .{pattern});
+    try std.testing.checkAllAllocationFailures(gpa, libraryCallsAndFree, .{});
 }

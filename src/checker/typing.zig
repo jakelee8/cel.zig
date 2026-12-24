@@ -2,6 +2,75 @@ const std = @import("std");
 const schema = @import("../env/schema.zig");
 const types = @import("../env/types.zig");
 
+pub const TypeMapping = struct {
+    param: types.TypeRef,
+    replacement: types.TypeRef,
+};
+
+/// The type that each type parameter stands for, with a log of the changes so
+/// that a failed match can be undone.
+pub const TypeMappings = struct {
+    /// A null value is a parameter whose mapping was rolled back.
+    replacements: std.AutoHashMapUnmanaged(types.TypeRef, ?types.TypeRef) = .empty,
+    log: std.ArrayListUnmanaged(Change) = .empty,
+
+    const Change = struct {
+        param: types.TypeRef,
+        previous: ?types.TypeRef,
+    };
+
+    pub fn deinit(self: *TypeMappings, allocator: std.mem.Allocator) void {
+        self.replacements.deinit(allocator);
+        self.log.deinit(allocator);
+    }
+
+    pub fn mark(self: *const TypeMappings) usize {
+        return self.log.items.len;
+    }
+
+    /// Restores the mappings that held when `mark` returned `to`.
+    pub fn rollback(self: *TypeMappings, to: usize) void {
+        while (self.log.items.len > to) {
+            const change = self.log.pop().?;
+            self.replacements.getPtr(change.param).?.* = change.previous;
+        }
+    }
+
+    pub fn get(self: *const TypeMappings, param: types.TypeRef) ?types.TypeRef {
+        return self.replacements.get(param) orelse null;
+    }
+
+    pub fn set(self: *TypeMappings, allocator: std.mem.Allocator, param: types.TypeRef, replacement: types.TypeRef) std.mem.Allocator.Error!void {
+        try self.log.ensureUnusedCapacity(allocator, 1);
+        const entry = try self.replacements.getOrPut(allocator, param);
+        self.log.appendAssumeCapacity(.{
+            .param = param,
+            .previous = if (entry.found_existing) entry.value_ptr.* else null,
+        });
+        entry.value_ptr.* = replacement;
+    }
+
+    /// The end of the chain of mappings that starts at `ty`.
+    pub fn chainEnd(self: *const TypeMappings, ty: types.TypeRef) types.TypeRef {
+        var end = ty;
+        while (self.get(end)) |next| end = next;
+        return end;
+    }
+
+    /// `chainEnd`, which also points each link of the chain at it, so that the
+    /// next walk takes one step.
+    pub fn resolve(self: *TypeMappings, allocator: std.mem.Allocator, ty: types.TypeRef) std.mem.Allocator.Error!types.TypeRef {
+        const end = self.chainEnd(ty);
+        var link = ty;
+        while (link != end) {
+            const next = self.get(link).?;
+            if (next != end) try self.set(allocator, link, end);
+            link = next;
+        }
+        return end;
+    }
+};
+
 pub fn optionalInnerType(self: anytype, ty: types.TypeRef) ?types.TypeRef {
     return self.env.types.optionalInner(ty);
 }
@@ -22,17 +91,17 @@ pub fn unwrapWrapperType(self: anytype, ref: types.TypeRef) ?types.TypeRef {
 }
 
 pub fn joinTypes(comptime ErrorType: type, self: anytype, previous: types.TypeRef, current: types.TypeRef) ErrorType!types.TypeRef {
-    const mark = self.type_mappings.items.len;
+    const mark = self.type_mappings.mark();
     if (try isAssignableType(ErrorType, self, previous, current)) {
         return mostGeneral(ErrorType, self, previous, current);
     }
 
-    self.type_mappings.items.len = mark;
+    self.type_mappings.rollback(mark);
     if (try isAssignableType(ErrorType, self, current, previous)) {
         return mostGeneral(ErrorType, self, current, previous);
     }
 
-    self.type_mappings.items.len = mark;
+    self.type_mappings.rollback(mark);
     return self.env.types.builtins.dyn_type;
 }
 
@@ -43,49 +112,49 @@ pub fn newTypeVar(comptime ErrorType: type, self: anytype) ErrorType!types.TypeR
     return self.env.types.typeParamOf(name);
 }
 
-pub fn lookupTypeMapping(self: anytype, param: types.TypeRef) ?types.TypeRef {
-    for (self.type_mappings.items) |mapping| {
-        if (mapping.param == param) return mapping.replacement;
-    }
-    return null;
-}
-
-pub fn setTypeMapping(comptime ErrorType: type, self: anytype, param: types.TypeRef, replacement: types.TypeRef) ErrorType!void {
-    for (self.type_mappings.items) |*mapping| {
-        if (mapping.param == param) {
-            mapping.replacement = replacement;
-            return;
-        }
-    }
-    try self.type_mappings.append(self.allocator, .{
-        .param = param,
-        .replacement = replacement,
-    });
-}
-
 pub fn substituteType(comptime ErrorType: type, self: anytype, ty: types.TypeRef, type_param_to_dyn: bool) ErrorType!types.TypeRef {
-    if (lookupTypeMapping(self, ty)) |mapped| {
-        return substituteType(ErrorType, self, mapped, type_param_to_dyn);
+    var budget: u32 = types.max_derived_type_size;
+    return substituteWithin(ErrorType, self, ty, type_param_to_dyn, types.max_derived_type_depth - 1, &budget);
+}
+
+/// `room` is the number of types that may still nest in one another above a
+/// leaf, and `budget` the number of types with children that the walk may
+/// still enter. The overlay limits the types that it holds, but the walk goes
+/// through the mappings before it builds one: a chain of them is as long as the
+/// expression makes it, and a parameter in two places doubles the walk at each
+/// level. No type within the limits runs out of either.
+fn substituteWithin(comptime ErrorType: type, self: anytype, ty: types.TypeRef, type_param_to_dyn: bool, room: u32, budget: *u32) ErrorType!types.TypeRef {
+    const target = try self.type_mappings.resolve(self.allocator, ty);
+    const spec = self.env.types.spec(target);
+    switch (spec) {
+        .list, .map, .abstract, .wrapper => {
+            if (room == 0 or budget.* == 0) {
+                // A declared type holds no type parameter of this compile.
+                return if (self.env.types.isDeclared(target)) target else self.env.types.builtins.dyn_type;
+            }
+            budget.* -= 1;
+        },
+        else => {},
     }
 
-    return switch (self.env.types.spec(ty)) {
-        .type_param => if (type_param_to_dyn) self.env.types.builtins.dyn_type else ty,
-        .list => |elem| self.env.types.listOf(try substituteType(ErrorType, self, elem, type_param_to_dyn)),
+    return switch (spec) {
+        .type_param => if (type_param_to_dyn) self.env.types.builtins.dyn_type else target,
+        .list => |elem| self.env.types.listOf(try substituteWithin(ErrorType, self, elem, type_param_to_dyn, room - 1, budget)),
         .map => |pair| self.env.types.mapOf(
-            try substituteType(ErrorType, self, pair.key, type_param_to_dyn),
-            try substituteType(ErrorType, self, pair.value, type_param_to_dyn),
+            try substituteWithin(ErrorType, self, pair.key, type_param_to_dyn, room - 1, budget),
+            try substituteWithin(ErrorType, self, pair.value, type_param_to_dyn, room - 1, budget),
         ),
         .abstract => |abstract_ty| blk: {
             var params: std.ArrayListUnmanaged(types.TypeRef) = .empty;
             defer params.deinit(self.allocator);
             try params.ensureTotalCapacity(self.allocator, abstract_ty.params.len);
             for (abstract_ty.params) |param| {
-                params.appendAssumeCapacity(try substituteType(ErrorType, self, param, type_param_to_dyn));
+                params.appendAssumeCapacity(try substituteWithin(ErrorType, self, param, type_param_to_dyn, room - 1, budget));
             }
             break :blk try self.env.types.abstractOfParams(abstract_ty.name, params.items);
         },
-        .wrapper => |inner| self.env.types.wrapperOf(try substituteType(ErrorType, self, inner, type_param_to_dyn)),
-        else => ty,
+        .wrapper => |inner| self.env.types.wrapperOf(try substituteWithin(ErrorType, self, inner, type_param_to_dyn, room - 1, budget)),
+        else => target,
     };
 }
 
@@ -143,50 +212,52 @@ pub fn isNullableType(self: anytype, ty: types.TypeRef) bool {
 }
 
 pub fn notReferencedIn(self: anytype, param: types.TypeRef, within: types.TypeRef) bool {
-    if (param == within) return false;
-    if (lookupTypeMapping(self, within)) |mapped| {
-        return notReferencedIn(self, param, mapped);
-    }
+    return notReferencedWithin(self, param, within, types.max_derived_type_depth);
+}
 
-    return switch (self.env.types.spec(within)) {
-        .list => |elem| notReferencedIn(self, param, elem),
-        .map => |pair| notReferencedIn(self, param, pair.key) and notReferencedIn(self, param, pair.value),
+/// A chain deeper than `room` counts as a reference: the binding is refused.
+fn notReferencedWithin(self: anytype, param: types.TypeRef, within: types.TypeRef, room: u32) bool {
+    const end = self.type_mappings.chainEnd(within);
+    if (param == end) return false;
+    if (room == 0) return self.env.types.isDeclared(end);
+
+    return switch (self.env.types.spec(end)) {
+        .list => |elem| notReferencedWithin(self, param, elem, room - 1),
+        .map => |pair| notReferencedWithin(self, param, pair.key, room - 1) and notReferencedWithin(self, param, pair.value, room - 1),
         .abstract => |abstract_ty| blk: {
             for (abstract_ty.params) |item| {
-                if (!notReferencedIn(self, param, item)) break :blk false;
+                if (!notReferencedWithin(self, param, item, room - 1)) break :blk false;
             }
             break :blk true;
         },
-        .wrapper => |inner| notReferencedIn(self, param, inner),
+        .wrapper => |inner| notReferencedWithin(self, param, inner, room - 1),
         else => true,
     };
 }
 
+/// Binds `param`, a type parameter with no mapping, to `candidate`.
 pub fn bindTypeParam(comptime ErrorType: type, self: anytype, param: types.TypeRef, candidate: types.TypeRef) ErrorType!bool {
     if (param == candidate) return true;
-    if (lookupTypeMapping(self, param)) |existing| {
-        const mark = self.type_mappings.items.len;
-        if (try isAssignableType(ErrorType, self, existing, candidate)) {
-            try setTypeMapping(ErrorType, self, param, try mostGeneral(ErrorType, self, existing, candidate));
-            return true;
-        }
-        self.type_mappings.items.len = mark;
-        if (try isAssignableType(ErrorType, self, candidate, existing)) {
-            try setTypeMapping(ErrorType, self, param, try mostGeneral(ErrorType, self, candidate, existing));
-            return true;
-        }
-        self.type_mappings.items.len = mark;
-        return false;
-    }
-
     if (!notReferencedIn(self, param, candidate)) return false;
-    try setTypeMapping(ErrorType, self, param, candidate);
+    try self.type_mappings.set(self.allocator, param, candidate);
     return true;
 }
 
 pub fn isAssignableType(comptime ErrorType: type, self: anytype, expected: types.TypeRef, actual: types.TypeRef) ErrorType!bool {
     const resolved_expected = try substituteType(ErrorType, self, expected, false);
     const resolved_actual = try substituteType(ErrorType, self, actual, false);
+    return isAssignableSubstituted(ErrorType, self, resolved_expected, resolved_actual, self.type_mappings.mark());
+}
+
+/// `isAssignableType` for two types that are parts of types substituted when
+/// the log of mappings ended at `mark`. Only a later mapping can change them: a
+/// substitution at each level would take time quadratic in their depth.
+fn isAssignablePart(comptime ErrorType: type, self: anytype, expected: types.TypeRef, actual: types.TypeRef, mark: usize) ErrorType!bool {
+    if (self.type_mappings.mark() != mark) return isAssignableType(ErrorType, self, expected, actual);
+    return isAssignableSubstituted(ErrorType, self, expected, actual, mark);
+}
+
+fn isAssignableSubstituted(comptime ErrorType: type, self: anytype, resolved_expected: types.TypeRef, resolved_actual: types.TypeRef, mark: usize) ErrorType!bool {
     if (resolved_expected == resolved_actual) return true;
 
     const expected_spec = self.env.types.spec(resolved_expected);
@@ -199,12 +270,12 @@ pub fn isAssignableType(comptime ErrorType: type, self: anytype, expected: types
 
     return switch (expected_spec) {
         .list => |expected_elem| switch (actual_spec) {
-            .list => |actual_elem| try isAssignableType(ErrorType, self, expected_elem, actual_elem),
+            .list => |actual_elem| try isAssignablePart(ErrorType, self, expected_elem, actual_elem, mark),
             else => false,
         },
         .map => |expected_map| switch (actual_spec) {
-            .map => |actual_map| (try isAssignableType(ErrorType, self, expected_map.key, actual_map.key)) and
-                (try isAssignableType(ErrorType, self, expected_map.value, actual_map.value)),
+            .map => |actual_map| (try isAssignablePart(ErrorType, self, expected_map.key, actual_map.key, mark)) and
+                (try isAssignablePart(ErrorType, self, expected_map.value, actual_map.value, mark)),
             else => false,
         },
         .abstract => |expected_opaque| switch (actual_spec) {
@@ -212,24 +283,24 @@ pub fn isAssignableType(comptime ErrorType: type, self: anytype, expected: types
                 if (!std.mem.eql(u8, expected_opaque.name, actual_opaque.name)) break :blk false;
                 if (expected_opaque.params.len != actual_opaque.params.len) break :blk false;
                     for (expected_opaque.params, actual_opaque.params) |expected_param, actual_param| {
-                        if (!(try isAssignableType(ErrorType, self, expected_param, actual_param))) break :blk false;
+                        if (!(try isAssignablePart(ErrorType, self, expected_param, actual_param, mark))) break :blk false;
                     }
                     break :blk true;
                 },
                 else => false,
             },
         .wrapper => |expected_inner| switch (actual_spec) {
-            .wrapper => |actual_inner| try isAssignableType(ErrorType, self, expected_inner, actual_inner),
-            else => try isAssignableType(ErrorType, self, expected_inner, resolved_actual),
+            .wrapper => |actual_inner| try isAssignablePart(ErrorType, self, expected_inner, actual_inner, mark),
+            else => try isAssignablePart(ErrorType, self, expected_inner, resolved_actual, mark),
         },
         else => false,
     };
 }
 
-pub fn isFieldAssignmentValid(self: anytype, field: *const schema.FieldDecl, expr_ty: types.TypeRef) bool {
-    const mark = self.type_mappings.items.len;
-    if (isAssignableType(anyerror, self, field.ty, expr_ty) catch false) return true;
-    self.type_mappings.items.len = mark;
+pub fn isFieldAssignmentValid(comptime ErrorType: type, self: anytype, field: *const schema.FieldDecl, expr_ty: types.TypeRef) ErrorType!bool {
+    const mark = self.type_mappings.mark();
+    if (try isAssignableType(ErrorType, self, field.ty, expr_ty)) return true;
+    self.type_mappings.rollback(mark);
     if (self.env.types.spec(expr_ty) == .null_type) {
         return switch (field.encoding) {
             .singular => |raw| switch (raw) {
@@ -259,19 +330,13 @@ pub fn isValidMapKey(self: anytype, ref: types.TypeRef) bool {
 const TestContext = struct {
     env: *TestEnv,
     allocator: std.mem.Allocator,
-    type_mappings: std.ArrayListUnmanaged(TypeMapping),
+    type_mappings: TypeMappings = .{},
     free_type_var_counter: u32 = 0,
-
-    const TypeMapping = struct {
-        param: types.TypeRef,
-        replacement: types.TypeRef,
-    };
 
     fn init(allocator: std.mem.Allocator, test_env: *TestEnv) TestContext {
         return .{
             .env = test_env,
             .allocator = allocator,
-            .type_mappings = .empty,
         };
     }
 
@@ -348,7 +413,7 @@ test "joinTypes" {
         .{ .a = b.bool_type, .bb = b.double_type, .expected = b.dyn_type },
     };
     for (cases) |case| {
-        ctx.type_mappings.items.len = 0;
+        ctx.type_mappings.rollback(0);
         const result = try joinTypes(anyerror, &ctx, case.a, case.bb);
         try std.testing.expectEqual(case.expected, result);
     }
@@ -376,7 +441,7 @@ test "isAssignableType" {
         .{ .expected = wrapped, .actual = b.int_type },          // wrapper unwraps
     };
     for (true_cases) |case| {
-        ctx.type_mappings.items.len = 0;
+        ctx.type_mappings.rollback(0);
         try std.testing.expect(try isAssignableType(anyerror, &ctx, case.expected, case.actual));
     }
 
@@ -387,7 +452,7 @@ test "isAssignableType" {
         .{ .expected = b.int_type, .actual = b.null_type },
     };
     for (false_cases) |case| {
-        ctx.type_mappings.items.len = 0;
+        ctx.type_mappings.rollback(0);
         try std.testing.expect(!try isAssignableType(anyerror, &ctx, case.expected, case.actual));
     }
 }
@@ -443,4 +508,26 @@ test "isEqualOrLessSpecific" {
         .{ .a = list_int, .b = list_dyn },
     };
     for (false_cases) |case| try std.testing.expect(!isEqualOrLessSpecific(&ctx, case.a, case.b));
+}
+
+test "type mapping rollback restores overwritten mappings" {
+    var provider = try types.TypeProvider.init(std.testing.allocator);
+    defer provider.deinit();
+    const a = try provider.typeParamOf("A");
+    const b = try provider.typeParamOf("B");
+    const c = try provider.typeParamOf("C");
+    var mappings: TypeMappings = .{};
+    defer mappings.deinit(std.testing.allocator);
+
+    try mappings.set(std.testing.allocator, a, b);
+    try mappings.set(std.testing.allocator, b, c);
+    const mark = mappings.mark();
+    try mappings.set(std.testing.allocator, c, provider.builtins.int_type);
+    // The walk from `a` points `a` and `b` at the end of the chain.
+    try std.testing.expectEqual(provider.builtins.int_type, try mappings.resolve(std.testing.allocator, a));
+    mappings.rollback(mark);
+
+    try std.testing.expectEqual(b, mappings.get(a).?);
+    try std.testing.expectEqual(c, mappings.get(b).?);
+    try std.testing.expectEqual(null, mappings.get(c));
 }

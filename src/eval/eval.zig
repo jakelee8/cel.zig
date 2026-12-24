@@ -1,4 +1,3 @@
-const builtin = @import("builtin");
 const std = @import("std");
 const activation_mod = @import("activation.zig");
 const ast = @import("../parse/ast.zig");
@@ -8,9 +7,12 @@ const checker = @import("../checker/check.zig");
 pub const decorator_mod = @import("decorator.zig");
 const env = @import("../env/env.zig");
 const InlineList = @import("../util/inline_list.zig").InlineList;
+const limits = @import("limits.zig");
+const mergeSort = @import("../util/sort.zig").mergeSort;
 const partial = @import("partial.zig");
 const protobuf = @import("../library/protobuf.zig");
 const scratch_mod = @import("scratch.zig");
+const static_bool = @import("../compiler/static_bool.zig");
 const stdlib = @import("../library/stdlib.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
@@ -24,6 +26,10 @@ pub const Activation = activation_mod.Activation;
 
 const LocalBinding = scratch_mod.LocalBinding;
 
+/// How many containers a value that an evaluation copies may nest. Comparing
+/// and freeing a value recurse once per level, so this bounds their stack use.
+const max_value_depth = 256;
+
 pub const EvalState = scratch_mod.EvalState;
 pub const EvalScratch = scratch_mod.EvalScratch;
 pub const TrackedResult = scratch_mod.TrackedResult;
@@ -34,22 +40,6 @@ pub const EvalOptions = struct {
     exhaustive: bool = false,
     decorators: []const Decorator = &.{},
 };
-
-fn monotonicNowNs() u64 {
-    if (comptime builtin.os.tag == .freestanding) {
-        // No monotonic clock without an OS; deadlines are not enforced.
-        return 0;
-    } else {
-        const clock_id: std.c.clockid_t = switch (builtin.os.tag) {
-            .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => .UPTIME_RAW,
-            else => .MONOTONIC,
-        };
-        var ts: std.c.timespec = undefined;
-        const rc = std.c.clock_gettime(clock_id, &ts);
-        std.debug.assert(rc == 0);
-        return (@as(u64, @intCast(ts.sec)) * std.time.ns_per_s) + @as(u64, @intCast(ts.nsec));
-    }
-}
 
 pub fn eval(
     allocator: std.mem.Allocator,
@@ -65,19 +55,21 @@ pub fn evalWithOptions(
     activation: *const Activation,
     options: EvalOptions,
 ) env.EvalError!value.Value {
-    var evaluator = Evaluator{
-        .allocator = allocator,
-        .binding_storage_allocator = allocator,
-        .program = program,
-        .activation = activation,
-        .state = null,
-        .cost_budget = options.budget,
-        .exhaustive = options.exhaustive,
-        .decorators = options.decorators,
-        .deadline = if (comptime builtin.os.tag == .freestanding) null else if (options.deadline_ns) |ns| monotonicNowNs() +| ns else null,
-    };
-    defer evaluator.deinit();
-    return evaluator.evalNode(program.ast.root.?);
+    var evaluator: Evaluator = .create(allocator, program, activation, options);
+    return evaluator.runWithOptions(options);
+}
+
+/// Evaluates within the limits of `meter`, which the caller can share between
+/// evaluations. The meter's child allocates the values of the evaluation, and
+/// `allocator` the result.
+pub fn evalMetered(
+    meter: *limits.Meter,
+    allocator: std.mem.Allocator,
+    program: *const compiler_program.Program,
+    activation: *const Activation,
+) env.EvalError!value.Value {
+    var evaluator: Evaluator = .create(meter.child, program, activation, .{});
+    return evaluator.run(meter, allocator);
 }
 
 // Convenience wrappers for backward compat — delegate to evalWithOptions
@@ -102,45 +94,51 @@ pub fn evalWithScratch(
     program: *const compiler_program.Program,
     activation: *const Activation,
 ) env.EvalError!value.Value {
-    scratch.prepareBindings(true);
-    var evaluator = Evaluator{
-        .allocator = scratch.transientAllocator(),
-        .program = program,
-        .activation = activation,
-        .state = null,
-        .binding_storage_allocator = scratch.allocator,
-        .local_bindings = scratch.local_bindings,
-        .borrowed_bindings = true,
-    };
-    defer {
-        evaluator.deinit();
-        scratch.local_bindings = evaluator.local_bindings;
-    }
-    var result = try evaluator.evalNode(program.ast.root.?);
-    defer result.deinit(scratch.transientAllocator());
-    return try result.clone(scratch.allocator);
+    return evalWithScratchOptions(scratch, program, activation, .{});
 }
 
+pub fn evalWithScratchOptions(
+    scratch: *EvalScratch,
+    program: *const compiler_program.Program,
+    activation: *const Activation,
+    options: EvalOptions,
+) env.EvalError!value.Value {
+    return evalInScratch(scratch, program, activation, options, scratch.allocator);
+}
+
+/// The result is valid until the next evaluation with `scratch`.
 pub fn evalBorrowedWithScratch(
     scratch: *EvalScratch,
     program: *const compiler_program.Program,
     activation: *const Activation,
 ) env.EvalError!value.Value {
+    return evalBorrowedWithScratchOptions(scratch, program, activation, .{});
+}
+
+pub fn evalBorrowedWithScratchOptions(
+    scratch: *EvalScratch,
+    program: *const compiler_program.Program,
+    activation: *const Activation,
+    options: EvalOptions,
+) env.EvalError!value.Value {
+    return evalInScratch(scratch, program, activation, options, null);
+}
+
+/// Evaluates in the arena of `scratch`, and copies the result with
+/// `result_allocator` when there is one.
+inline fn evalInScratch(
+    scratch: *EvalScratch,
+    program: *const compiler_program.Program,
+    activation: *const Activation,
+    options: EvalOptions,
+    result_allocator: ?std.mem.Allocator,
+) env.EvalError!value.Value {
     scratch.prepareBindings(true);
-    var evaluator = Evaluator{
-        .allocator = scratch.transientAllocator(),
-        .program = program,
-        .activation = activation,
-        .state = null,
-        .binding_storage_allocator = scratch.allocator,
-        .local_bindings = scratch.local_bindings,
-        .borrowed_bindings = true,
-    };
-    defer {
-        evaluator.deinit();
-        scratch.local_bindings = evaluator.local_bindings;
-    }
-    return evaluator.evalNode(program.ast.root.?);
+    var meter = limits.Meter.init(scratch.transientAllocator(), options.budget, options.deadline_ns);
+    var evaluator: Evaluator = .create(scratch.transientAllocator(), program, activation, options);
+    evaluator.useScratch(scratch);
+    defer scratch.local_bindings = evaluator.local_bindings;
+    return evaluator.run(if (meter) |*m| m else null, result_allocator);
 }
 
 pub fn evalTracked(
@@ -148,22 +146,22 @@ pub fn evalTracked(
     program: *const compiler_program.Program,
     activation: *const Activation,
 ) env.EvalError!TrackedResult {
+    return evalTrackedWithOptions(allocator, program, activation, .{});
+}
+
+pub fn evalTrackedWithOptions(
+    allocator: std.mem.Allocator,
+    program: *const compiler_program.Program,
+    activation: *const Activation,
+    options: EvalOptions,
+) env.EvalError!TrackedResult {
     var state = try EvalState.init(allocator, program.ast.nodes.items.len);
     errdefer state.deinit();
 
-    var evaluator = Evaluator{
-        .allocator = allocator,
-        .binding_storage_allocator = allocator,
-        .program = program,
-        .activation = activation,
-        .state = &state,
-    };
-    defer evaluator.deinit();
-
-    return .{
-        .value = try evaluator.evalNode(program.ast.root.?),
-        .state = state,
-    };
+    var evaluator: Evaluator = .create(allocator, program, activation, options);
+    evaluator.state = &state;
+    const result = try evaluator.runWithOptions(options);
+    return .{ .value = result, .state = state };
 }
 
 pub fn evalTrackedWithScratch(
@@ -171,27 +169,25 @@ pub fn evalTrackedWithScratch(
     program: *const compiler_program.Program,
     activation: *const Activation,
 ) env.EvalError!TrackedResult {
+    return evalTrackedWithScratchOptions(scratch, program, activation, .{});
+}
+
+pub fn evalTrackedWithScratchOptions(
+    scratch: *EvalScratch,
+    program: *const compiler_program.Program,
+    activation: *const Activation,
+    options: EvalOptions,
+) env.EvalError!TrackedResult {
     scratch.prepareBindings(false);
     var state = try scratch.prepareTracked(program.ast.nodes.items.len);
-    var evaluator = Evaluator{
-        .allocator = scratch.allocator,
-        .program = program,
-        .activation = activation,
-        .state = &state,
-        .binding_storage_allocator = scratch.allocator,
-        .local_bindings = scratch.local_bindings,
-        .borrowed_bindings = true,
-    };
     errdefer state.deinit();
-    defer {
-        evaluator.deinit();
-        scratch.local_bindings = evaluator.local_bindings;
-    }
 
-    return .{
-        .value = try evaluator.evalNode(program.ast.root.?),
-        .state = state,
-    };
+    var evaluator: Evaluator = .create(scratch.allocator, program, activation, options);
+    evaluator.state = &state;
+    evaluator.useScratch(scratch);
+    defer scratch.local_bindings = evaluator.local_bindings;
+    const result = try evaluator.runWithOptions(options);
+    return .{ .value = result, .state = state };
 }
 
 const Evaluator = struct {
@@ -199,15 +195,13 @@ const Evaluator = struct {
     binding_storage_allocator: std.mem.Allocator,
     program: *const checker.Program,
     activation: *const Activation,
-    state: ?*EvalState,
+    state: ?*EvalState = null,
     local_bindings: std.ArrayListUnmanaged(LocalBinding) = .empty,
     borrowed_bindings: bool = false,
     block_depth: u32 = 0,
-    cost_budget: ?u64 = null,
-    cost_spent: u64 = 0,
+    /// Set when the evaluation has a limit. `allocator` is then its allocator.
+    meter: ?*limits.Meter = null,
     decorators: []const Decorator = &.{},
-    deadline: ?u64 = null,
-    node_counter: u64 = 0,
     exhaustive: bool = false,
 
     const CapturedAttribute = struct {
@@ -217,25 +211,26 @@ const Evaluator = struct {
         qualifiers: std.ArrayListUnmanaged(partial.Qualifier) = .empty,
         qualifier_expr_ids: std.ArrayListUnmanaged(i64) = .empty,
 
+        /// Takes ownership of `qualifier`.
+        fn addQualifier(
+            self: *CapturedAttribute,
+            allocator: std.mem.Allocator,
+            qualifier: partial.Qualifier,
+            index: ast.Index,
+        ) std.mem.Allocator.Error!void {
+            var owned = qualifier;
+            errdefer owned.deinit(allocator);
+            try self.qualifiers.ensureUnusedCapacity(allocator, 1);
+            try self.qualifier_expr_ids.ensureUnusedCapacity(allocator, 1);
+            self.qualifiers.appendAssumeCapacity(owned);
+            self.qualifier_expr_ids.appendAssumeCapacity(@intFromEnum(index));
+        }
+
         fn deinit(self: *CapturedAttribute, allocator: std.mem.Allocator) void {
             allocator.free(self.root_name);
             for (self.qualifiers.items) |*qualifier| qualifier.deinit(allocator);
             self.qualifiers.deinit(allocator);
             self.qualifier_expr_ids.deinit(allocator);
-        }
-    };
-
-    const CapturedAttributeResult = union(enum) {
-        not_attribute,
-        attribute: CapturedAttribute,
-        unknown: value.Value,
-
-        fn deinit(self: *CapturedAttributeResult, allocator: std.mem.Allocator) void {
-            switch (self.*) {
-                .attribute => |*attribute| attribute.deinit(allocator),
-                .unknown => |*unknown| unknown.deinit(allocator),
-                .not_attribute => {},
-            }
         }
     };
 
@@ -252,6 +247,64 @@ const Evaluator = struct {
         }
     };
 
+    fn create(
+        allocator: std.mem.Allocator,
+        program: *const compiler_program.Program,
+        activation: *const Activation,
+        options: EvalOptions,
+    ) Evaluator {
+        return .{
+            .allocator = allocator,
+            .binding_storage_allocator = allocator,
+            .program = program,
+            .activation = activation,
+            .exhaustive = options.exhaustive,
+            .decorators = options.decorators,
+        };
+    }
+
+    fn useScratch(self: *Evaluator, scratch: *EvalScratch) void {
+        self.binding_storage_allocator = scratch.allocator;
+        self.local_bindings = scratch.local_bindings;
+        self.borrowed_bindings = true;
+    }
+
+    /// Runs within the limits of `options`. The values of a limited evaluation
+    /// are built through its meter, so the result is then a copy that the
+    /// evaluator's own allocator made, which outlives the meter.
+    inline fn runWithOptions(self: *Evaluator, options: EvalOptions) env.EvalError!value.Value {
+        var meter = limits.Meter.init(self.allocator, options.budget, options.deadline_ns);
+        const result_allocator = if (meter != null) self.allocator else null;
+        return self.run(if (meter) |*m| m else null, result_allocator);
+    }
+
+    /// Every evaluation. With a meter, the evaluator allocates through it, and
+    /// a limit that it hit is the result, whatever the expression made of the
+    /// failed allocation. The result is a copy that `result_allocator` made,
+    /// or else the value as it was built.
+    inline fn run(self: *Evaluator, meter: ?*limits.Meter, result_allocator: ?std.mem.Allocator) env.EvalError!value.Value {
+        if (meter) |m| {
+            self.meter = m;
+            self.allocator = m.allocator();
+        }
+        defer self.deinit();
+        var out = self.evalNode(self.program.ast.root.?) catch |err| {
+            if (meter) |m| if (m.err) |limit| return limit;
+            return err;
+        };
+        if (meter) |m| if (m.err) |limit| {
+            out.deinit(self.allocator);
+            return limit;
+        };
+        const target = result_allocator orelse return out;
+        defer out.deinit(self.allocator);
+        return out.clone(target);
+    }
+
+    fn cloneValue(self: *Evaluator, source: value.Value) env.EvalError!value.Value {
+        return source.cloneBounded(self.allocator, max_value_depth);
+    }
+
     fn deinit(self: *Evaluator) void {
         for (self.local_bindings.items) |*binding| {
             binding.val.deinit(self.allocator);
@@ -264,29 +317,10 @@ const Evaluator = struct {
     }
 
     fn evalNode(self: *Evaluator, index: ast.Index) env.EvalError!value.Value {
-        if (self.cost_budget) |budget| {
-            if (self.cost_spent >= budget) return error.CostBudgetExceeded;
-        }
-        self.cost_spent +|= 1;
-        if (self.deadline) |dl| {
-            if (self.node_counter & 63 == 0) {
-                if (monotonicNowNs() >= dl) return error.DeadlineExceeded;
-            }
-            self.node_counter +%= 1;
-        }
-        // before_eval hooks: allow short-circuiting
-        for (self.decorators) |d| {
-            if (d.before_eval) |hook| {
-                if (hook(d.context, index)) |intercepted| {
-                    for (self.decorators) |d2| {
-                        if (d2.after_eval) |after| after(d2.context, index, intercepted);
-                    }
-                    return intercepted;
-                }
-            }
-        }
+        var out: value.Value = .null;
+        if (try self.enterNode(index, &out)) return out;
         const node = self.program.ast.node(index);
-        const out: value.Value = try switch (node.data) {
+        out = try switch (node.data) {
             .literal_int => |v| value.Value{ .int = v },
             .literal_uint => |v| value.Value{ .uint = v },
             .literal_double => |v| value.Value{ .double = v },
@@ -300,23 +334,54 @@ const Evaluator = struct {
             .conditional => |c| self.evalConditional(c),
             .list => |range| self.evalList(range),
             .map => |range| self.evalMap(range),
-            .index => |access| self.evalIndex(index, access),
-            .select => |select| self.evalSelect(index, select),
+            .index, .select => self.evalAccess(index, false),
             .call => |call| self.evalCall(index, call.args, null),
             .receiver_call => |call| self.evalCall(index, call.args, call.target),
             .message => |msg| self.evalMessage(msg),
         };
-        // after_eval hooks
-        for (self.decorators) |d| {
-            if (d.after_eval) |hook| hook(d.context, index, out);
-        }
-        try self.captureValue(index, out);
+        try self.leaveNode(index, &out);
         return out;
     }
 
-    fn captureValue(self: *Evaluator, index: ast.Index, out: value.Value) !void {
+    /// Charges the node and runs the `before_eval` hooks. True when a hook
+    /// gave the node's value, which `out` then holds.
+    fn enterNode(self: *Evaluator, index: ast.Index, out: *value.Value) env.EvalError!bool {
+        if (self.meter) |meter| try meter.spend(limits.unit);
+        // before_eval hooks: allow short-circuiting
+        for (self.decorators) |d| {
+            if (d.before_eval) |hook| {
+                if (hook(d.context, index)) |intercepted| {
+                    for (self.decorators) |d2| {
+                        if (d2.after_eval) |after| after(d2.context, index, intercepted);
+                    }
+                    out.* = intercepted;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Runs the `after_eval` hooks and captures the value of the node. When
+    /// that fails, frees the value.
+    fn leaveNode(self: *Evaluator, index: ast.Index, out: *value.Value) env.EvalError!void {
+        for (self.decorators) |d| {
+            if (d.after_eval) |hook| hook(d.context, index, out.*);
+        }
         const state = self.state orelse return;
-        try state.capture(index, out);
+        self.capture(state, index, out.*) catch |err| {
+            out.deinit(self.allocator);
+            out.* = .null;
+            return err;
+        };
+    }
+
+    /// Records a copy of the value of a node. The state's allocator is not
+    /// metered, and one value can be captured at many nodes, so the copy is
+    /// charged first.
+    fn capture(self: *Evaluator, state: *EvalState, index: ast.Index, result: value.Value) env.EvalError!void {
+        if (self.meter) |meter| try meter.spend(result.heapSize());
+        try state.capture(index, result);
     }
 
     fn evalIdent(self: *Evaluator, index: ast.Index, name_ref: ast.NameRef) env.EvalError!value.Value {
@@ -326,24 +391,19 @@ const Evaluator = struct {
             while (i > 0) {
                 i -= 1;
                 const binding = self.local_bindings.items[i];
-                if (bindingMatchesIdent(binding.name, id)) return binding.val.clone(self.allocator);
+                if (bindingMatchesIdent(binding.name, id)) return self.cloneValue(binding.val);
             }
         }
-        if (try self.maybeUnknownForAttribute(index)) |unknown| return unknown;
+        if (self.activation.unknown_patterns.items.len != 0) {
+            var attribute = try self.rootAttribute(index, name_ref);
+            defer attribute.deinit(self.allocator);
+            if (try self.matchUnknown(&attribute, 0)) |unknown| return unknown;
+        }
         var joined_storage: std.ArrayListUnmanaged(u8) = .empty;
         defer joined_storage.deinit(self.allocator);
         var joined_small: [256]u8 = undefined;
         const joined = try self.joinNameRefInto(name_ref, &joined_storage, joined_small[0..]);
-        if (try self.lookupActivationScoped(joined, name_ref.absolute)) |found| {
-            return found.clone(self.allocator);
-        }
-        if (try self.program.env.lookupConstScoped(self.allocator, joined, name_ref.absolute)) |constant| {
-            return constant.value.clone(self.allocator);
-        }
-        if (types.isBuiltinTypeDenotation(joined) or (try self.program.env.lookupMessageScoped(self.allocator, joined, name_ref.absolute)) != null) {
-            return value.typeNameValue(self.allocator, joined);
-        }
-        return error.UndefinedVariable;
+        return try self.lookupName(joined, name_ref.absolute) orelse error.UndefinedVariable;
     }
 
     fn evalUnary(self: *Evaluator, index: ast.Index, unary: ast.Unary) env.EvalError!value.Value {
@@ -378,28 +438,22 @@ const Evaluator = struct {
         }
 
         var lhs = try self.evalNode(binary.left);
-        errdefer lhs.deinit(self.allocator);
-        var rhs = self.evalNode(binary.right) catch |err| return err;
-        errdefer rhs.deinit(self.allocator);
+        defer lhs.deinit(self.allocator);
+        var rhs = try self.evalNode(binary.right);
+        defer rhs.deinit(self.allocator);
 
         if (lhs == .unknown or rhs == .unknown) {
-            const out = try mergeUnknownValues(self.allocator, &.{ lhs, rhs });
-            lhs.deinit(self.allocator);
-            rhs.deinit(self.allocator);
-            return out;
+            return mergeUnknownValues(self.allocator, &.{ lhs, rhs });
         }
 
         if (self.program.operator_resolution.items[@intFromEnum(index)]) |overload_ref| {
             const args = [_]value.Value{ lhs, rhs };
-            const out = self.program.env.overloadAt(overload_ref).implementation(self.allocator, &args);
-            lhs.deinit(self.allocator);
-            rhs.deinit(self.allocator);
-            return out;
+            return self.program.env.overloadAt(overload_ref).implementation(self.allocator, &args);
         }
 
-        const out = switch (binary.op) {
-            .equal => value.Value{ .bool = try equalValues(lhs, rhs) },
-            .not_equal => value.Value{ .bool = !(try equalValues(lhs, rhs)) },
+        return switch (binary.op) {
+            .equal => value.Value{ .bool = try self.equals(lhs, rhs) },
+            .not_equal => value.Value{ .bool = !(try self.equals(lhs, rhs)) },
             .less => value.Value{ .bool = try compareValues(lhs, rhs, .lt) },
             .less_equal => value.Value{ .bool = try compareValues(lhs, rhs, .lte) },
             .greater => value.Value{ .bool = try compareValues(lhs, rhs, .gt) },
@@ -409,238 +463,374 @@ const Evaluator = struct {
             .multiply => try mulValues(lhs, rhs),
             .divide => try divValues(lhs, rhs),
             .remainder => try remValues(lhs, rhs),
-            .in_set => value.Value{ .bool = try inValues(lhs, rhs) },
+            .in_set => value.Value{ .bool = try self.contains(rhs, lhs) },
             .logical_and, .logical_or => unreachable,
         };
-        lhs.deinit(self.allocator);
-        rhs.deinit(self.allocator);
-        return out;
     }
 
     fn evalLogical(self: *Evaluator, binary: ast.Binary) env.EvalError!value.Value {
-        var lhs = self.evalLogicOutcome(binary.left);
-        defer lhs.deinit(self.allocator);
-
-        if (!self.exhaustive and lhs == .bool) {
-            if (binary.op == .logical_and and !lhs.bool) return .{ .bool = false };
-            if (binary.op == .logical_or and lhs.bool) return .{ .bool = true };
+        const deciding = binary.op == .logical_or;
+        const left = self.evalNode(binary.left);
+        // Two bools, the common case, need no outcome: copying one costs.
+        if (boolOf(left)) |lhs| {
+            if (lhs == deciding and !self.exhaustive) return .{ .bool = deciding };
+            const right = self.evalNode(binary.right);
+            if (boolOf(right)) |rhs| return .{ .bool = if (deciding) lhs or rhs else lhs and rhs };
+            return self.evalMixedLogical(binary, left, right);
         }
+        return self.evalMixedLogical(binary, left, null);
+    }
 
-        var rhs = self.evalLogicOutcome(binary.right);
+    fn boolOf(result: env.EvalError!value.Value) ?bool {
+        const val = result catch return null;
+        return if (val == .bool) val.bool else null;
+    }
+
+    /// `&&` and `||` with an operand that is no bool. `right` is the right
+    /// operand when it is already evaluated, and only after a bool `left`.
+    noinline fn evalMixedLogical(
+        self: *Evaluator,
+        binary: ast.Binary,
+        left: env.EvalError!value.Value,
+        right: ?env.EvalError!value.Value,
+    ) env.EvalError!value.Value {
+        var lhs = try self.outcomeOf(left);
+        defer lhs.deinit(self.allocator);
+        var rhs = try self.outcomeOf(right orelse self.evalNode(binary.right));
         defer rhs.deinit(self.allocator);
-
-        return switch (binary.op) {
-            .logical_and => self.combineLogicalAnd(lhs, rhs),
-            .logical_or => self.combineLogicalOr(lhs, rhs),
-            else => unreachable,
-        };
+        return self.combineLogical(binary.op == .logical_or, lhs, rhs);
     }
 
     fn evalConditional(self: *Evaluator, conditional: ast.Conditional) env.EvalError!value.Value {
         var cond = try self.evalNode(conditional.condition);
         if (cond == .unknown) return cond;
         defer cond.deinit(self.allocator);
-        if (self.exhaustive) {
-            return switch (cond) {
-                .bool => |v| {
-                    if (v) {
-                        const then_val = try self.evalNode(conditional.then_expr);
-                        // Evaluate else branch for exhaustiveness, discard result.
-                        var else_val = self.evalNode(conditional.else_expr) catch {
-                            return then_val;
-                        };
-                        else_val.deinit(self.allocator);
-                        return then_val;
-                    } else {
-                        const else_val = try self.evalNode(conditional.else_expr);
-                        // Evaluate then branch for exhaustiveness, discard result.
-                        var then_val = self.evalNode(conditional.then_expr) catch {
-                            return else_val;
-                        };
-                        then_val.deinit(self.allocator);
-                        return else_val;
-                    }
-                },
-                else => value.RuntimeError.TypeMismatch,
-            };
-        }
-        return switch (cond) {
-            .bool => |v| if (v) self.evalNode(conditional.then_expr) else self.evalNode(conditional.else_expr),
-            else => value.RuntimeError.TypeMismatch,
+        const taken = switch (cond) {
+            .bool => |v| if (v) conditional.then_expr else conditional.else_expr,
+            else => return value.RuntimeError.TypeMismatch,
         };
+        if (!self.exhaustive) return self.evalNode(taken);
+
+        var out = try self.evalNode(taken);
+        errdefer out.deinit(self.allocator);
+        // Evaluate the other branch too, and drop its value and its CEL error.
+        var other = try self.outcomeOf(self.evalNode(if (cond.bool) conditional.else_expr else conditional.then_expr));
+        other.deinit(self.allocator);
+        return out;
     }
 
     fn evalList(self: *Evaluator, range: ast.Range) env.EvalError!value.Value {
-        var out: std.ArrayListUnmanaged(value.Value) = .empty;
-        var unknowns: partial.UnknownSet = .{};
-        var saw_unknown = false;
-        errdefer {
-            for (out.items) |*item| item.deinit(self.allocator);
-            out.deinit(self.allocator);
-            unknowns.deinit(self.allocator);
-        }
-        try out.ensureTotalCapacity(self.allocator, range.len);
+        var out: value.Value = .{ .list = .empty };
+        errdefer out.deinit(self.allocator);
+        var unknowns: ?partial.UnknownCollector = null;
+        defer if (unknowns) |*collector| collector.deinit(self.allocator);
+        try out.list.ensureTotalCapacity(self.allocator, range.len);
         for (0..range.len) |i| {
             const item = self.program.ast.list_items.items[range.start + i];
-            if (item.optional) {
-                var opt = try self.evalNode(item.value);
-                defer opt.deinit(self.allocator);
-                if (opt == .unknown) {
-                    try unknowns.merge(self.allocator, &opt.unknown);
-                    saw_unknown = true;
-                    continue;
-                }
-                switch (opt) {
-                    .optional => |optional| if (optional.value) |ptr| {
-                        out.appendAssumeCapacity(try ptr.*.clone(self.allocator));
-                    },
-                    else => return value.RuntimeError.TypeMismatch,
-                }
-                continue;
-            }
-            var item_value = try self.evalNode(item.value);
+            var item_value = try self.evalElement(item.value, item.optional) orelse continue;
             if (item_value == .unknown) {
                 defer item_value.deinit(self.allocator);
-                try unknowns.merge(self.allocator, &item_value.unknown);
-                saw_unknown = true;
+                try collectUnknown(self.allocator, &unknowns, item_value);
                 continue;
             }
-            out.appendAssumeCapacity(item_value);
+            out.list.appendAssumeCapacity(item_value);
         }
-        if (saw_unknown) {
-            for (out.items) |*item| item.deinit(self.allocator);
+        if (try finishUnknown(self.allocator, &unknowns)) |unknown| {
             out.deinit(self.allocator);
-            return value.unknownFromSet(unknowns);
+            return unknown;
         }
-        unknowns.deinit(self.allocator);
-        return .{ .list = out };
+        return out;
     }
 
     fn evalMap(self: *Evaluator, range: ast.Range) env.EvalError!value.Value {
-        var out: std.ArrayListUnmanaged(value.MapEntry) = .empty;
-        var unknowns: partial.UnknownSet = .{};
-        var saw_unknown = false;
-        errdefer {
-            for (out.items) |*entry| {
-                entry.key.deinit(self.allocator);
-                entry.value.deinit(self.allocator);
-            }
-            out.deinit(self.allocator);
-            unknowns.deinit(self.allocator);
-        }
-        try out.ensureTotalCapacity(self.allocator, range.len);
+        var out: value.Value = .{ .map = .empty };
+        errdefer out.deinit(self.allocator);
+        var unknowns: ?partial.UnknownCollector = null;
+        defer if (unknowns) |*collector| collector.deinit(self.allocator);
+        try out.map.ensureTotalCapacity(self.allocator, range.len);
         for (0..range.len) |i| {
             const entry = self.program.ast.map_entries.items[range.start + i];
+            // An entry that is not appended is freed where it is left. Freeing
+            // by a `defer` costs a call for each entry that is appended.
             var key = try self.evalNode(entry.key);
-            var key_owned = true;
-            errdefer if (key_owned) key.deinit(self.allocator);
+            errdefer key.deinit(self.allocator);
             if (key == .unknown) {
-                defer key.deinit(self.allocator);
-                try unknowns.merge(self.allocator, &key.unknown);
-                saw_unknown = true;
+                try collectUnknown(self.allocator, &unknowns, key);
+                key.deinit(self.allocator);
                 continue;
             }
-            var val = if (entry.optional) blk: {
-                var opt = try self.evalNode(entry.value);
-                defer opt.deinit(self.allocator);
-                if (opt == .unknown) {
-                    try unknowns.merge(self.allocator, &opt.unknown);
-                    saw_unknown = true;
-                    key.deinit(self.allocator);
-                    key_owned = false;
-                    continue;
-                }
-                switch (opt) {
-                    .optional => |optional| {
-                        if (optional.value == null) {
-                            key.deinit(self.allocator);
-                            key_owned = false;
-                            continue;
-                        }
-                        break :blk try optional.value.?.*.clone(self.allocator);
-                    },
-                    else => return value.RuntimeError.TypeMismatch,
-                }
-            } else try self.evalNode(entry.value);
-            var val_owned = true;
-            errdefer if (val_owned) val.deinit(self.allocator);
-            if (val == .unknown) {
-                defer val.deinit(self.allocator);
-                try unknowns.merge(self.allocator, &val.unknown);
-                saw_unknown = true;
+            var val = try self.evalElement(entry.value, entry.optional) orelse {
                 key.deinit(self.allocator);
-                key_owned = false;
+                continue;
+            };
+            errdefer val.deinit(self.allocator);
+            if (val == .unknown) {
+                try collectUnknown(self.allocator, &unknowns, val);
+                key.deinit(self.allocator);
+                val.deinit(self.allocator);
                 continue;
             }
             if (!isValidMapKeyValue(key)) return value.RuntimeError.TypeMismatch;
-            for (out.items) |existing| {
-                if (try equalValues(existing.key, key)) return value.RuntimeError.DuplicateMapKey;
+            for (out.map.items) |existing| {
+                if (try self.equals(existing.key, key)) return value.RuntimeError.DuplicateMapKey;
             }
-            out.appendAssumeCapacity(.{
+            out.map.appendAssumeCapacity(.{
                 .key = key,
                 .value = val,
             });
-            key_owned = false;
-            val_owned = false;
         }
-        if (saw_unknown) {
-            for (out.items) |*entry| {
-                entry.key.deinit(self.allocator);
-                entry.value.deinit(self.allocator);
-            }
+        if (try finishUnknown(self.allocator, &unknowns)) |unknown| {
             out.deinit(self.allocator);
-            return value.unknownFromSet(unknowns);
+            return unknown;
         }
-        unknowns.deinit(self.allocator);
-        return .{ .map = out };
+        return out;
     }
 
-    fn evalIndex(self: *Evaluator, index: ast.Index, access: ast.IndexAccess) env.EvalError!value.Value {
-        if (try self.maybeUnknownForAttribute(index)) |unknown| return unknown;
-        var resolved_target = try self.resolveAccessTarget(access.target);
-        defer resolved_target.deinit(self.allocator);
-        if (resolved_target.unknown) |unknown| return unknown;
-        var idx = try self.evalNode(access.index);
-        if (idx == .unknown) return idx;
-        defer idx.deinit(self.allocator);
-        const optional_result = access.optional or resolved_target.optional_chain;
-        if (!resolved_target.present) {
-            return if (optional_result) value.optionalNone() else value.RuntimeError.InvalidIndex;
+    /// One select or index of a chain.
+    const Link = struct {
+        node: ast.Index,
+        /// The value of the index expression, once evaluated.
+        operand: ?value.Value = null,
+    };
+
+    /// A select or index chain: its links from the outer one inward, what the
+    /// innermost one reads, and the attribute that the whole names.
+    const Chain = struct {
+        links: InlineList(Link, 8),
+        root: ast.Index,
+        /// Set when unknown patterns apply to a name at the root. Its
+        /// qualifiers count from the root, as far as the index values give one.
+        attribute: ?CapturedAttribute = null,
+
+        fn deinit(self: *Chain, allocator: std.mem.Allocator) void {
+            for (self.links.itemsMut()) |*link| {
+                if (link.operand) |*operand| operand.deinit(allocator);
+            }
+            self.links.deinit();
+            if (self.attribute) |*attribute| attribute.deinit(allocator);
         }
-        const maybe = try self.lookupIndexValue(resolved_target.value.?, idx, optional_result);
-        if (optional_result) {
-            if (maybe) |found| return value.optionalSome(self.allocator, found);
-            return value.optionalNone();
-        }
-        return maybe orelse value.RuntimeError.InvalidIndex;
+    };
+
+    /// A select or an index. With `presence`, `node` is the argument of `has`.
+    fn evalAccess(self: *Evaluator, node: ast.Index, presence: bool) env.EvalError!value.Value {
+        // Only patterns need the chain as a whole.
+        if (self.activation.unknown_patterns.items.len != 0) return self.evalChain(node, presence);
+        return self.evalLink(node, presence);
     }
 
-    fn evalSelect(self: *Evaluator, index: ast.Index, select: ast.Select) env.EvalError!value.Value {
-        if (try self.maybeUnknownForAttribute(index)) |unknown| return unknown;
-        if (!select.optional and !self.qualifiedExprShadowedByLocal(select.target)) {
-            if (try self.lookupQualifiedValue(.{ .select = select })) |resolved| {
-                return resolved;
+    /// One link over its target, which is evaluated as any node is.
+    fn evalLink(self: *Evaluator, node: ast.Index, presence: bool) env.EvalError!value.Value {
+        const data = self.program.ast.node(node).data;
+        const target = switch (data) {
+            .select => |select| select.target,
+            .index => |access| access.target,
+            else => return value.RuntimeError.NoMatchingOverload,
+        };
+        // `has` asks about its argument's field, not about a name.
+        if (!presence and data == .select) {
+            if (try self.lookupQualifiedValue(node)) |resolved| return resolved;
+        }
+        var link: Link = .{ .node = node };
+        defer if (link.operand) |*operand| operand.deinit(self.allocator);
+        var input = try self.evalNode(target);
+        if (data == .index and readsOperand(input, presence)) {
+            link.operand = self.evalNode(data.index.index) catch |err| {
+                input.deinit(self.allocator);
+                return err;
+            };
+        }
+        return self.linkValue(&link, input, presence);
+    }
+
+    /// Evaluates the chain of selects and indexes that ends at `outer`, from
+    /// the expression it reads from outward, with each index expression
+    /// evaluated once. The caller enters and leaves `outer`; this function
+    /// does that for the links inside it. With `presence`, `outer` is the
+    /// argument of `has`.
+    ///
+    /// An index expression recurses into the evaluator from here and from
+    /// `matchChain`, so neither holds more than it must on the stack.
+    fn evalChain(self: *Evaluator, outer: ast.Index, presence: bool) env.EvalError!value.Value {
+        var chain: Chain = .{ .links = InlineList(Link, 8).init(self.allocator), .root = outer };
+        defer chain.deinit(self.allocator);
+        try self.collectLinks(&chain);
+
+        // What the next link outward reads, and then what it gives.
+        var current: value.Value = .null;
+        errdefer current.deinit(self.allocator);
+        if (try self.matchChain(&chain, &current)) return current;
+        var start: usize = 0;
+        if (!try self.startInside(&chain, presence, &start, &current)) current = try self.evalNode(chain.root);
+
+        const links = chain.links.itemsMut();
+        while (start > 0) {
+            start -= 1;
+            const link = &links[start];
+            const tested = presence and start == 0;
+            if (link.operand == null) {
+                if (self.operandNode(link.node)) |node| {
+                    if (readsOperand(current, tested)) link.operand = try self.evalNode(node);
+                }
+            }
+            try self.applyLink(link, &current, tested);
+            if (start != 0) try self.leaveNode(link.node, &current);
+        }
+        return current;
+    }
+
+    fn collectLinks(self: *Evaluator, chain: *Chain) env.EvalError!void {
+        while (true) {
+            const target = switch (self.program.ast.node(chain.root).data) {
+                .select => |select| select.target,
+                .index => |access| access.target,
+                else => break,
+            };
+            try chain.links.append(.{ .node = chain.root });
+            chain.root = target;
+        }
+        if (chain.links.itemsMut().len == 0) return value.RuntimeError.NoMatchingOverload;
+    }
+
+    /// The name that the chain reads from, when it is no local binding.
+    fn rootName(self: *Evaluator, chain: *const Chain) ?ast.NameRef {
+        return switch (self.program.ast.node(chain.root).data) {
+            .ident => |name_ref| if (self.isLocalName(name_ref)) null else name_ref,
+            else => null,
+        };
+    }
+
+    /// The index expression of a link, when it is an index.
+    fn operandNode(self: *Evaluator, node: ast.Index) ?ast.Index {
+        return switch (self.program.ast.node(node).data) {
+            .index => |access| access.index,
+            else => null,
+        };
+    }
+
+    /// Whether an index that reads `input` evaluates its index expression: an
+    /// unknown passes through, and `has` of an absent optional is false.
+    fn readsOperand(input: value.Value, tested: bool) bool {
+        return switch (input) {
+            .unknown => false,
+            .optional => |optional| if (optional.value) |inner| inner.* != .unknown else !tested,
+            else => true,
+        };
+    }
+
+    /// Matches the unknown patterns against the attribute of the whole chain,
+    /// before the root is evaluated. True when `out` holds the chain's value.
+    fn matchChain(self: *Evaluator, chain: *Chain, out: *value.Value) env.EvalError!bool {
+        const name_ref = self.rootName(chain) orelse return false;
+        chain.attribute = try self.rootAttribute(chain.root, name_ref);
+        const links = chain.links.itemsMut();
+        var i = links.len;
+        while (i > 0) {
+            i -= 1;
+            const link = &links[i];
+            if (self.operandNode(link.node)) |node| {
+                link.operand = try self.evalNode(node);
+                if (link.operand.? == .unknown) {
+                    out.* = takeValue(&link.operand).?;
+                    return true;
+                }
+            }
+            if (!try self.addLink(&chain.attribute.?, link)) return false;
+        }
+        return self.matchInto(&chain.attribute.?, links.len, out);
+    }
+
+    /// Qualifies `attribute` by `link`. False when its index value is no
+    /// qualifier.
+    fn addLink(self: *Evaluator, attribute: *CapturedAttribute, link: *const Link) env.EvalError!bool {
+        const qualifier: partial.Qualifier = switch (self.program.ast.node(link.node).data) {
+            .select => |select| .{ .string = try self.allocator.dupe(u8, self.program.ast.strings.get(select.field)) },
+            .index => try qualifierFromValue(self.allocator, link.operand.?) orelse return false,
+            else => unreachable,
+        };
+        try attribute.addQualifier(self.allocator, qualifier, link.node);
+        return true;
+    }
+
+    fn matchInto(self: *Evaluator, attribute: *const CapturedAttribute, len: usize, out: *value.Value) env.EvalError!bool {
+        out.* = try self.matchUnknown(attribute, len) orelse return false;
+        return true;
+    }
+
+    /// Looks inward for a link to start from: an inner one can be unknown, or
+    /// can spell a declared name, as a whole. Enters each link it passes.
+    /// False when the chain starts from its root.
+    fn startInside(
+        self: *Evaluator,
+        chain: *Chain,
+        presence: bool,
+        start: *usize,
+        out: *value.Value,
+    ) env.EvalError!bool {
+        const links = chain.links.itemsMut();
+        while (start.* < links.len) : (start.* += 1) {
+            const node = links[start.*].node;
+            if (start.* != 0) {
+                if (try self.enterNode(node, out)) return true;
+                if (chain.attribute) |*attribute| {
+                    const prefix = links.len - start.*;
+                    if (prefix <= attribute.qualifiers.items.len and try self.matchInto(attribute, prefix, out)) {
+                        try self.leaveNode(node, out);
+                        return true;
+                    }
+                }
+            }
+            // `has` asks about its argument's field, not about a name.
+            if (presence and start.* == 0) continue;
+            if (try self.lookupQualifiedValue(node)) |resolved| {
+                out.* = resolved;
+                if (start.* != 0) try self.leaveNode(node, out);
+                return true;
             }
         }
+        return false;
+    }
 
-        var resolved_target = try self.resolveAccessTarget(select.target);
-        defer resolved_target.deinit(self.allocator);
-        if (resolved_target.unknown) |unknown| return unknown;
-        const field_name = self.program.ast.strings.get(select.field);
-        const optional_result = select.optional or resolved_target.optional_chain;
-        if (!resolved_target.present) {
-            return if (optional_result) value.optionalNone() else value.RuntimeError.NoSuchField;
+    /// Replaces `current` by what the link reads from it.
+    fn applyLink(self: *Evaluator, link: *Link, current: *value.Value, presence: bool) env.EvalError!void {
+        const input = current.*;
+        current.* = .null;
+        current.* = try self.linkValue(link, input, presence);
+    }
+
+    /// One select or index of `input`, which it consumes. An absent optional
+    /// stays absent, and an unknown stays the unknown it is.
+    fn linkValue(self: *Evaluator, link: *Link, input: value.Value, presence: bool) env.EvalError!value.Value {
+        if (input == .unknown) return input;
+        const optional_chain = input == .optional;
+        var base: ?value.Value = if (optional_chain) self.unwrapOptional(input) else input;
+        if (base) |found| {
+            if (found == .unknown) return found;
         }
-        const maybe = try self.lookupSelectValue(
-            resolved_target.value.?,
-            field_name,
-            if (optional_result) .optional else .normal,
-        );
-        if (optional_result) {
-            if (maybe) |found| return value.optionalSome(self.allocator, found);
-            return value.optionalNone();
+        defer if (base) |*found| found.deinit(self.allocator);
+        switch (self.program.ast.node(link.node).data) {
+            .index => |access| {
+                if (presence and base == null) return .{ .bool = false };
+                if (link.operand.? == .unknown) return takeValue(&link.operand).?;
+                const optional_result = access.optional or optional_chain;
+                var maybe = if (base) |found| try self.lookupIndexValue(found, link.operand.?, presence or optional_result) else null;
+                if (!presence) return self.accessResult(maybe, optional_result, value.RuntimeError.InvalidIndex);
+                defer if (maybe) |*found| found.deinit(self.allocator);
+                return .{ .bool = maybe != null };
+            },
+            .select => |select| {
+                if (presence and base == null) return .{ .bool = false };
+                const optional_result = select.optional or optional_chain;
+                var maybe = if (base) |found| try self.lookupSelectValue(
+                    found,
+                    self.program.ast.strings.get(select.field),
+                    if (presence) .presence else if (optional_result) .optional else .normal,
+                ) else null;
+                if (!presence) return self.accessResult(maybe, optional_result, value.RuntimeError.NoSuchField);
+                defer if (maybe) |*found| found.deinit(self.allocator);
+                return .{ .bool = maybe != null };
+            },
+            else => unreachable,
         }
-        return maybe orelse value.RuntimeError.NoSuchField;
     }
 
     fn evalCall(
@@ -750,12 +940,7 @@ const Evaluator = struct {
     }
 
     fn evalHasMacro(self: *Evaluator, args_range: ast.Range) env.EvalError!value.Value {
-        const arg_index = self.program.ast.expr_ranges.items[args_range.start];
-        switch (self.program.ast.node(arg_index).data) {
-            .select, .index => {},
-            else => return value.RuntimeError.NoMatchingOverload,
-        }
-        return self.evalPresenceValue(arg_index);
+        return self.evalAccess(self.program.ast.expr_ranges.items[args_range.start], true);
     }
 
     fn evalBindMacro(self: *Evaluator, args_range: ast.Range) env.EvalError!value.Value {
@@ -765,8 +950,28 @@ const Evaluator = struct {
         };
         const binding_expr = self.program.ast.expr_ranges.items[args_range.start + 1];
         const body_expr = self.program.ast.expr_ranges.items[args_range.start + 2];
-        const binding_value = try self.evalNode(binding_expr);
-        return self.withBinding(binding_id, binding_value, body_expr);
+        const bound = try self.evalNode(binding_expr);
+        try self.pushBinding(binding_id, bound);
+        defer self.popBinding();
+        var unknowns: ?partial.UnknownCollector = null;
+        defer if (unknowns) |*collector| collector.deinit(self.allocator);
+        try collectUnknown(self.allocator, &unknowns, bound);
+        return self.orPendingUnknown(&unknowns, try self.evalNode(body_expr));
+    }
+
+    /// `cel.bind` and `cel.block` evaluate their bindings whether or not the
+    /// body reads them, so an unknown binding, which can still turn into an
+    /// error, makes the macro unknown.
+    fn orPendingUnknown(
+        self: *Evaluator,
+        pending: *?partial.UnknownCollector,
+        result: value.Value,
+    ) env.EvalError!value.Value {
+        if (pending.* == null) return result;
+        var owned = result;
+        defer owned.deinit(self.allocator);
+        try collectUnknown(self.allocator, pending, owned);
+        return (try finishUnknown(self.allocator, pending)).?;
     }
 
     fn evalBlockMacro(self: *Evaluator, args_range: ast.Range) env.EvalError!value.Value {
@@ -783,26 +988,21 @@ const Evaluator = struct {
         defer self.block_depth -= 1;
 
         const mark = self.local_bindings.items.len;
-        defer {
-            while (self.local_bindings.items.len > mark) {
-                var binding = self.local_bindings.pop().?;
-                binding.val.deinit(self.allocator);
-            }
-        }
+        defer while (self.local_bindings.items.len > mark) self.popBinding();
 
+        var unknowns: ?partial.UnknownCollector = null;
+        defer if (unknowns) |*collector| collector.deinit(self.allocator);
         for (0..bindings_range.len) |i| {
             const item = self.program.ast.list_items.items[bindings_range.start + i];
-            const value_out = try self.evalNode(item.value);
-            try self.local_bindings.append(self.binding_storage_allocator, .{
-                .name = .{ .block_index = .{
-                    .depth = depth,
-                    .index = @intCast(i),
-                } },
-                .val = value_out,
-            });
+            const bound = try self.evalNode(item.value);
+            try self.pushBinding(.{ .block_index = .{
+                .depth = depth,
+                .index = @intCast(i),
+            } }, bound);
+            try collectUnknown(self.allocator, &unknowns, bound);
         }
 
-        return self.evalNode(body_index);
+        return self.orPendingUnknown(&unknowns, try self.evalNode(body_index));
     }
 
     fn evalReceiverMacro(
@@ -815,10 +1015,9 @@ const Evaluator = struct {
         if (target == .unknown) return target;
         defer target.deinit(self.allocator);
 
-        const first_binding_id = self.extractBindingRef(self.program.ast.expr_ranges.items[args_range.start]) orelse {
-            return value.RuntimeError.NoMatchingOverload;
-        };
-        const second_binding_id = if (args_range.len >= 3 and (macro_call == .all or
+        const args = self.program.ast.expr_ranges.items[args_range.start..][0..args_range.len];
+        const first_binding_id = self.extractBindingRef(args[0]) orelse return value.RuntimeError.NoMatchingOverload;
+        const second_binding_id = if (args.len >= 3 and (macro_call == .all or
             macro_call == .exists or
             macro_call == .exists_one or
             macro_call == .transform_list or
@@ -827,1197 +1026,285 @@ const Evaluator = struct {
             macro_call == .transform_map_filter or
             macro_call == .transform_map_entry or
             macro_call == .transform_map_entry_filter))
-            self.extractBindingRef(self.program.ast.expr_ranges.items[args_range.start + 1]) orelse return value.RuntimeError.NoMatchingOverload
+            self.extractBindingRef(args[1]) orelse return value.RuntimeError.NoMatchingOverload
         else
             null;
 
         if (macro_call == .opt_map or macro_call == .opt_flat_map) {
             if (target != .optional) return value.RuntimeError.NoMatchingOverload;
             const inner_ptr = target.optional.value orelse return value.optionalNone();
-            const expr_index = self.program.ast.expr_ranges.items[args_range.start + 1];
-            if (macro_call == .opt_map) {
-                const mapped = try self.withBinding(first_binding_id, try inner_ptr.*.clone(self.allocator), expr_index);
-                if (mapped == .unknown) return mapped;
-                return value.optionalSome(self.allocator, mapped);
-            }
-            return self.withBinding(first_binding_id, try inner_ptr.*.clone(self.allocator), expr_index);
+            const mapped = try self.withBinding(first_binding_id, try self.cloneValue(inner_ptr.*), args[1]);
+            if (macro_call == .opt_flat_map or mapped == .unknown) return mapped;
+            return value.optionalSomeOwned(self.allocator, mapped);
         }
 
-        return switch (target) {
-            .list => |items| switch (macro_call) {
-                .all => if (second_binding_id) |second_id|
-                    try self.evalAllList2(first_binding_id, second_id, items.items, self.program.ast.expr_ranges.items[args_range.start + 2])
-                else
-                    try self.evalAllList(first_binding_id, items.items, self.program.ast.expr_ranges.items[args_range.start + 1]),
-                .exists => if (second_binding_id) |second_id|
-                    try self.evalExistsList2(first_binding_id, second_id, items.items, self.program.ast.expr_ranges.items[args_range.start + 2])
-                else
-                    try self.evalExistsList(first_binding_id, items.items, self.program.ast.expr_ranges.items[args_range.start + 1]),
-                .exists_one => if (second_binding_id) |second_id|
-                    try self.evalExistsOneList2(first_binding_id, second_id, items.items, self.program.ast.expr_ranges.items[args_range.start + 2])
-                else
-                    try self.evalExistsOneList(first_binding_id, items.items, self.program.ast.expr_ranges.items[args_range.start + 1]),
-                .filter => try self.evalFilterList(first_binding_id, items.items, self.program.ast.expr_ranges.items[args_range.start + 1]),
-                .map => try self.evalMapList(first_binding_id, items.items, null, self.program.ast.expr_ranges.items[args_range.start + 1]),
-                .map_filter => try self.evalMapList(
-                    first_binding_id,
-                    items.items,
-                    self.program.ast.expr_ranges.items[args_range.start + 1],
-                    self.program.ast.expr_ranges.items[args_range.start + 2],
-                ),
-                .sort_by => try self.evalSortByList(
-                    first_binding_id,
-                    items.items,
-                    self.program.ast.expr_ranges.items[args_range.start + 1],
-                ),
-                .transform_list => try self.evalTransformList2(
-                    first_binding_id,
-                    second_binding_id.?,
-                    items.items,
-                    null,
-                    self.program.ast.expr_ranges.items[args_range.start + 2],
-                ),
-                .transform_list_filter => try self.evalTransformList2(
-                    first_binding_id,
-                    second_binding_id.?,
-                    items.items,
-                    self.program.ast.expr_ranges.items[args_range.start + 2],
-                    self.program.ast.expr_ranges.items[args_range.start + 3],
-                ),
-                .transform_map => try self.evalTransformMapList2(
-                    first_binding_id,
-                    second_binding_id.?,
-                    items.items,
-                    null,
-                    self.program.ast.expr_ranges.items[args_range.start + 2],
-                ),
-                .transform_map_filter => try self.evalTransformMapList2(
-                    first_binding_id,
-                    second_binding_id.?,
-                    items.items,
-                    self.program.ast.expr_ranges.items[args_range.start + 2],
-                    self.program.ast.expr_ranges.items[args_range.start + 3],
-                ),
-                .transform_map_entry => try self.evalTransformMapEntryList2(
-                    first_binding_id,
-                    second_binding_id.?,
-                    items.items,
-                    null,
-                    self.program.ast.expr_ranges.items[args_range.start + 2],
-                ),
-                .transform_map_entry_filter => try self.evalTransformMapEntryList2(
-                    first_binding_id,
-                    second_binding_id.?,
-                    items.items,
-                    self.program.ast.expr_ranges.items[args_range.start + 2],
-                    self.program.ast.expr_ranges.items[args_range.start + 3],
-                ),
-                .opt_map, .opt_flat_map => value.RuntimeError.NoMatchingOverload,
-                .block => unreachable,
-                .bind => unreachable,
-                .has => unreachable,
+        const loop: Loop = .{
+            .range = switch (target) {
+                .list => |items| .{ .list = items.items },
+                .map => |entries| .{ .map = entries.items },
+                else => return value.RuntimeError.NoMatchingOverload,
             },
-            .map => |entries| switch (macro_call) {
-                .all => if (second_binding_id) |second_id|
-                    try self.evalAllMap2(first_binding_id, second_id, entries.items, self.program.ast.expr_ranges.items[args_range.start + 2])
-                else
-                    try self.evalAllMap(first_binding_id, entries.items, self.program.ast.expr_ranges.items[args_range.start + 1]),
-                .exists => if (second_binding_id) |second_id|
-                    try self.evalExistsMap2(first_binding_id, second_id, entries.items, self.program.ast.expr_ranges.items[args_range.start + 2])
-                else
-                    try self.evalExistsMap(first_binding_id, entries.items, self.program.ast.expr_ranges.items[args_range.start + 1]),
-                .exists_one => if (second_binding_id) |second_id|
-                    try self.evalExistsOneMap2(first_binding_id, second_id, entries.items, self.program.ast.expr_ranges.items[args_range.start + 2])
-                else
-                    try self.evalExistsOneMap(first_binding_id, entries.items, self.program.ast.expr_ranges.items[args_range.start + 1]),
-                .filter => try self.evalFilterMap(first_binding_id, entries.items, self.program.ast.expr_ranges.items[args_range.start + 1]),
-                .map => try self.evalMapMap(first_binding_id, entries.items, null, self.program.ast.expr_ranges.items[args_range.start + 1]),
-                .map_filter => try self.evalMapMap(
-                    first_binding_id,
-                    entries.items,
-                    self.program.ast.expr_ranges.items[args_range.start + 1],
-                    self.program.ast.expr_ranges.items[args_range.start + 2],
-                ),
-                .transform_list => try self.evalTransformListMap2(
-                    first_binding_id,
-                    second_binding_id.?,
-                    entries.items,
-                    null,
-                    self.program.ast.expr_ranges.items[args_range.start + 2],
-                ),
-                .transform_list_filter => try self.evalTransformListMap2(
-                    first_binding_id,
-                    second_binding_id.?,
-                    entries.items,
-                    self.program.ast.expr_ranges.items[args_range.start + 2],
-                    self.program.ast.expr_ranges.items[args_range.start + 3],
-                ),
-                .transform_map => try self.evalTransformMap2(
-                    first_binding_id,
-                    second_binding_id.?,
-                    entries.items,
-                    null,
-                    self.program.ast.expr_ranges.items[args_range.start + 2],
-                ),
-                .transform_map_filter => try self.evalTransformMap2(
-                    first_binding_id,
-                    second_binding_id.?,
-                    entries.items,
-                    self.program.ast.expr_ranges.items[args_range.start + 2],
-                    self.program.ast.expr_ranges.items[args_range.start + 3],
-                ),
-                .transform_map_entry => try self.evalTransformMapEntryMap2(
-                    first_binding_id,
-                    second_binding_id.?,
-                    entries.items,
-                    null,
-                    self.program.ast.expr_ranges.items[args_range.start + 2],
-                ),
-                .transform_map_entry_filter => try self.evalTransformMapEntryMap2(
-                    first_binding_id,
-                    second_binding_id.?,
-                    entries.items,
-                    self.program.ast.expr_ranges.items[args_range.start + 2],
-                    self.program.ast.expr_ranges.items[args_range.start + 3],
-                ),
-                .sort_by, .opt_map, .opt_flat_map => value.RuntimeError.NoMatchingOverload,
-                .block => unreachable,
-                .bind => unreachable,
-                .has => unreachable,
+            .first = first_binding_id,
+            .second = second_binding_id,
+        };
+
+        const last = args[args.len - 1];
+        return switch (macro_call) {
+            .all => self.evalQuantifier(.all, loop, last),
+            .exists => self.evalQuantifier(.exists, loop, last),
+            .exists_one => self.evalQuantifier(.exists_one, loop, last),
+            .filter => self.evalCollect(.list, loop, last, null),
+            .map => self.evalCollect(.list, loop, null, last),
+            .map_filter => self.evalCollect(.list, loop, args[args.len - 2], last),
+            .transform_list => self.evalCollect(.list, loop, null, last),
+            .transform_list_filter => self.evalCollect(.list, loop, args[args.len - 2], last),
+            .transform_map => self.evalCollect(.map, loop, null, last),
+            .transform_map_filter => self.evalCollect(.map, loop, args[args.len - 2], last),
+            .transform_map_entry => self.evalCollect(.map_entry, loop, null, last),
+            .transform_map_entry_filter => self.evalCollect(.map_entry, loop, args[args.len - 2], last),
+            .sort_by => switch (loop.range) {
+                .list => self.evalSortByList(loop, last),
+                .map => value.RuntimeError.NoMatchingOverload,
             },
-            else => value.RuntimeError.NoMatchingOverload,
+            .opt_map, .opt_flat_map, .block, .bind, .has => unreachable,
         };
     }
 
+    /// The target of a comprehension and the names that each step binds.
+    const Loop = struct {
+        range: union(enum) {
+            list: []const value.Value,
+            map: []const value.MapEntry,
+        },
+        first: checker.BindingRef,
+        /// Set by the two-variable forms: `first` is then the index or key.
+        second: ?checker.BindingRef,
+
+        fn len(self: Loop) usize {
+            return switch (self.range) {
+                inline else => |items| items.len,
+            };
+        }
+
+        /// What a one-variable form binds and `filter` keeps.
+        fn element(self: Loop, i: usize) value.Value {
+            return switch (self.range) {
+                .list => |items| items[i],
+                .map => |entries| entries[i].key,
+            };
+        }
+
+        fn key(self: Loop, i: usize) value.Value {
+            return switch (self.range) {
+                .list => .{ .int = @intCast(i) },
+                .map => |entries| entries[i].key,
+            };
+        }
+    };
+
+    /// Appends a binding that owns `owned`, and frees `owned` when it cannot.
+    fn pushBinding(self: *Evaluator, name: checker.BindingRef, owned: value.Value) env.EvalError!void {
+        var val = owned;
+        errdefer val.deinit(self.allocator);
+        try self.local_bindings.append(self.binding_storage_allocator, .{ .name = name, .val = val });
+    }
+
+    fn popBinding(self: *Evaluator) void {
+        var binding = self.local_bindings.pop().?;
+        binding.val.deinit(self.allocator);
+    }
+
+    /// Takes ownership of `bound_value`.
     fn withBinding(
         self: *Evaluator,
         binding_id: checker.BindingRef,
         bound_value: value.Value,
         expr_index: ast.Index,
     ) env.EvalError!value.Value {
-        try self.local_bindings.append(self.binding_storage_allocator, .{
-            .name = binding_id,
-            .val = bound_value,
-        });
-        defer {
-            var binding = self.local_bindings.pop().?;
-            binding.val.deinit(self.allocator);
-        }
+        try self.pushBinding(binding_id, bound_value);
+        defer self.popBinding();
         return self.evalNode(expr_index);
     }
 
-    fn withBindings(
+    /// Runs a body, filter, transform or key for one element. Its nodes are
+    /// evaluated once per element, so no value in them describes its node, and
+    /// there is no state to capture one into.
+    fn evalStep(self: *Evaluator, loop: Loop, i: usize, expr_index: ast.Index) env.EvalError!value.Value {
+        const state = self.state;
+        self.state = null;
+        defer self.state = state;
+        const second = loop.second orelse
+            return self.withBinding(loop.first, try self.cloneValue(loop.element(i)), expr_index);
+        try self.pushBinding(loop.first, try self.cloneValue(loop.key(i)));
+        defer self.popBinding();
+        try self.pushBinding(second, try self.cloneValue(switch (loop.range) {
+            .list => |items| items[i],
+            .map => |entries| entries[i].value,
+        }));
+        defer self.popBinding();
+        return self.evalNode(expr_index);
+    }
+
+    /// `all`, `exists` and `exists_one`. An element that decides the result
+    /// wins over an unknown, and an unknown wins over an error.
+    fn evalQuantifier(
         self: *Evaluator,
-        first_binding_id: checker.BindingRef,
-        first_value: value.Value,
-        second_binding_id: checker.BindingRef,
-        second_value: value.Value,
+        kind: enum { all, exists, exists_one },
+        loop: Loop,
         expr_index: ast.Index,
     ) env.EvalError!value.Value {
-        try self.local_bindings.append(self.binding_storage_allocator, .{
-            .name = first_binding_id,
-            .val = first_value,
-        });
-        defer {
-            var binding = self.local_bindings.pop().?;
-            binding.val.deinit(self.allocator);
-        }
-        try self.local_bindings.append(self.binding_storage_allocator, .{
-            .name = second_binding_id,
-            .val = second_value,
-        });
-        defer {
-            var binding = self.local_bindings.pop().?;
-            binding.val.deinit(self.allocator);
-        }
-        return self.evalNode(expr_index);
-    }
-
-    fn evalPredicateOutcome(
-        self: *Evaluator,
-        binding_id: checker.BindingRef,
-        bound_value: value.Value,
-        expr_index: ast.Index,
-    ) LogicOutcome {
-        var result = self.withBinding(binding_id, bound_value, expr_index) catch |err| return .{ .err = err };
-        switch (result) {
-            .bool => |boolean| {
-                result.deinit(self.allocator);
-                return .{ .bool = boolean };
-            },
-            .unknown => return .{ .unknown = result },
-            else => {
-                result.deinit(self.allocator);
-                return .{ .err = value.RuntimeError.TypeMismatch };
-            },
-        }
-    }
-
-    fn evalPredicateOutcome2(
-        self: *Evaluator,
-        first_binding_id: checker.BindingRef,
-        first_value: value.Value,
-        second_binding_id: checker.BindingRef,
-        second_value: value.Value,
-        expr_index: ast.Index,
-    ) LogicOutcome {
-        var result = self.withBindings(first_binding_id, first_value, second_binding_id, second_value, expr_index) catch |err| return .{ .err = err };
-        switch (result) {
-            .bool => |boolean| {
-                result.deinit(self.allocator);
-                return .{ .bool = boolean };
-            },
-            .unknown => return .{ .unknown = result },
-            else => {
-                result.deinit(self.allocator);
-                return .{ .err = value.RuntimeError.TypeMismatch };
-            },
-        }
-    }
-
-    fn evalAllList(self: *Evaluator, binding_id: checker.BindingRef, items: []const value.Value, expr_index: ast.Index) env.EvalError!value.Value {
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        var first_err: ?env.EvalError = null;
-        for (items) |item| {
-            var outcome = self.evalPredicateOutcome(binding_id, try item.clone(self.allocator), expr_index);
-            defer outcome.deinit(self.allocator);
-            switch (outcome) {
-                .bool => |pred| if (!pred) return .{ .bool = false },
-                .unknown => try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown),
-                .err => |err| {
-                    if (first_err == null) first_err = err;
-                },
-            }
-        }
-        if (pending_unknown) |unknown| return try unknown.clone(self.allocator);
-        if (first_err) |err| return err;
-        return .{ .bool = true };
-    }
-
-    fn evalExistsList(self: *Evaluator, binding_id: checker.BindingRef, items: []const value.Value, expr_index: ast.Index) env.EvalError!value.Value {
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        var first_err: ?env.EvalError = null;
-        for (items) |item| {
-            var outcome = self.evalPredicateOutcome(binding_id, try item.clone(self.allocator), expr_index);
-            defer outcome.deinit(self.allocator);
-            switch (outcome) {
-                .bool => |pred| if (pred) return .{ .bool = true },
-                .unknown => try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown),
-                .err => |err| {
-                    if (first_err == null) first_err = err;
-                },
-            }
-        }
-        if (pending_unknown) |unknown| return try unknown.clone(self.allocator);
-        if (first_err) |err| return err;
-        return .{ .bool = false };
-    }
-
-    fn evalExistsOneList(self: *Evaluator, binding_id: checker.BindingRef, items: []const value.Value, expr_index: ast.Index) env.EvalError!value.Value {
         var matches: usize = 0;
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
+        var unknowns: ?partial.UnknownCollector = null;
+        defer if (unknowns) |*collector| collector.deinit(self.allocator);
         var first_err: ?env.EvalError = null;
-        for (items) |item| {
-            var outcome = self.evalPredicateOutcome(binding_id, try item.clone(self.allocator), expr_index);
+        for (0..loop.len()) |i| {
+            var outcome = try self.outcomeOf(self.evalStep(loop, i, expr_index));
             defer outcome.deinit(self.allocator);
             switch (outcome) {
-                .bool => |pred| {
-                    if (pred) matches += 1;
+                .bool => |pred| switch (kind) {
+                    .all => if (!pred) return .{ .bool = false },
+                    .exists => if (pred) return .{ .bool = true },
+                    .exists_one => matches += @intFromBool(pred),
                 },
-                .unknown => try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown),
+                .unknown => try collectUnknown(self.allocator, &unknowns, outcome.unknown),
                 .err => |err| {
                     if (first_err == null) first_err = err;
                 },
             }
         }
-        if (pending_unknown) |unknown| return try unknown.clone(self.allocator);
+        if (try finishUnknown(self.allocator, &unknowns)) |unknown| return unknown;
         if (first_err) |err| return err;
-        return .{ .bool = matches == 1 };
+        return .{ .bool = switch (kind) {
+            .all => true,
+            .exists => false,
+            .exists_one => matches == 1,
+        } };
     }
 
-    fn evalFilterList(self: *Evaluator, binding_id: checker.BindingRef, items: []const value.Value, expr_index: ast.Index) env.EvalError!value.Value {
-        var out: std.ArrayListUnmanaged(value.Value) = .empty;
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        errdefer {
-            for (out.items) |*item| item.deinit(self.allocator);
-            out.deinit(self.allocator);
-        }
-        try out.ensureTotalCapacity(self.allocator, items.len);
-        for (items) |item| {
-            var outcome = self.evalPredicateOutcome(binding_id, try item.clone(self.allocator), expr_index);
-            defer outcome.deinit(self.allocator);
-            switch (outcome) {
-                .bool => |pred| if (pred) try out.append(self.allocator, try item.clone(self.allocator)),
-                .unknown => try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown),
-                .err => |err| return err,
-            }
-        }
-        if (pending_unknown) |unknown| {
-            for (out.items) |*item| item.deinit(self.allocator);
-            out.deinit(self.allocator);
-            return try unknown.clone(self.allocator);
-        }
-        return .{ .list = out };
-    }
-
-    fn evalMapList(
+    /// `filter`, `map` and the two-variable transforms. Without
+    /// `transform_expr` the result holds the elements that the predicate keeps.
+    fn evalCollect(
         self: *Evaluator,
-        binding_id: checker.BindingRef,
-        items: []const value.Value,
+        shape: enum { list, map, map_entry },
+        loop: Loop,
         maybe_predicate: ?ast.Index,
-        transform_expr: ast.Index,
+        transform_expr: ?ast.Index,
     ) env.EvalError!value.Value {
-        var out: std.ArrayListUnmanaged(value.Value) = .empty;
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        errdefer {
-            for (out.items) |*item| item.deinit(self.allocator);
-            out.deinit(self.allocator);
+        var out: value.Value = if (shape == .list) .{ .list = .empty } else .{ .map = .empty };
+        errdefer out.deinit(self.allocator);
+        var unknowns: ?partial.UnknownCollector = null;
+        defer if (unknowns) |*collector| collector.deinit(self.allocator);
+        switch (shape) {
+            .list => try out.list.ensureTotalCapacity(self.allocator, loop.len()),
+            .map, .map_entry => try out.map.ensureTotalCapacity(self.allocator, loop.len()),
         }
-        try out.ensureTotalCapacity(self.allocator, items.len);
-        for (items) |item| {
+
+        for (0..loop.len()) |i| {
             if (maybe_predicate) |predicate_expr| {
-                var outcome = self.evalPredicateOutcome(binding_id, try item.clone(self.allocator), predicate_expr);
+                var outcome = try self.outcomeOf(self.evalStep(loop, i, predicate_expr));
                 defer outcome.deinit(self.allocator);
                 switch (outcome) {
                     .bool => |pred| if (!pred) continue,
                     .unknown => {
-                        try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown);
+                        try collectUnknown(self.allocator, &unknowns, outcome.unknown);
                         continue;
                     },
                     .err => |err| return err,
                 }
             }
-            var transformed = try self.withBinding(binding_id, try item.clone(self.allocator), transform_expr);
+            const expr_index = transform_expr orelse {
+                out.list.appendAssumeCapacity(try self.cloneValue(loop.element(i)));
+                continue;
+            };
+
+            // What moves into the result is left `.null` here.
+            var transformed = try self.evalStep(loop, i, expr_index);
+            defer transformed.deinit(self.allocator);
             if (transformed == .unknown) {
-                defer transformed.deinit(self.allocator);
-                try mergePendingUnknown(self.allocator, &pending_unknown, transformed);
+                try collectUnknown(self.allocator, &unknowns, transformed);
                 continue;
             }
-            try out.append(self.allocator, transformed);
+            switch (shape) {
+                .list => {
+                    out.list.appendAssumeCapacity(transformed);
+                    transformed = .null;
+                },
+                .map => {
+                    out.map.appendAssumeCapacity(.{
+                        .key = try self.cloneValue(loop.key(i)),
+                        .value = transformed,
+                    });
+                    transformed = .null;
+                },
+                .map_entry => {
+                    if (transformed != .map or transformed.map.items.len != 1) return value.RuntimeError.TypeMismatch;
+                    const entry = transformed.map.items[0];
+                    for (out.map.items) |existing| {
+                        if (try self.equals(existing.key, entry.key)) return value.RuntimeError.DuplicateMapKey;
+                    }
+                    out.map.appendAssumeCapacity(entry);
+                    // The entry moved; only the list that held it is freed.
+                    transformed.map.items.len = 0;
+                },
+            }
         }
-        if (pending_unknown) |unknown| {
-            for (out.items) |*item| item.deinit(self.allocator);
+
+        if (try finishUnknown(self.allocator, &unknowns)) |unknown| {
             out.deinit(self.allocator);
-            return try unknown.clone(self.allocator);
+            return unknown;
         }
-        return .{ .list = out };
+        return out;
     }
 
-    fn evalSortByList(
-        self: *Evaluator,
-        binding_id: checker.BindingRef,
-        items: []const value.Value,
-        key_expr: ast.Index,
-    ) env.EvalError!value.Value {
+    fn evalSortByList(self: *Evaluator, loop: Loop, key_expr: ast.Index) env.EvalError!value.Value {
         const SortPair = struct {
             key: value.Value,
             item: value.Value,
         };
 
         var pairs: std.ArrayListUnmanaged(SortPair) = .empty;
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        errdefer {
+        defer {
             for (pairs.items) |*pair| {
                 pair.key.deinit(self.allocator);
                 pair.item.deinit(self.allocator);
             }
             pairs.deinit(self.allocator);
         }
+        var unknowns: ?partial.UnknownCollector = null;
+        defer if (unknowns) |*collector| collector.deinit(self.allocator);
 
-        try pairs.ensureTotalCapacity(self.allocator, items.len);
-        for (items) |item| {
-            var key = try self.withBinding(binding_id, try item.clone(self.allocator), key_expr);
+        try pairs.ensureTotalCapacity(self.allocator, loop.len());
+        for (0..loop.len()) |i| {
+            var key = try self.evalStep(loop, i, key_expr);
+            defer key.deinit(self.allocator);
             if (key == .unknown) {
-                defer key.deinit(self.allocator);
-                try mergePendingUnknown(self.allocator, &pending_unknown, key);
+                try collectUnknown(self.allocator, &unknowns, key);
                 continue;
             }
-            try pairs.append(self.allocator, .{
+            pairs.appendAssumeCapacity(.{
                 .key = key,
-                .item = try item.clone(self.allocator),
+                .item = try self.cloneValue(loop.element(i)),
             });
+            key = .null;
         }
-        if (pending_unknown) |unknown| return try unknown.clone(self.allocator);
+        if (try finishUnknown(self.allocator, &unknowns)) |unknown| return unknown;
 
-        try validateSortablePairs(pairs.items);
-        std.mem.sortUnstable(SortPair, pairs.items, {}, struct {
-            fn lessThan(_: void, lhs: SortPair, rhs: SortPair) bool {
-                return sortableValueLessThan(lhs.key, rhs.key);
+        for (pairs.items) |pair| {
+            if (!pair.key.sortsWith(pairs.items[0].key)) return value.RuntimeError.TypeMismatch;
+        }
+        try mergeSort(SortPair, limits.Error, self.allocator, pairs.items, self.allocator, struct {
+            fn lessThan(allocator: std.mem.Allocator, lhs: SortPair, rhs: SortPair) limits.Error!bool {
+                return value.Value.sortsBefore(allocator, lhs.key, rhs.key);
             }
         }.lessThan);
 
         var out: std.ArrayListUnmanaged(value.Value) = .empty;
-        errdefer {
-            for (out.items) |*item| item.deinit(self.allocator);
-            out.deinit(self.allocator);
-        }
         try out.ensureTotalCapacity(self.allocator, pairs.items.len);
         for (pairs.items) |*pair| {
             out.appendAssumeCapacity(pair.item);
             pair.item = .null;
-            pair.key.deinit(self.allocator);
-            pair.key = .null;
-        }
-        pairs.deinit(self.allocator);
-        return .{ .list = out };
-    }
-
-    fn evalAllMap(self: *Evaluator, binding_id: checker.BindingRef, entries: []const value.MapEntry, expr_index: ast.Index) env.EvalError!value.Value {
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        var first_err: ?env.EvalError = null;
-        for (entries) |entry| {
-            var outcome = self.evalPredicateOutcome(binding_id, try entry.key.clone(self.allocator), expr_index);
-            defer outcome.deinit(self.allocator);
-            switch (outcome) {
-                .bool => |pred| if (!pred) return .{ .bool = false },
-                .unknown => try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown),
-                .err => |err| {
-                    if (first_err == null) first_err = err;
-                },
-            }
-        }
-        if (pending_unknown) |unknown| return try unknown.clone(self.allocator);
-        if (first_err) |err| return err;
-        return .{ .bool = true };
-    }
-
-    fn evalExistsMap(self: *Evaluator, binding_id: checker.BindingRef, entries: []const value.MapEntry, expr_index: ast.Index) env.EvalError!value.Value {
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        var first_err: ?env.EvalError = null;
-        for (entries) |entry| {
-            var outcome = self.evalPredicateOutcome(binding_id, try entry.key.clone(self.allocator), expr_index);
-            defer outcome.deinit(self.allocator);
-            switch (outcome) {
-                .bool => |pred| if (pred) return .{ .bool = true },
-                .unknown => try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown),
-                .err => |err| {
-                    if (first_err == null) first_err = err;
-                },
-            }
-        }
-        if (pending_unknown) |unknown| return try unknown.clone(self.allocator);
-        if (first_err) |err| return err;
-        return .{ .bool = false };
-    }
-
-    fn evalExistsOneMap(self: *Evaluator, binding_id: checker.BindingRef, entries: []const value.MapEntry, expr_index: ast.Index) env.EvalError!value.Value {
-        var matches: usize = 0;
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        var first_err: ?env.EvalError = null;
-        for (entries) |entry| {
-            var outcome = self.evalPredicateOutcome(binding_id, try entry.key.clone(self.allocator), expr_index);
-            defer outcome.deinit(self.allocator);
-            switch (outcome) {
-                .bool => |pred| {
-                    if (pred) matches += 1;
-                },
-                .unknown => try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown),
-                .err => |err| {
-                    if (first_err == null) first_err = err;
-                },
-            }
-        }
-        if (pending_unknown) |unknown| return try unknown.clone(self.allocator);
-        if (first_err) |err| return err;
-        return .{ .bool = matches == 1 };
-    }
-
-    fn evalFilterMap(self: *Evaluator, binding_id: checker.BindingRef, entries: []const value.MapEntry, expr_index: ast.Index) env.EvalError!value.Value {
-        var out: std.ArrayListUnmanaged(value.Value) = .empty;
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        errdefer {
-            for (out.items) |*item| item.deinit(self.allocator);
-            out.deinit(self.allocator);
-        }
-        try out.ensureTotalCapacity(self.allocator, entries.len);
-        for (entries) |entry| {
-            var outcome = self.evalPredicateOutcome(binding_id, try entry.key.clone(self.allocator), expr_index);
-            defer outcome.deinit(self.allocator);
-            switch (outcome) {
-                .bool => |pred| if (pred) try out.append(self.allocator, try entry.key.clone(self.allocator)),
-                .unknown => try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown),
-                .err => |err| return err,
-            }
-        }
-        if (pending_unknown) |unknown| {
-            for (out.items) |*item| item.deinit(self.allocator);
-            out.deinit(self.allocator);
-            return try unknown.clone(self.allocator);
         }
         return .{ .list = out };
-    }
-
-    fn evalMapMap(
-        self: *Evaluator,
-        binding_id: checker.BindingRef,
-        entries: []const value.MapEntry,
-        maybe_predicate: ?ast.Index,
-        transform_expr: ast.Index,
-    ) env.EvalError!value.Value {
-        var out: std.ArrayListUnmanaged(value.Value) = .empty;
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        errdefer {
-            for (out.items) |*item| item.deinit(self.allocator);
-            out.deinit(self.allocator);
-        }
-        try out.ensureTotalCapacity(self.allocator, entries.len);
-        for (entries) |entry| {
-            if (maybe_predicate) |predicate_expr| {
-                var outcome = self.evalPredicateOutcome(binding_id, try entry.key.clone(self.allocator), predicate_expr);
-                defer outcome.deinit(self.allocator);
-                switch (outcome) {
-                    .bool => |pred| if (!pred) continue,
-                    .unknown => {
-                        try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown);
-                        continue;
-                    },
-                    .err => |err| return err,
-                }
-            }
-            var transformed = try self.withBinding(binding_id, try entry.key.clone(self.allocator), transform_expr);
-            if (transformed == .unknown) {
-                defer transformed.deinit(self.allocator);
-                try mergePendingUnknown(self.allocator, &pending_unknown, transformed);
-                continue;
-            }
-            try out.append(self.allocator, transformed);
-        }
-        if (pending_unknown) |unknown| {
-            for (out.items) |*item| item.deinit(self.allocator);
-            out.deinit(self.allocator);
-            return try unknown.clone(self.allocator);
-        }
-        return .{ .list = out };
-    }
-
-    fn evalAllList2(
-        self: *Evaluator,
-        index_binding_id: checker.BindingRef,
-        value_binding_id: checker.BindingRef,
-        items: []const value.Value,
-        expr_index: ast.Index,
-    ) env.EvalError!value.Value {
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        var first_err: ?env.EvalError = null;
-        for (items, 0..) |item, i| {
-            var outcome = self.evalPredicateOutcome2(
-                index_binding_id,
-                .{ .int = @intCast(i) },
-                value_binding_id,
-                try item.clone(self.allocator),
-                expr_index,
-            );
-            defer outcome.deinit(self.allocator);
-            switch (outcome) {
-                .bool => |pred| if (!pred) return .{ .bool = false },
-                .unknown => try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown),
-                .err => |err| {
-                    if (first_err == null) first_err = err;
-                },
-            }
-        }
-        if (pending_unknown) |unknown| return try unknown.clone(self.allocator);
-        if (first_err) |err| return err;
-        return .{ .bool = true };
-    }
-
-    fn evalExistsList2(
-        self: *Evaluator,
-        index_binding_id: checker.BindingRef,
-        value_binding_id: checker.BindingRef,
-        items: []const value.Value,
-        expr_index: ast.Index,
-    ) env.EvalError!value.Value {
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        var first_err: ?env.EvalError = null;
-        for (items, 0..) |item, i| {
-            var outcome = self.evalPredicateOutcome2(
-                index_binding_id,
-                .{ .int = @intCast(i) },
-                value_binding_id,
-                try item.clone(self.allocator),
-                expr_index,
-            );
-            defer outcome.deinit(self.allocator);
-            switch (outcome) {
-                .bool => |pred| if (pred) return .{ .bool = true },
-                .unknown => try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown),
-                .err => |err| {
-                    if (first_err == null) first_err = err;
-                },
-            }
-        }
-        if (pending_unknown) |unknown| return try unknown.clone(self.allocator);
-        if (first_err) |err| return err;
-        return .{ .bool = false };
-    }
-
-    fn evalExistsOneList2(
-        self: *Evaluator,
-        index_binding_id: checker.BindingRef,
-        value_binding_id: checker.BindingRef,
-        items: []const value.Value,
-        expr_index: ast.Index,
-    ) env.EvalError!value.Value {
-        var matches: usize = 0;
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        var first_err: ?env.EvalError = null;
-        for (items, 0..) |item, i| {
-            var outcome = self.evalPredicateOutcome2(
-                index_binding_id,
-                .{ .int = @intCast(i) },
-                value_binding_id,
-                try item.clone(self.allocator),
-                expr_index,
-            );
-            defer outcome.deinit(self.allocator);
-            switch (outcome) {
-                .bool => |pred| {
-                    if (pred) matches += 1;
-                },
-                .unknown => try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown),
-                .err => |err| {
-                    if (first_err == null) first_err = err;
-                },
-            }
-        }
-        if (pending_unknown) |unknown| return try unknown.clone(self.allocator);
-        if (first_err) |err| return err;
-        return .{ .bool = matches == 1 };
-    }
-
-    fn evalTransformList2(
-        self: *Evaluator,
-        index_binding_id: checker.BindingRef,
-        value_binding_id: checker.BindingRef,
-        items: []const value.Value,
-        maybe_predicate: ?ast.Index,
-        transform_expr: ast.Index,
-    ) env.EvalError!value.Value {
-        var out: std.ArrayListUnmanaged(value.Value) = .empty;
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        errdefer {
-            for (out.items) |*item| item.deinit(self.allocator);
-            out.deinit(self.allocator);
-        }
-        try out.ensureTotalCapacity(self.allocator, items.len);
-        for (items, 0..) |item, i| {
-            if (maybe_predicate) |predicate_expr| {
-                var outcome = self.evalPredicateOutcome2(
-                    index_binding_id,
-                    .{ .int = @intCast(i) },
-                    value_binding_id,
-                    try item.clone(self.allocator),
-                    predicate_expr,
-                );
-                defer outcome.deinit(self.allocator);
-                switch (outcome) {
-                    .bool => |pred| if (!pred) continue,
-                    .unknown => {
-                        try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown);
-                        continue;
-                    },
-                    .err => |err| return err,
-                }
-            }
-            var transformed = try self.withBindings(
-                index_binding_id,
-                .{ .int = @intCast(i) },
-                value_binding_id,
-                try item.clone(self.allocator),
-                transform_expr,
-            );
-            if (transformed == .unknown) {
-                defer transformed.deinit(self.allocator);
-                try mergePendingUnknown(self.allocator, &pending_unknown, transformed);
-                continue;
-            }
-            try out.append(self.allocator, transformed);
-        }
-        if (pending_unknown) |unknown| {
-            for (out.items) |*item| item.deinit(self.allocator);
-            out.deinit(self.allocator);
-            return try unknown.clone(self.allocator);
-        }
-        return .{ .list = out };
-    }
-
-    fn evalTransformMapList2(
-        self: *Evaluator,
-        index_binding_id: checker.BindingRef,
-        value_binding_id: checker.BindingRef,
-        items: []const value.Value,
-        maybe_predicate: ?ast.Index,
-        transform_expr: ast.Index,
-    ) env.EvalError!value.Value {
-        var out: std.ArrayListUnmanaged(value.MapEntry) = .empty;
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        errdefer {
-            for (out.items) |*item| {
-                item.key.deinit(self.allocator);
-                item.value.deinit(self.allocator);
-            }
-            out.deinit(self.allocator);
-        }
-        try out.ensureTotalCapacity(self.allocator, items.len);
-        for (items, 0..) |item, i| {
-            if (maybe_predicate) |predicate_expr| {
-                var outcome = self.evalPredicateOutcome2(
-                    index_binding_id,
-                    .{ .int = @intCast(i) },
-                    value_binding_id,
-                    try item.clone(self.allocator),
-                    predicate_expr,
-                );
-                defer outcome.deinit(self.allocator);
-                switch (outcome) {
-                    .bool => |pred| if (!pred) continue,
-                    .unknown => {
-                        try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown);
-                        continue;
-                    },
-                    .err => |err| return err,
-                }
-            }
-            const transformed = try self.withBindings(
-                index_binding_id,
-                .{ .int = @intCast(i) },
-                value_binding_id,
-                try item.clone(self.allocator),
-                transform_expr,
-            );
-            if (transformed == .unknown) {
-                defer {
-                    var unknown = transformed;
-                    unknown.deinit(self.allocator);
-                }
-                try mergePendingUnknown(self.allocator, &pending_unknown, transformed);
-                continue;
-            }
-            try out.append(self.allocator, .{
-                .key = .{ .int = @intCast(i) },
-                .value = transformed,
-            });
-        }
-        if (pending_unknown) |unknown| {
-            for (out.items) |*item| {
-                item.key.deinit(self.allocator);
-                item.value.deinit(self.allocator);
-            }
-            out.deinit(self.allocator);
-            return try unknown.clone(self.allocator);
-        }
-        return .{ .map = out };
-    }
-
-    fn evalAllMap2(
-        self: *Evaluator,
-        key_binding_id: checker.BindingRef,
-        value_binding_id: checker.BindingRef,
-        entries: []const value.MapEntry,
-        expr_index: ast.Index,
-    ) env.EvalError!value.Value {
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        var first_err: ?env.EvalError = null;
-        for (entries) |entry| {
-            var outcome = self.evalPredicateOutcome2(
-                key_binding_id,
-                try entry.key.clone(self.allocator),
-                value_binding_id,
-                try entry.value.clone(self.allocator),
-                expr_index,
-            );
-            defer outcome.deinit(self.allocator);
-            switch (outcome) {
-                .bool => |pred| if (!pred) return .{ .bool = false },
-                .unknown => try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown),
-                .err => |err| {
-                    if (first_err == null) first_err = err;
-                },
-            }
-        }
-        if (pending_unknown) |unknown| return try unknown.clone(self.allocator);
-        if (first_err) |err| return err;
-        return .{ .bool = true };
-    }
-
-    fn evalExistsMap2(
-        self: *Evaluator,
-        key_binding_id: checker.BindingRef,
-        value_binding_id: checker.BindingRef,
-        entries: []const value.MapEntry,
-        expr_index: ast.Index,
-    ) env.EvalError!value.Value {
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        var first_err: ?env.EvalError = null;
-        for (entries) |entry| {
-            var outcome = self.evalPredicateOutcome2(
-                key_binding_id,
-                try entry.key.clone(self.allocator),
-                value_binding_id,
-                try entry.value.clone(self.allocator),
-                expr_index,
-            );
-            defer outcome.deinit(self.allocator);
-            switch (outcome) {
-                .bool => |pred| if (pred) return .{ .bool = true },
-                .unknown => try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown),
-                .err => |err| {
-                    if (first_err == null) first_err = err;
-                },
-            }
-        }
-        if (pending_unknown) |unknown| return try unknown.clone(self.allocator);
-        if (first_err) |err| return err;
-        return .{ .bool = false };
-    }
-
-    fn evalExistsOneMap2(
-        self: *Evaluator,
-        key_binding_id: checker.BindingRef,
-        value_binding_id: checker.BindingRef,
-        entries: []const value.MapEntry,
-        expr_index: ast.Index,
-    ) env.EvalError!value.Value {
-        var matches: usize = 0;
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        var first_err: ?env.EvalError = null;
-        for (entries) |entry| {
-            var outcome = self.evalPredicateOutcome2(
-                key_binding_id,
-                try entry.key.clone(self.allocator),
-                value_binding_id,
-                try entry.value.clone(self.allocator),
-                expr_index,
-            );
-            defer outcome.deinit(self.allocator);
-            switch (outcome) {
-                .bool => |pred| {
-                    if (pred) matches += 1;
-                },
-                .unknown => try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown),
-                .err => |err| {
-                    if (first_err == null) first_err = err;
-                },
-            }
-        }
-        if (pending_unknown) |unknown| return try unknown.clone(self.allocator);
-        if (first_err) |err| return err;
-        return .{ .bool = matches == 1 };
-    }
-
-    fn evalTransformMap2(
-        self: *Evaluator,
-        key_binding_id: checker.BindingRef,
-        value_binding_id: checker.BindingRef,
-        entries: []const value.MapEntry,
-        maybe_predicate: ?ast.Index,
-        transform_expr: ast.Index,
-    ) env.EvalError!value.Value {
-        var out: std.ArrayListUnmanaged(value.MapEntry) = .empty;
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        errdefer {
-            for (out.items) |*item| {
-                item.key.deinit(self.allocator);
-                item.value.deinit(self.allocator);
-            }
-            out.deinit(self.allocator);
-        }
-        try out.ensureTotalCapacity(self.allocator, entries.len);
-        for (entries) |entry| {
-            if (maybe_predicate) |predicate_expr| {
-                var outcome = self.evalPredicateOutcome2(
-                    key_binding_id,
-                    try entry.key.clone(self.allocator),
-                    value_binding_id,
-                    try entry.value.clone(self.allocator),
-                    predicate_expr,
-                );
-                defer outcome.deinit(self.allocator);
-                switch (outcome) {
-                    .bool => |pred| if (!pred) continue,
-                    .unknown => {
-                        try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown);
-                        continue;
-                    },
-                    .err => |err| return err,
-                }
-            }
-            var transformed = try self.evalTransformMapValue(
-                key_binding_id,
-                value_binding_id,
-                entry,
-                transform_expr,
-            );
-            if (transformed.value == .unknown) {
-                defer transformed.key.deinit(self.allocator);
-                defer transformed.value.deinit(self.allocator);
-                try mergePendingUnknown(self.allocator, &pending_unknown, transformed.value);
-                continue;
-            }
-            out.appendAssumeCapacity(transformed);
-        }
-        if (pending_unknown) |unknown| {
-            for (out.items) |*item| {
-                item.key.deinit(self.allocator);
-                item.value.deinit(self.allocator);
-            }
-            out.deinit(self.allocator);
-            return try unknown.clone(self.allocator);
-        }
-        return .{ .map = out };
-    }
-
-    fn evalTransformListMap2(
-        self: *Evaluator,
-        key_binding_id: checker.BindingRef,
-        value_binding_id: checker.BindingRef,
-        entries: []const value.MapEntry,
-        maybe_predicate: ?ast.Index,
-        transform_expr: ast.Index,
-    ) env.EvalError!value.Value {
-        var out: std.ArrayListUnmanaged(value.Value) = .empty;
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        errdefer {
-            for (out.items) |*item| item.deinit(self.allocator);
-            out.deinit(self.allocator);
-        }
-        try out.ensureTotalCapacity(self.allocator, entries.len);
-        for (entries) |entry| {
-            if (maybe_predicate) |predicate_expr| {
-                var outcome = self.evalPredicateOutcome2(
-                    key_binding_id,
-                    try entry.key.clone(self.allocator),
-                    value_binding_id,
-                    try entry.value.clone(self.allocator),
-                    predicate_expr,
-                );
-                defer outcome.deinit(self.allocator);
-                switch (outcome) {
-                    .bool => |pred| if (!pred) continue,
-                    .unknown => {
-                        try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown);
-                        continue;
-                    },
-                    .err => |err| return err,
-                }
-            }
-            var transformed = try self.withBindings(
-                key_binding_id,
-                try entry.key.clone(self.allocator),
-                value_binding_id,
-                try entry.value.clone(self.allocator),
-                transform_expr,
-            );
-            if (transformed == .unknown) {
-                defer transformed.deinit(self.allocator);
-                try mergePendingUnknown(self.allocator, &pending_unknown, transformed);
-                continue;
-            }
-            try out.append(self.allocator, transformed);
-        }
-        if (pending_unknown) |unknown| {
-            for (out.items) |*item| item.deinit(self.allocator);
-            out.deinit(self.allocator);
-            return try unknown.clone(self.allocator);
-        }
-        return .{ .list = out };
-    }
-
-    fn evalTransformMapValue(
-        self: *Evaluator,
-        key_binding_id: checker.BindingRef,
-        value_binding_id: checker.BindingRef,
-        entry: value.MapEntry,
-        transform_expr: ast.Index,
-    ) env.EvalError!value.MapEntry {
-        const out_key = try entry.key.clone(self.allocator);
-        errdefer {
-            var key = out_key;
-            key.deinit(self.allocator);
-        }
-        const out_value = try self.withBindings(
-            key_binding_id,
-            try entry.key.clone(self.allocator),
-            value_binding_id,
-            try entry.value.clone(self.allocator),
-            transform_expr,
-        );
-        errdefer {
-            var value_out = out_value;
-            value_out.deinit(self.allocator);
-        }
-        return .{
-            .key = out_key,
-            .value = out_value,
-        };
-    }
-
-    fn evalTransformMapEntryList2(
-        self: *Evaluator,
-        index_binding_id: checker.BindingRef,
-        value_binding_id: checker.BindingRef,
-        items: []const value.Value,
-        maybe_predicate: ?ast.Index,
-        transform_expr: ast.Index,
-    ) env.EvalError!value.Value {
-        var out: std.ArrayListUnmanaged(value.MapEntry) = .empty;
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        errdefer {
-            for (out.items) |*item| {
-                item.key.deinit(self.allocator);
-                item.value.deinit(self.allocator);
-            }
-            out.deinit(self.allocator);
-        }
-
-        try out.ensureTotalCapacity(self.allocator, items.len);
-        for (items, 0..) |item, i| {
-            if (maybe_predicate) |predicate_expr| {
-                var outcome = self.evalPredicateOutcome2(
-                    index_binding_id,
-                    .{ .int = @intCast(i) },
-                    value_binding_id,
-                    try item.clone(self.allocator),
-                    predicate_expr,
-                );
-                defer outcome.deinit(self.allocator);
-                switch (outcome) {
-                    .bool => |pred| if (!pred) continue,
-                    .unknown => {
-                        try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown);
-                        continue;
-                    },
-                    .err => |err| return err,
-                }
-            }
-
-            var transformed = try self.withBindings(
-                index_binding_id,
-                .{ .int = @intCast(i) },
-                value_binding_id,
-                try item.clone(self.allocator),
-                transform_expr,
-            );
-            defer transformed.deinit(self.allocator);
-            if (transformed == .unknown) {
-                try mergePendingUnknown(self.allocator, &pending_unknown, transformed);
-                continue;
-            }
-
-            const entry = try cloneSingleMapEntry(self.allocator, transformed);
-            errdefer {
-                var owned = entry;
-                owned.key.deinit(self.allocator);
-                owned.value.deinit(self.allocator);
-            }
-            try appendUniqueMapEntry(self.allocator, &out, entry);
-        }
-
-        if (pending_unknown) |unknown| {
-            for (out.items) |*item| {
-                item.key.deinit(self.allocator);
-                item.value.deinit(self.allocator);
-            }
-            out.deinit(self.allocator);
-            return try unknown.clone(self.allocator);
-        }
-        return .{ .map = out };
-    }
-
-    fn evalTransformMapEntryMap2(
-        self: *Evaluator,
-        key_binding_id: checker.BindingRef,
-        value_binding_id: checker.BindingRef,
-        entries: []const value.MapEntry,
-        maybe_predicate: ?ast.Index,
-        transform_expr: ast.Index,
-    ) env.EvalError!value.Value {
-        var out: std.ArrayListUnmanaged(value.MapEntry) = .empty;
-        var pending_unknown: ?value.Value = null;
-        defer if (pending_unknown) |*unknown| unknown.deinit(self.allocator);
-        errdefer {
-            for (out.items) |*item| {
-                item.key.deinit(self.allocator);
-                item.value.deinit(self.allocator);
-            }
-            out.deinit(self.allocator);
-        }
-
-        try out.ensureTotalCapacity(self.allocator, entries.len);
-        for (entries) |entry| {
-            if (maybe_predicate) |predicate_expr| {
-                var outcome = self.evalPredicateOutcome2(
-                    key_binding_id,
-                    try entry.key.clone(self.allocator),
-                    value_binding_id,
-                    try entry.value.clone(self.allocator),
-                    predicate_expr,
-                );
-                defer outcome.deinit(self.allocator);
-                switch (outcome) {
-                    .bool => |pred| if (!pred) continue,
-                    .unknown => {
-                        try mergePendingUnknown(self.allocator, &pending_unknown, outcome.unknown);
-                        continue;
-                    },
-                    .err => |err| return err,
-                }
-            }
-
-            var transformed = try self.withBindings(
-                key_binding_id,
-                try entry.key.clone(self.allocator),
-                value_binding_id,
-                try entry.value.clone(self.allocator),
-                transform_expr,
-            );
-            defer transformed.deinit(self.allocator);
-            if (transformed == .unknown) {
-                try mergePendingUnknown(self.allocator, &pending_unknown, transformed);
-                continue;
-            }
-
-            const transformed_entry = try cloneSingleMapEntry(self.allocator, transformed);
-            errdefer {
-                var owned = transformed_entry;
-                owned.key.deinit(self.allocator);
-                owned.value.deinit(self.allocator);
-            }
-            try appendUniqueMapEntry(self.allocator, &out, transformed_entry);
-        }
-
-        if (pending_unknown) |unknown| {
-            for (out.items) |*item| {
-                item.key.deinit(self.allocator);
-                item.value.deinit(self.allocator);
-            }
-            out.deinit(self.allocator);
-            return try unknown.clone(self.allocator);
-        }
-        return .{ .map = out };
     }
 
     fn evalMessage(self: *Evaluator, msg: ast.MessageInit) env.EvalError!value.Value {
@@ -2027,12 +1314,11 @@ const Evaluator = struct {
         const joined = try self.joinNameRefInto(msg.name, &joined_storage, joined_small[0..]);
         const desc = try self.program.env.lookupMessageScoped(self.allocator, joined, msg.name.absolute) orelse return value.RuntimeError.NoSuchField;
         var inits: std.ArrayListUnmanaged(protobuf.MessageFieldInit) = .empty;
-        var unknowns: partial.UnknownSet = .{};
-        var saw_unknown = false;
-        errdefer {
+        var unknowns: ?partial.UnknownCollector = null;
+        defer if (unknowns) |*collector| collector.deinit(self.allocator);
+        defer {
             for (inits.items) |*init| init.value.deinit(self.allocator);
             inits.deinit(self.allocator);
-            unknowns.deinit(self.allocator);
         }
         try inits.ensureTotalCapacity(self.allocator, msg.fields.len);
         for (0..msg.fields.len) |i| {
@@ -2042,95 +1328,60 @@ const Evaluator = struct {
             for (inits.items) |existing| {
                 if (std.mem.eql(u8, existing.field.name, field_name)) return value.RuntimeError.DuplicateMessageField;
             }
-            var raw = if (init_field.optional) blk: {
-                var opt = try self.evalNode(init_field.value);
-                defer opt.deinit(self.allocator);
-                if (opt == .unknown) {
-                    try unknowns.merge(self.allocator, &opt.unknown);
-                    saw_unknown = true;
-                    continue;
-                }
-                switch (opt) {
-                    .optional => |optional| {
-                        if (optional.value == null) continue;
-                        break :blk try optional.value.?.*.clone(self.allocator);
-                    },
-                    else => return value.RuntimeError.TypeMismatch,
-                }
-            } else try self.evalNode(init_field.value);
-            var raw_owned = true;
-            errdefer if (raw_owned) raw.deinit(self.allocator);
+            var raw = try self.evalElement(init_field.value, init_field.optional) orelse continue;
+            defer raw.deinit(self.allocator);
             if (raw == .unknown) {
-                defer raw.deinit(self.allocator);
-                try unknowns.merge(self.allocator, &raw.unknown);
-                saw_unknown = true;
+                try collectUnknown(self.allocator, &unknowns, raw);
                 continue;
             }
             const coerced = try protobuf.coerceFieldValue(self.allocator, self.program.env, field, raw);
-            raw.deinit(self.allocator);
-            raw_owned = false;
             const out_value = coerced orelse continue;
             inits.appendAssumeCapacity(.{
                 .field = field,
                 .value = out_value,
             });
         }
-        const out = try protobuf.buildMessageLiteral(self.allocator, self.program.env, desc, inits.items);
-        for (inits.items) |*init| init.value.deinit(self.allocator);
-        inits.deinit(self.allocator);
-        if (saw_unknown) {
-            var temp = out;
-            temp.deinit(self.allocator);
-            return value.unknownFromSet(unknowns);
+        var out = try protobuf.buildMessageLiteral(self.allocator, self.program.env, desc, inits.items);
+        errdefer out.deinit(self.allocator);
+        if (try finishUnknown(self.allocator, &unknowns)) |unknown| {
+            out.deinit(self.allocator);
+            return unknown;
         }
-        unknowns.deinit(self.allocator);
         return out;
     }
 
-    const ResolvedAccessTarget = struct {
-        optional_chain: bool,
-        present: bool,
-        unknown: ?value.Value = null,
-        value: ?value.Value = null,
+    /// Evaluates a list, map or message element. Null is an absent optional
+    /// element. An unknown is returned as it is.
+    fn evalElement(self: *Evaluator, index: ast.Index, optional: bool) env.EvalError!?value.Value {
+        var out = try self.evalNode(index);
+        if (!optional or out == .unknown) return out;
+        if (out != .optional) {
+            out.deinit(self.allocator);
+            return value.RuntimeError.TypeMismatch;
+        }
+        return self.unwrapOptional(out);
+    }
 
-        fn deinit(self: *ResolvedAccessTarget, allocator: std.mem.Allocator) void {
-            if (self.unknown) |*unknown| {
-                unknown.deinit(allocator);
-                self.unknown = null;
-            }
-            if (self.value) |*val| {
-                val.deinit(allocator);
-                self.value = null;
-            }
-        }
-    };
+    /// Takes the value out of an owned optional.
+    fn unwrapOptional(self: *Evaluator, owned: value.Value) ?value.Value {
+        const inner = owned.optional.value orelse return null;
+        defer self.allocator.destroy(inner);
+        return inner.*;
+    }
 
-    fn resolveAccessTarget(self: *Evaluator, index: ast.Index) env.EvalError!ResolvedAccessTarget {
-        var evaluated = try self.evalNode(index);
-        if (evaluated == .unknown) {
-            return .{
-                .optional_chain = false,
-                .present = false,
-                .unknown = evaluated,
-            };
+    /// The result of a select or index: `maybe` wrapped when the chain is
+    /// optional, and `missing` when a plain access found nothing.
+    fn accessResult(
+        self: *Evaluator,
+        maybe: ?value.Value,
+        optional_result: bool,
+        missing: value.RuntimeError,
+    ) env.EvalError!value.Value {
+        if (optional_result) {
+            if (maybe) |found| return value.optionalSomeOwned(self.allocator, found);
+            return value.optionalNone();
         }
-        if (evaluated == .optional) {
-            defer evaluated.deinit(self.allocator);
-            const inner = evaluated.optional.value orelse return .{
-                .optional_chain = true,
-                .present = false,
-            };
-            return .{
-                .optional_chain = true,
-                .present = true,
-                .value = try inner.*.clone(self.allocator),
-            };
-        }
-        return .{
-            .optional_chain = false,
-            .present = true,
-            .value = evaluated,
-        };
+        return maybe orelse missing;
     }
 
     const SelectLookupMode = enum {
@@ -2149,7 +1400,7 @@ const Evaluator = struct {
             .map => |entries| blk: {
                 for (entries.items) |entry| {
                     switch (entry.key) {
-                        .string => |s| if (std.mem.eql(u8, s, field_name)) break :blk try entry.value.clone(self.allocator),
+                        .string => |s| if (std.mem.eql(u8, s, field_name)) break :blk try self.cloneValue(entry.value),
                         else => {},
                     }
                 }
@@ -2161,10 +1412,10 @@ const Evaluator = struct {
                 for (msg.fields.items) |entry| {
                     if (std.mem.eql(u8, entry.name, field_name)) {
                         switch (mode) {
-                            .normal => break :blk try entry.value.clone(self.allocator),
+                            .normal => break :blk try self.cloneValue(entry.value),
                             .optional => {
                                 if (!fieldHasLogicalPresence(field, entry.value)) break :blk null;
-                                break :blk try entry.value.clone(self.allocator);
+                                break :blk try self.cloneValue(entry.value);
                             },
                             .presence => {
                                 if (!fieldHasLogicalPresence(field, entry.value)) break :blk null;
@@ -2181,7 +1432,10 @@ const Evaluator = struct {
             },
             .host => |host| {
                 if (host.vtable.getField) |getter| {
-                    const result = getter(self.allocator, host.ptr, field_name) catch return value.RuntimeError.NoSuchField;
+                    const result = getter(self.allocator, host.ptr, field_name) catch |err| {
+                        if (env.isResourceError(err)) return err;
+                        return value.RuntimeError.NoSuchField;
+                    };
                     if (result) |val| return val;
                     return switch (mode) {
                         .presence => null,
@@ -2203,15 +1457,16 @@ const Evaluator = struct {
     ) env.EvalError!?value.Value {
         return switch (target) {
             .list => |items| switch (idx) {
+                // Compared as u64: a 32-bit usize cannot hold every index.
                 .int => |i| {
-                    if (i < 0 or @as(usize, @intCast(i)) >= items.items.len) {
+                    if (i < 0 or @as(u64, @intCast(i)) >= items.items.len) {
                         return if (presence_sensitive) null else value.RuntimeError.InvalidIndex;
                     }
-                    return try items.items[@intCast(i)].clone(self.allocator);
+                    return try self.cloneValue(items.items[@intCast(i)]);
                 },
                 .uint => |u| {
                     if (u >= items.items.len) return if (presence_sensitive) null else value.RuntimeError.InvalidIndex;
-                    return try items.items[@intCast(u)].clone(self.allocator);
+                    return try self.cloneValue(items.items[@intCast(u)]);
                 },
                 .double => |d| {
                     if (!std.math.isFinite(d) or @trunc(d) != d) return value.RuntimeError.InvalidIndex;
@@ -2219,60 +1474,19 @@ const Evaluator = struct {
                         return if (presence_sensitive) null else value.RuntimeError.InvalidIndex;
                     }
                     const i: usize = @as(usize, @intFromFloat(d));
-                    return try items.items[i].clone(self.allocator);
+                    return try self.cloneValue(items.items[i]);
                 },
                 else => value.RuntimeError.InvalidIndex,
             },
             .map => |entries| blk: {
                 if (!isValidMapLookupValue(idx)) return value.RuntimeError.TypeMismatch;
                 for (entries.items) |entry| {
-                    if (try equalValues(entry.key, idx)) break :blk try entry.value.clone(self.allocator);
+                    if (try self.equals(entry.key, idx)) break :blk try self.cloneValue(entry.value);
                 }
                 if (presence_sensitive) break :blk null;
                 return value.RuntimeError.NoSuchField;
             },
             else => value.RuntimeError.InvalidIndex,
-        };
-    }
-
-    fn evalPresenceValue(self: *Evaluator, index: ast.Index) env.EvalError!value.Value {
-        return switch (self.program.ast.node(index).data) {
-            .select => |select| blk: {
-                if (try self.maybeUnknownForAttribute(index)) |unknown| break :blk unknown;
-                var resolved_target = try self.resolveAccessTarget(select.target);
-                defer resolved_target.deinit(self.allocator);
-                if (resolved_target.unknown) |unknown| break :blk unknown;
-                if (!resolved_target.present) break :blk .{ .bool = false };
-                var maybe = try self.lookupSelectValue(
-                    resolved_target.value.?,
-                    self.program.ast.strings.get(select.field),
-                    .presence,
-                );
-                defer if (maybe) |*found| found.deinit(self.allocator);
-                break :blk .{ .bool = maybe != null };
-            },
-            .index => |access| blk: {
-                if (try self.maybeUnknownForAttribute(index)) |unknown| break :blk unknown;
-                var resolved_target = try self.resolveAccessTarget(access.target);
-                defer resolved_target.deinit(self.allocator);
-                if (resolved_target.unknown) |unknown| break :blk unknown;
-                if (!resolved_target.present) break :blk .{ .bool = false };
-                var idx = try self.evalNode(access.index);
-                if (idx == .unknown) break :blk idx;
-                defer idx.deinit(self.allocator);
-                var maybe = try self.lookupIndexValue(resolved_target.value.?, idx, true);
-                defer if (maybe) |*found| found.deinit(self.allocator);
-                break :blk .{ .bool = maybe != null };
-            },
-            else => blk: {
-                var evaluated = try self.evalNode(index);
-                if (evaluated == .unknown) break :blk evaluated;
-                defer evaluated.deinit(self.allocator);
-                break :blk switch (evaluated) {
-                    .optional => |optional| .{ .bool = optional.value != null },
-                    else => .{ .bool = true },
-                };
-            },
         };
     }
 
@@ -2282,7 +1496,7 @@ const Evaluator = struct {
             i -= 1;
             const binding = self.local_bindings.items[i];
             if (checker.bindingRefEql(binding.name, binding_ref)) {
-                return binding.val.clone(self.allocator);
+                return self.cloneValue(binding.val);
             }
         }
         return value.RuntimeError.NoMatchingOverload;
@@ -2306,13 +1520,12 @@ const Evaluator = struct {
     fn extractIterVarBinding(self: *Evaluator, index: ast.Index) ?checker.BindingRef {
         return switch (self.program.ast.node(index).data) {
             .call => |call| blk: {
-                if (call.name.absolute or call.args.len != 2) break :blk null;
-                var joined_storage: std.ArrayListUnmanaged(u8) = .empty;
-                defer joined_storage.deinit(self.allocator);
-                var joined_small: [256]u8 = undefined;
-                const joined = self.joinNameRefInto(call.name, &joined_storage, joined_small[0..]) catch break :blk null;
-                if (!std.mem.eql(u8, joined, "cel.iterVar")) break :blk null;
-                break :blk self.extractIterVarBindingFromCall(call);
+                const name = "cel.iterVar";
+                if (call.name.absolute or joinedNameRefLen(&self.program.ast, call.name) != name.len) break :blk null;
+                var joined: [name.len]u8 = undefined;
+                writeJoinedNameRef(&self.program.ast, call.name, &joined);
+                if (!std.mem.eql(u8, &joined, name)) break :blk null;
+                break :blk self.extractIterVarBindingFromArgs(call.args);
             },
             .receiver_call => |call| blk: {
                 const target_id = self.extractSimpleIdent(call.target) orelse break :blk null;
@@ -2322,10 +1535,6 @@ const Evaluator = struct {
             },
             else => null,
         };
-    }
-
-    fn extractIterVarBindingFromCall(self: *Evaluator, call: ast.Call) ?checker.BindingRef {
-        return self.extractIterVarBindingFromArgs(call.args);
     }
 
     fn extractIterVarBindingFromArgs(self: *Evaluator, args: ast.Range) ?checker.BindingRef {
@@ -2348,86 +1557,40 @@ const Evaluator = struct {
         };
     }
 
-    const QualifiedName = struct {
-        absolute: bool,
-        text: []u8,
-    };
-
-    fn lookupQualifiedValue(self: *Evaluator, node: ast.Data) env.EvalError!?value.Value {
-        const qualified = switch (node) {
-            .select => |select| try self.joinQualifiedSelect(select),
-            else => null,
-        } orelse return null;
-        defer self.allocator.free(qualified.text);
-        if (try self.lookupActivationScoped(qualified.text, qualified.absolute)) |resolved| {
-            return try resolved.clone(self.allocator);
+    /// The value of the dotted name that `node` spells with its plain selects.
+    /// Null when it is no such name, a macro binds its root, or nothing has
+    /// the name.
+    fn lookupQualifiedValue(self: *Evaluator, node: ast.Index) env.EvalError!?value.Value {
+        var root = node;
+        while (self.program.ast.node(root).data == .select) {
+            const select = self.program.ast.node(root).data.select;
+            if (select.optional) return null;
+            root = select.target;
         }
-        if (try self.program.env.lookupConstScoped(self.allocator, qualified.text, qualified.absolute)) |constant| {
-            return try constant.value.clone(self.allocator);
+        switch (self.program.ast.node(root).data) {
+            .ident => |name_ref| if (self.isLocalName(name_ref)) return null,
+            else => return null,
         }
-        if (types.isBuiltinTypeDenotation(qualified.text) or (try self.program.env.lookupMessageScoped(self.allocator, qualified.text, qualified.absolute)) != null) {
-            return try value.typeNameValue(self.allocator, qualified.text);
-        }
-        return null;
-    }
-
-    fn joinQualifiedSelect(self: *Evaluator, select: ast.Select) env.EvalError!?QualifiedName {
-        if (select.optional) return null;
-        var qualified = try self.joinQualifiedExpr(select.target) orelse return null;
-        errdefer self.allocator.free(qualified.text);
         var buffer: std.ArrayListUnmanaged(u8) = .empty;
         defer buffer.deinit(self.allocator);
-        try buffer.appendSlice(self.allocator, qualified.text);
-        try buffer.append(self.allocator, '.');
-        try buffer.appendSlice(self.allocator, self.program.ast.strings.get(select.field));
-        self.allocator.free(qualified.text);
-        qualified.text = try buffer.toOwnedSlice(self.allocator);
-        return qualified;
-    }
-
-    fn joinQualifiedExpr(self: *Evaluator, index: ast.Index) env.EvalError!?QualifiedName {
-        var buffer: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer buffer.deinit(self.allocator);
         var absolute = false;
-        if (!try self.appendQualifiedExpr(index, &buffer, &absolute)) return null;
-        return .{
-            .absolute = absolute,
-            .text = try buffer.toOwnedSlice(self.allocator),
-        };
+        _ = try static_bool.appendQualifiedName(self.allocator, &self.program.ast, node, &buffer, &absolute);
+        return self.lookupName(buffer.items, absolute);
     }
 
-    fn appendQualifiedExpr(
-        self: *Evaluator,
-        index: ast.Index,
-        buffer: *std.ArrayListUnmanaged(u8),
-        absolute: *bool,
-    ) env.EvalError!bool {
-        switch (self.program.ast.node(index).data) {
-            .ident => |name_ref| {
-                absolute.* = name_ref.absolute;
-                for (0..name_ref.segments.len) |i| {
-                    if (buffer.items.len > 0) try buffer.append(self.allocator, '.');
-                    const id = self.program.ast.name_segments.items[name_ref.segments.start + i];
-                    try buffer.appendSlice(self.allocator, self.program.ast.strings.get(id));
-                }
-                return true;
-            },
-            .select => |select| {
-                if (select.optional) return false;
-                if (!try self.appendQualifiedExpr(select.target, buffer, absolute)) return false;
-                try buffer.append(self.allocator, '.');
-                try buffer.appendSlice(self.allocator, self.program.ast.strings.get(select.field));
-                return true;
-            },
-            else => return false,
+    /// The value of a name that no macro binds: a variable, a constant or a
+    /// type. A message type has the full name of the message that `name`
+    /// finds, so that the value does not depend on the container.
+    inline fn lookupName(self: *Evaluator, name: []const u8, absolute: bool) env.EvalError!?value.Value {
+        if (try self.lookupActivationScoped(name, absolute)) |found| {
+            return try self.cloneValue(found);
         }
-    }
-
-    fn joinNameRef(self: *Evaluator, name_ref: ast.NameRef) env.EvalError![]u8 {
-        var buffer: std.ArrayListUnmanaged(u8) = .empty;
-        defer buffer.deinit(self.allocator);
-        const joined = try self.joinNameRefInto(name_ref, &buffer, &.{});
-        return try self.allocator.dupe(u8, joined);
+        if (try self.program.env.lookupConstScoped(self.allocator, name, absolute)) |constant| {
+            return try self.cloneValue(constant.value);
+        }
+        if (types.isBuiltinTypeDenotation(name)) return try value.typeNameValue(self.allocator, name);
+        const message = try self.program.env.lookupMessageScoped(self.allocator, name, absolute) orelse return null;
+        return try value.typeNameValue(self.allocator, message.name);
     }
 
     fn joinNameRefInto(
@@ -2447,18 +1610,10 @@ const Evaluator = struct {
         return out;
     }
 
-    fn qualifiedExprShadowedByLocal(self: *Evaluator, index: ast.Index) bool {
-        return switch (self.program.ast.node(index).data) {
-            .ident => |name_ref| blk: {
-                if (name_ref.absolute or name_ref.segments.len != 1) break :blk false;
-                break :blk self.isLocalBinding(self.program.ast.name_segments.items[name_ref.segments.start]);
-            },
-            .select => |select| self.qualifiedExprShadowedByLocal(select.target),
-            else => false,
-        };
-    }
-
-    fn isLocalBinding(self: *Evaluator, id: strings.StringTable.Id) bool {
+    /// Whether an enclosing macro binds the name.
+    fn isLocalName(self: *Evaluator, name_ref: ast.NameRef) bool {
+        if (name_ref.absolute or name_ref.segments.len != 1) return false;
+        const id = self.program.ast.name_segments.items[name_ref.segments.start];
         var i = self.local_bindings.items.len;
         while (i > 0) {
             i -= 1;
@@ -2488,52 +1643,50 @@ const Evaluator = struct {
         return self.activation.get(name);
     }
 
-    fn maybeUnknownForAttribute(self: *Evaluator, index: ast.Index) env.EvalError!?value.Value {
-        if (self.activation.unknown_patterns.items.len == 0) return null;
+    /// The attribute of a root name, before any qualifier.
+    fn rootAttribute(self: *Evaluator, index: ast.Index, name_ref: ast.NameRef) env.EvalError!CapturedAttribute {
+        const root_name = try self.allocator.alloc(u8, joinedNameRefLen(&self.program.ast, name_ref));
+        writeJoinedNameRef(&self.program.ast, name_ref, root_name);
+        return .{
+            .absolute = name_ref.absolute,
+            .root_name = root_name,
+            .root_expr_id = @intFromEnum(index),
+        };
+    }
 
-        var capture = try self.captureAttribute(index);
-        defer capture.deinit(self.allocator);
-
-        switch (capture) {
-            .not_attribute => return null,
-            .unknown => |unknown| return try unknown.clone(self.allocator),
-            .attribute => |*attribute| {
-                var unknowns: partial.UnknownSet = .{};
-                errdefer unknowns.deinit(self.allocator);
-                var matched = false;
-
-                if (try self.collectUnknownMatches(&unknowns, attribute, attribute.root_name)) matched = true;
-                if (!attribute.absolute and self.program.env.container != null and self.program.env.container.?.len != 0) {
-                    var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-                    defer candidate_storage.deinit(self.allocator);
-                    var small_buffer: [256]u8 = undefined;
-                    var prefix_len = self.program.env.container.?.len;
-                    while (true) {
-                        const candidate = try buildScopedName(
-                            self.allocator,
-                            &candidate_storage,
-                            small_buffer[0..],
-                            self.program.env.container.?[0..prefix_len],
-                            attribute.root_name,
-                        );
-                        if (try self.collectUnknownMatches(&unknowns, attribute, candidate)) matched = true;
-                        prefix_len = std.mem.lastIndexOfScalar(u8, self.program.env.container.?[0..prefix_len], '.') orelse break;
-                    }
-                }
-
-                if (!matched) {
-                    unknowns.deinit(self.allocator);
-                    return null;
-                }
-                return value.unknownFromSet(unknowns);
-            },
+    /// The unknown that the patterns make of the first `len` qualifiers of
+    /// `attribute`, if any.
+    fn matchUnknown(self: *Evaluator, attribute: *const CapturedAttribute, len: usize) env.EvalError!?value.Value {
+        var unknowns: partial.UnknownSet = .{};
+        errdefer unknowns.deinit(self.allocator);
+        const qualifiers = attribute.qualifiers.items[0..len];
+        var matched = try self.collectUnknownMatches(&unknowns, attribute, qualifiers, attribute.root_name);
+        if (!attribute.absolute and self.program.env.container != null and self.program.env.container.?.len != 0) {
+            var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
+            defer candidate_storage.deinit(self.allocator);
+            var small_buffer: [256]u8 = undefined;
+            var prefix_len = self.program.env.container.?.len;
+            while (true) {
+                const candidate = try buildScopedName(
+                    self.allocator,
+                    &candidate_storage,
+                    small_buffer[0..],
+                    self.program.env.container.?[0..prefix_len],
+                    attribute.root_name,
+                );
+                if (try self.collectUnknownMatches(&unknowns, attribute, qualifiers, candidate)) matched = true;
+                prefix_len = std.mem.lastIndexOfScalar(u8, self.program.env.container.?[0..prefix_len], '.') orelse break;
+            }
         }
+        // Without a match the set holds nothing.
+        return if (matched) value.unknownFromSet(unknowns) else null;
     }
 
     fn collectUnknownMatches(
         self: *Evaluator,
         unknowns: *partial.UnknownSet,
         attribute: *const CapturedAttribute,
+        qualifiers: []const partial.Qualifier,
         candidate: []const u8,
     ) env.EvalError!bool {
         if (self.activation.get(candidate) == null and self.program.env.lookupVar(candidate) == null) {
@@ -2543,7 +1696,7 @@ const Evaluator = struct {
         var matched = false;
         for (self.activation.unknown_patterns.items) |pattern| {
             if (!std.mem.eql(u8, pattern.variable, candidate)) continue;
-            const shared = sharedQualifierCount(attribute.qualifiers.items, pattern.qualifiers.items) orelse continue;
+            const shared = sharedQualifierCount(qualifiers, pattern.qualifiers.items) orelse continue;
 
             var trail = try partial.AttributeTrail.init(self.allocator, candidate);
             errdefer trail.deinit(self.allocator);
@@ -2561,60 +1714,16 @@ const Evaluator = struct {
         return matched;
     }
 
-    fn captureAttribute(self: *Evaluator, index: ast.Index) env.EvalError!CapturedAttributeResult {
-        return switch (self.program.ast.node(index).data) {
-            .ident => |name_ref| blk: {
-                if (!name_ref.absolute and name_ref.segments.len == 1) {
-                    const id = self.program.ast.name_segments.items[name_ref.segments.start];
-                    if (self.isLocalBinding(id)) break :blk .not_attribute;
-                }
-                break :blk .{ .attribute = .{
-                    .absolute = name_ref.absolute,
-                    .root_name = try self.joinNameRef(name_ref),
-                    .root_expr_id = @intFromEnum(index),
-                } };
-            },
-            .select => |select| blk: {
-                var target = try self.captureAttribute(select.target);
-                switch (target) {
-                    .attribute => |*attribute| {
-                        try attribute.qualifiers.append(self.allocator, .{
-                            .string = try self.allocator.dupe(u8, self.program.ast.strings.get(select.field)),
-                        });
-                        try attribute.qualifier_expr_ids.append(self.allocator, @intFromEnum(index));
-                    },
-                    else => {},
-                }
-                break :blk target;
-            },
-            .index => |access| blk: {
-                var target = try self.captureAttribute(access.target);
-                switch (target) {
-                    .attribute => |*attribute| {
-                        var idx = try self.evalNode(access.index);
-                        defer idx.deinit(self.allocator);
-                        if (idx == .unknown) {
-                            break :blk .{ .unknown = try idx.clone(self.allocator) };
-                        }
-                        const qualifier = qualifierFromValue(self.allocator, idx) orelse break :blk .not_attribute;
-                        try attribute.qualifiers.append(self.allocator, qualifier);
-                        try attribute.qualifier_expr_ids.append(self.allocator, @intFromEnum(index));
-                    },
-                    else => {},
-                }
-                break :blk target;
-            },
-            else => .not_attribute,
+    /// What an operand of `&&`, `||` or a predicate gives. CEL lets these
+    /// absorb an operand's error, but not a resource failure: the operand was
+    /// then never computed, and it is returned as the error it is.
+    fn outcomeOf(self: *Evaluator, operand: env.EvalError!value.Value) env.EvalError!LogicOutcome {
+        var result = operand catch |err| {
+            if (env.isResourceError(err)) return err;
+            return .{ .err = err };
         };
-    }
-
-    fn evalLogicOutcome(self: *Evaluator, index: ast.Index) LogicOutcome {
-        var result = self.evalNode(index) catch |err| return .{ .err = err };
         switch (result) {
-            .bool => |boolean| {
-                result.deinit(self.allocator);
-                return .{ .bool = boolean };
-            },
+            .bool => |boolean| return .{ .bool = boolean },
             .unknown => return .{ .unknown = result },
             else => {
                 result.deinit(self.allocator);
@@ -2623,18 +1732,36 @@ const Evaluator = struct {
         }
     }
 
-    fn combineLogicalAnd(self: *Evaluator, lhs: LogicOutcome, rhs: LogicOutcome) env.EvalError!value.Value {
-        if ((lhs == .bool and !lhs.bool) or (rhs == .bool and !rhs.bool)) return .{ .bool = false };
-        if (lhs == .unknown or rhs == .unknown) return mergeUnknownOutcomes(self.allocator, &.{ lhs, rhs });
-        if (lhs == .bool and rhs == .bool) return .{ .bool = true };
-        if (lhs == .err) return lhs.err;
-        return rhs.err;
+    /// `==`.
+    fn equals(self: *Evaluator, lhs: value.Value, rhs: value.Value) limits.Error!bool {
+        return value.Value.equal(.exact, self.allocator, lhs, rhs);
     }
 
-    fn combineLogicalOr(self: *Evaluator, lhs: LogicOutcome, rhs: LogicOutcome) env.EvalError!value.Value {
-        if ((lhs == .bool and lhs.bool) or (rhs == .bool and rhs.bool)) return .{ .bool = true };
-        if (lhs == .unknown or rhs == .unknown) return mergeUnknownOutcomes(self.allocator, &.{ lhs, rhs });
-        if (lhs == .bool and rhs == .bool) return .{ .bool = false };
+    /// `in`.
+    fn contains(self: *Evaluator, container: value.Value, element: value.Value) env.EvalError!bool {
+        switch (container) {
+            .list => |items| for (items.items) |item| {
+                if (try self.equals(item, element)) return true;
+            },
+            .map => |entries| for (entries.items) |entry| {
+                if (try self.equals(entry.key, element)) return true;
+            },
+            else => return value.RuntimeError.TypeMismatch,
+        }
+        return false;
+    }
+
+    /// `&&` and `||`. `deciding` is the bool that gives the result on its own.
+    /// It wins over an unknown, and an unknown wins over an error.
+    fn combineLogical(self: *Evaluator, deciding: bool, lhs: LogicOutcome, rhs: LogicOutcome) env.EvalError!value.Value {
+        if ((lhs == .bool and lhs.bool == deciding) or (rhs == .bool and rhs.bool == deciding)) return .{ .bool = deciding };
+        if (lhs == .unknown or rhs == .unknown) {
+            return mergeUnknownValues(self.allocator, &.{
+                if (lhs == .unknown) lhs.unknown else .null,
+                if (rhs == .unknown) rhs.unknown else .null,
+            });
+        }
+        if (lhs == .bool and rhs == .bool) return .{ .bool = !deciding };
         if (lhs == .err) return lhs.err;
         return rhs.err;
     }
@@ -2707,9 +1834,9 @@ fn fieldScalarEqualsDefault(
     };
 }
 
-fn qualifierFromValue(allocator: std.mem.Allocator, v: value.Value) ?partial.Qualifier {
+fn qualifierFromValue(allocator: std.mem.Allocator, v: value.Value) std.mem.Allocator.Error!?partial.Qualifier {
     return switch (v) {
-        .string => .{ .string = allocator.dupe(u8, v.string) catch return null },
+        .string => .{ .string = try allocator.dupe(u8, v.string) },
         .int => .{ .int = v.int },
         .uint => .{ .uint = v.uint },
         .double => if (std.math.isFinite(v.double) and @trunc(v.double) == v.double) .{ .double = v.double } else null,
@@ -2725,35 +1852,34 @@ fn argsContainUnknown(args: []const value.Value) bool {
     return false;
 }
 
-fn mergeUnknownValues(allocator: std.mem.Allocator, vals: []const value.Value) std.mem.Allocator.Error!value.Value {
-    var unknowns: partial.UnknownSet = .{};
-    errdefer unknowns.deinit(allocator);
-    for (vals) |val| {
-        if (val == .unknown) try unknowns.merge(allocator, &val.unknown);
-    }
-    return value.unknownFromSet(unknowns);
+fn mergeUnknownValues(allocator: std.mem.Allocator, vals: []const value.Value) env.EvalError!value.Value {
+    var unknowns: ?partial.UnknownCollector = null;
+    defer if (unknowns) |*collector| collector.deinit(allocator);
+    for (vals) |val| try collectUnknown(allocator, &unknowns, val);
+    return (try finishUnknown(allocator, &unknowns)).?;
 }
 
-fn mergeUnknownOutcomes(allocator: std.mem.Allocator, outcomes: []const Evaluator.LogicOutcome) std.mem.Allocator.Error!value.Value {
-    var unknowns: partial.UnknownSet = .{};
-    errdefer unknowns.deinit(allocator);
-    for (outcomes) |outcome| {
-        if (outcome == .unknown) try unknowns.merge(allocator, &outcome.unknown.unknown);
-    }
-    return value.unknownFromSet(unknowns);
-}
-
-fn mergePendingUnknown(
+/// Adds the causes of `next`, when it is an unknown. A null collector says that
+/// no unknown was seen.
+fn collectUnknown(
     allocator: std.mem.Allocator,
-    pending: *?value.Value,
+    unknowns: *?partial.UnknownCollector,
     next: value.Value,
-) std.mem.Allocator.Error!void {
+) env.EvalError!void {
     if (next != .unknown) return;
-    if (pending.*) |*existing| {
-        try existing.unknown.merge(allocator, &next.unknown);
-        return;
-    }
-    pending.* = try next.clone(allocator);
+    if (unknowns.* == null) unknowns.* = .{};
+    try unknowns.*.?.append(allocator, &next.unknown);
+}
+
+/// The unknown of the collected causes, when there is one.
+fn finishUnknown(allocator: std.mem.Allocator, unknowns: *?partial.UnknownCollector) env.EvalError!?value.Value {
+    const collector = if (unknowns.*) |*collector| collector else return null;
+    return value.unknownFromSet(try collector.finish(allocator));
+}
+
+fn takeValue(slot: *?value.Value) ?value.Value {
+    defer slot.* = null;
+    return slot.*;
 }
 
 fn buildScopedName(
@@ -2853,129 +1979,6 @@ fn compareSlice(lhs: []const u8, rhs: []const u8, op: CompareOp) bool {
     };
 }
 
-fn cloneSingleMapEntry(allocator: std.mem.Allocator, transformed: value.Value) env.EvalError!value.MapEntry {
-    if (transformed != .map or transformed.map.items.len != 1) return value.RuntimeError.TypeMismatch;
-    const entry = transformed.map.items[0];
-    return .{
-        .key = try entry.key.clone(allocator),
-        .value = try entry.value.clone(allocator),
-    };
-}
-
-fn appendUniqueMapEntry(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayListUnmanaged(value.MapEntry),
-    entry: value.MapEntry,
-) env.EvalError!void {
-    for (out.items) |existing| {
-        if (try equalValues(existing.key, entry.key)) return value.RuntimeError.DuplicateMapKey;
-    }
-    try out.append(allocator, entry);
-}
-
-fn validateSortablePairs(pairs: anytype) env.EvalError!void {
-    if (pairs.len == 0) return;
-    const first_tag = std.meta.activeTag(pairs[0].key);
-    if (!sortableTagSupported(pairs[0].key)) return value.RuntimeError.TypeMismatch;
-    if (pairs[0].key == .double and std.math.isNan(pairs[0].key.double)) return value.RuntimeError.TypeMismatch;
-    for (pairs[1..]) |pair| {
-        if (std.meta.activeTag(pair.key) != first_tag) return value.RuntimeError.TypeMismatch;
-        if (!sortableTagSupported(pair.key)) return value.RuntimeError.TypeMismatch;
-        if (pair.key == .double and std.math.isNan(pair.key.double)) return value.RuntimeError.TypeMismatch;
-    }
-}
-
-fn sortableTagSupported(v: value.Value) bool {
-    return switch (v) {
-        .int, .uint, .double, .bool, .string, .bytes, .timestamp, .duration => true,
-        else => false,
-    };
-}
-
-fn sortableValueLessThan(lhs: value.Value, rhs: value.Value) bool {
-    return switch (lhs) {
-        .int => lhs.int < rhs.int,
-        .uint => lhs.uint < rhs.uint,
-        .double => lhs.double < rhs.double,
-        .bool => @intFromBool(lhs.bool) < @intFromBool(rhs.bool),
-        .string => std.mem.order(u8, lhs.string, rhs.string) == .lt,
-        .bytes => std.mem.order(u8, lhs.bytes, rhs.bytes) == .lt,
-        .timestamp => if (lhs.timestamp.seconds == rhs.timestamp.seconds)
-            lhs.timestamp.nanos < rhs.timestamp.nanos
-        else
-            lhs.timestamp.seconds < rhs.timestamp.seconds,
-        .duration => if (lhs.duration.seconds == rhs.duration.seconds)
-            lhs.duration.nanos < rhs.duration.nanos
-        else
-            lhs.duration.seconds < rhs.duration.seconds,
-        else => false,
-    };
-}
-
-fn equalValues(lhs: value.Value, rhs: value.Value) value.RuntimeError!bool {
-    if (isNumericValue(lhs) and isNumericValue(rhs)) {
-        return equalNumericValues(lhs, rhs);
-    }
-    if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs)) return false;
-    return switch (lhs) {
-        .int => lhs.int == rhs.int,
-        .uint => lhs.uint == rhs.uint,
-        .double => !std.math.isNan(lhs.double) and !std.math.isNan(rhs.double) and lhs.double == rhs.double,
-        .bool => lhs.bool == rhs.bool,
-        .string => std.mem.eql(u8, lhs.string, rhs.string),
-        .bytes => std.mem.eql(u8, lhs.bytes, rhs.bytes),
-        .timestamp => lhs.timestamp.seconds == rhs.timestamp.seconds and lhs.timestamp.nanos == rhs.timestamp.nanos,
-        .duration => lhs.duration.seconds == rhs.duration.seconds and lhs.duration.nanos == rhs.duration.nanos,
-        .enum_value => lhs.enum_value.value == rhs.enum_value.value and
-            std.mem.eql(u8, lhs.enum_value.type_name, rhs.enum_value.type_name),
-        .host => |host| host.vtable == rhs.host.vtable and host.vtable.eql(host.ptr, rhs.host.ptr),
-        .null => true,
-        .unknown => lhs.unknown.eql(&rhs.unknown),
-        .optional => |opt| blk: {
-            if (opt.value == null) break :blk rhs.optional.value == null;
-            if (rhs.optional.value == null) break :blk false;
-            break :blk try equalValues(opt.value.?.*, rhs.optional.value.?.*);
-        },
-        .type_name => std.mem.eql(u8, lhs.type_name, rhs.type_name),
-        .list => |items| blk: {
-            if (items.items.len != rhs.list.items.len) break :blk false;
-            for (items.items, rhs.list.items) |left_item, right_item| {
-                if (!(try equalValues(left_item, right_item))) break :blk false;
-            }
-            break :blk true;
-        },
-        .map => |entries| blk: {
-            if (entries.items.len != rhs.map.items.len) break :blk false;
-            for (entries.items) |left_entry| {
-                var found = false;
-                for (rhs.map.items) |right_entry| {
-                    if (!(try equalValues(left_entry.key, right_entry.key))) continue;
-                    if (!(try equalValues(left_entry.value, right_entry.value))) break :blk false;
-                    found = true;
-                    break;
-                }
-                if (!found) break :blk false;
-            }
-            break :blk true;
-        },
-        .message => |msg| blk: {
-            if (!std.mem.eql(u8, msg.name, rhs.message.name)) break :blk false;
-            if (msg.fields.items.len != rhs.message.fields.items.len) break :blk false;
-            for (msg.fields.items) |left_field| {
-                var found = false;
-                for (rhs.message.fields.items) |right_field| {
-                    if (!std.mem.eql(u8, left_field.name, right_field.name)) continue;
-                    if (!(try equalValues(left_field.value, right_field.value))) break :blk false;
-                    found = true;
-                    break;
-                }
-                if (!found) break :blk false;
-            }
-            break :blk true;
-        },
-    };
-}
-
 fn isNumericValue(v: value.Value) bool {
     return switch (v) {
         .int, .uint, .double => true,
@@ -2994,30 +1997,6 @@ fn isValidMapLookupValue(v: value.Value) bool {
     return switch (v) {
         .int, .uint, .double, .bool, .string => true,
         else => false,
-    };
-}
-
-fn equalNumericValues(lhs: value.Value, rhs: value.Value) bool {
-    return switch (lhs) {
-        .int => |left| switch (rhs) {
-            .int => left == rhs.int,
-            .uint => if (left < 0) false else @as(u64, @intCast(left)) == rhs.uint,
-            .double => equalIntAndDouble(left, rhs.double),
-            else => unreachable,
-        },
-        .uint => |left| switch (rhs) {
-            .int => if (rhs.int < 0) false else left == @as(u64, @intCast(rhs.int)),
-            .uint => left == rhs.uint,
-            .double => equalUintAndDouble(left, rhs.double),
-            else => unreachable,
-        },
-        .double => |left| switch (rhs) {
-            .int => equalIntAndDouble(rhs.int, left),
-            .uint => equalUintAndDouble(rhs.uint, left),
-            .double => !std.math.isNan(left) and !std.math.isNan(rhs.double) and left == rhs.double,
-            else => unreachable,
-        },
-        else => unreachable,
     };
 }
 
@@ -3070,22 +2049,6 @@ fn compareFloatLike(lhs: f64, rhs: f64, op: CompareOp) bool {
     return compareOrd(f64, lhs, rhs, op);
 }
 
-fn equalIntAndDouble(lhs: i64, rhs: f64) bool {
-    if (!std.math.isFinite(rhs)) return false;
-    if (@trunc(rhs) != rhs) return false;
-    if (rhs < -0x1p63 or rhs >= 0x1p63) return false;
-    const converted: i64 = @as(i64, @intFromFloat(rhs));
-    return @as(f64, @floatFromInt(converted)) == rhs and lhs == converted;
-}
-
-fn equalUintAndDouble(lhs: u64, rhs: f64) bool {
-    if (!std.math.isFinite(rhs) or rhs < 0) return false;
-    if (@trunc(rhs) != rhs) return false;
-    if (rhs >= 0x1p64) return false;
-    const converted: u64 = @as(u64, @intFromFloat(rhs));
-    return @as(f64, @floatFromInt(converted)) == rhs and lhs == converted;
-}
-
 fn addValues(allocator: std.mem.Allocator, lhs: value.Value, rhs: value.Value) env.EvalError!value.Value {
     if (lhs == .timestamp and rhs == .duration) {
         return .{ .timestamp = cel_time.addDurationToTimestamp(lhs.timestamp, rhs.duration) catch return value.RuntimeError.Overflow };
@@ -3118,8 +2081,8 @@ fn addValues(allocator: std.mem.Allocator, lhs: value.Value, rhs: value.Value) e
                 out.deinit(allocator);
             }
             try out.ensureTotalCapacity(allocator, lhs.list.items.len + rhs.list.items.len);
-            for (lhs.list.items) |item| out.appendAssumeCapacity(try item.clone(allocator));
-            for (rhs.list.items) |item| out.appendAssumeCapacity(try item.clone(allocator));
+            for (lhs.list.items) |item| out.appendAssumeCapacity(try item.cloneBounded(allocator, max_value_depth));
+            for (rhs.list.items) |item| out.appendAssumeCapacity(try item.cloneBounded(allocator, max_value_depth));
             break :blk .{ .list = out };
         },
         .unknown => value.RuntimeError.TypeMismatch,
@@ -3187,20 +2150,6 @@ fn remValues(lhs: value.Value, rhs: value.Value) value.RuntimeError!value.Value 
             return .{ .uint = @rem(lhs.uint, rhs.uint) };
         },
         .unknown => value.RuntimeError.TypeMismatch,
-        else => value.RuntimeError.TypeMismatch,
-    };
-}
-
-fn inValues(lhs: value.Value, rhs: value.Value) value.RuntimeError!bool {
-    return switch (rhs) {
-        .list => |items| blk: {
-            for (items.items) |item| if (try equalValues(item, lhs)) break :blk true;
-            break :blk false;
-        },
-        .map => |entries| blk: {
-            for (entries.items) |entry| if (try equalValues(entry.key, lhs)) break :blk true;
-            break :blk false;
-        },
         else => value.RuntimeError.TypeMismatch,
     };
 }
@@ -4736,5 +3685,1060 @@ test "host type adapter with field access via getField vtable" {
         var result = try eval(std.testing.allocator, &program, &activation);
         defer result.deinit(std.testing.allocator);
         try std.testing.expectEqual(true, result.bool);
+    }
+}
+
+fn testActivation() !Activation {
+    var activation = Activation.init(std.testing.allocator);
+    errdefer activation.deinit();
+    try activation.addUnknownVariable("x");
+    return activation;
+}
+
+test "an unknown access target is returned once" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    try environment.addVarTyped("x", environment.types.builtins.dyn_type);
+    var activation = try testActivation();
+    defer activation.deinit();
+
+    for ([_][]const u8{
+        "[x][0]",
+        "[x][?0]",
+        "[x][0].a",
+        "cel.bind(v, x, v)[0]",
+        "cel.bind(v, x, v).a",
+        "has(cel.bind(v, x, v).a)",
+        "has(cel.bind(v, x, v)['a'])",
+    }) |expr| {
+        var program = try checker.compile(std.testing.allocator, &environment, expr);
+        defer program.deinit();
+        var result = try eval(std.testing.allocator, &program, &activation);
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expect(result == .unknown);
+        try std.testing.expectEqualStrings("x", result.unknown.causes.items[0].trail.variable);
+    }
+}
+
+test "an index expression of a chain is evaluated once" {
+    const Probe = struct {
+        var calls: usize = 0;
+
+        fn call(allocator: std.mem.Allocator, args: []const value.Value) env.EvalError!value.Value {
+            calls += 1;
+            return args[0].clone(allocator);
+        }
+    };
+
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    try environment.addVarTyped("s", try environment.types.mapOf(b.string_type, b.string_type));
+    try environment.addVarTyped("m", try environment.types.mapOf(b.string_type, b.dyn_type));
+    try environment.addVarTyped("l", try environment.types.listOf(b.int_type));
+    _ = try environment.addFunction("probe", false, &.{b.string_type}, b.string_type, Probe.call);
+
+    var activation = Activation.init(std.testing.allocator);
+    defer activation.deinit();
+    try activation.addUnknownVariable("other");
+    // `s['a']` is 'a' and `m['a']['a']` is 'a', so each form nests to any depth.
+    var entry = [_]value.MapEntry{.{ .key = .{ .string = @constCast("a") }, .value = .{ .string = @constCast("a") } }};
+    try activation.put("s", .{ .map = .fromOwnedSlice(&entry) });
+    var outer = [_]value.MapEntry{.{ .key = .{ .string = @constCast("a") }, .value = .{ .map = .fromOwnedSlice(&entry) } }};
+    try activation.put("m", .{ .map = .fromOwnedSlice(&outer) });
+    var items = [_]value.Value{ .{ .int = 7 }, .{ .int = 8 } };
+    try activation.put("l", .{ .list = .fromOwnedSlice(&items) });
+
+    for ([_][]const u8{
+        "s[s[s[probe('a')]]]",
+        "m[m[m[probe('a')]['a']]['a']]['a']",
+        "has(m[m[m[probe('a')].a].a].a)",
+        "has(s[s[s[probe('a')]]])",
+    }) |expr| {
+        var program = try checker.compile(std.testing.allocator, &environment, expr);
+        defer program.deinit();
+        Probe.calls = 0;
+        var result = try eval(std.testing.allocator, &program, &activation);
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expectEqual(1, Probe.calls);
+    }
+
+    // Each iteration of a loop computes its own index.
+    {
+        var program = try checker.compile(std.testing.allocator, &environment, "[0, 1].map(i, l[i]) == [7, 8]");
+        defer program.deinit();
+        var result = try eval(std.testing.allocator, &program, &activation);
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expect(result.bool);
+    }
+
+    const depth = 40;
+    for ([_][2][]const u8{ .{ "s[", "]" }, .{ "m[", "]['a']" }, .{ "m[", "].a" } }) |form| {
+        var source: std.ArrayListUnmanaged(u8) = .empty;
+        defer source.deinit(std.testing.allocator);
+        for (0..depth) |_| try source.appendSlice(std.testing.allocator, form[0]);
+        try source.appendSlice(std.testing.allocator, "'a'");
+        for (0..depth) |_| try source.appendSlice(std.testing.allocator, form[1]);
+        var program = try checker.compile(std.testing.allocator, &environment, source.items);
+        defer program.deinit();
+        var result = try eval(std.testing.allocator, &program, &activation);
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("a", result.string);
+    }
+}
+
+test "each link of an index chain is a node of the evaluation" {
+    const allocator = std.testing.allocator;
+    const Hooks = struct {
+        entered: usize = 0,
+        left: usize = 0,
+        replaced: ?ast.Index = null,
+
+        fn before(context: *anyopaque, index: ast.Index) ?value.Value {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.entered += 1;
+            if (self.replaced == null or self.replaced.? != index) return null;
+            var items = std.ArrayListUnmanaged(value.Value).initCapacity(std.testing.allocator, 1) catch unreachable;
+            items.appendAssumeCapacity(.{ .int = 9 });
+            return .{ .list = items };
+        }
+
+        fn after(context: *anyopaque, _: ast.Index, _: value.Value) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.left += 1;
+        }
+    };
+
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    try environment.addVarTyped("m", try environment.types.mapOf(b.string_type, b.dyn_type));
+    try environment.addVarTyped("i", b.string_type);
+    try environment.addVarTyped("d", b.dyn_type);
+    // No expression reads it: a pattern on it changes only the path taken.
+    try environment.addVarTyped("unused", b.dyn_type);
+
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+    var inner = [_]value.MapEntry{.{ .key = .{ .string = @constCast("b") }, .value = .{ .int = 7 } }};
+    var outer = [_]value.MapEntry{.{ .key = .{ .string = @constCast("a") }, .value = .{ .map = .fromOwnedSlice(&inner) } }};
+    try activation.put("m", .{ .map = .fromOwnedSlice(&outer) });
+
+    // Once as single links, and once as a whole chain, which any pattern makes
+    // of it.
+    for ([_]bool{ false, true }) |patterns| {
+        if (patterns) try activation.addUnknownVariable("unused");
+        var program = try checker.compile(allocator, &environment, "m['a']['b']");
+        defer program.deinit();
+        var hooks: Hooks = .{};
+        const decorators = [_]Decorator{.{ .context = &hooks, .before_eval = Hooks.before, .after_eval = Hooks.after }};
+        // Five nodes, and a unit for the maps that the chain copies.
+        var result = try evalWithOptions(allocator, &program, &activation, .{ .budget = 6, .decorators = &decorators });
+        try std.testing.expectEqual(7, result.int);
+        try std.testing.expectEqual(5, hooks.entered);
+        try std.testing.expectEqual(5, hooks.left);
+        try std.testing.expectError(error.CostBudgetExceeded, evalWithBudget(allocator, &program, &activation, 4));
+        var tracked = try evalTracked(allocator, &program, &activation);
+        defer tracked.deinit();
+        // The inner link holds the map it gave.
+        const inner_link = program.ast.node(program.ast.root.?).data.index.target;
+        try std.testing.expect(tracked.state.get(inner_link).?.* == .map);
+
+        // A hook's value for an inner link is what the chain reads from then on.
+        var replacing = try checker.compile(allocator, &environment, "m['a'][0]");
+        defer replacing.deinit();
+        hooks = .{ .replaced = replacing.ast.node(replacing.ast.root.?).data.index.target };
+        result = try evalWithOptions(allocator, &replacing, &activation, .{ .decorators = &decorators });
+        try std.testing.expectEqual(9, result.int);
+        // The outer node, the replaced link and the index of the outer one. To
+        // match patterns, the index of the replaced link is evaluated as well.
+        const nodes: usize = if (patterns) 4 else 3;
+        try std.testing.expectEqual(nodes, hooks.entered);
+        try std.testing.expectEqual(nodes, hooks.left);
+    }
+
+    // The evaluation stops at the first unknown, also when a later index
+    // would fail, and also when the chain reads from no name.
+    try activation.addUnknownVariable("i");
+    for ([_][]const u8{ "m[i][string(1/0)]", "{'a': m}[i][string(1/0)]" }) |source| {
+        var stopped = try checker.compile(allocator, &environment, source);
+        defer stopped.deinit();
+        var unknown = try eval(allocator, &stopped, &activation);
+        defer unknown.deinit(allocator);
+        try std.testing.expect(unknown == .unknown);
+    }
+
+    // An index value that is no qualifier ends the attribute, and a pattern
+    // still matches the links before it.
+    var pattern = try partial.AttributePattern.init(allocator, "m");
+    defer pattern.deinit(allocator);
+    try pattern.qualString(allocator, "a");
+    try activation.addUnknownPattern(&pattern);
+    try activation.put("d", .{ .list = .empty });
+    var ended = try checker.compile(allocator, &environment, "m['a'][d]['b']");
+    defer ended.deinit();
+    var unknown = try eval(allocator, &ended, &activation);
+    defer unknown.deinit(allocator);
+    try std.testing.expect(unknown == .unknown);
+    try std.testing.expectEqual(1, unknown.unknown.causes.items.len);
+    const cause = unknown.unknown.causes.items[0].trail;
+    try std.testing.expectEqualStrings("m", cause.variable);
+    try std.testing.expectEqual(1, cause.qualifiers.items.len);
+    try std.testing.expectEqualStrings("a", cause.qualifiers.items[0].string);
+}
+
+test "a chain over an unknown root gives an error of its indexes before the root" {
+    const allocator = std.testing.allocator;
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    const map = try environment.types.mapOf(b.string_type, b.dyn_type);
+    try environment.addVarTyped("m", map);
+    try environment.addVarTyped("i", b.string_type);
+    try environment.addVarTyped("a", map);
+    try environment.addVarTyped("a.b", b.int_type);
+
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+    try activation.put("a.b", .{ .int = 1 });
+    try activation.addUnknownVariable("m");
+    try activation.addUnknownVariable("i");
+    try activation.addUnknownVariable("a");
+
+    for ([_]struct { source: []const u8, err: ?env.EvalError }{
+        .{ .source = "m[i][1/0]", .err = null },
+        // The indexes of a named root are evaluated to match the patterns.
+        .{ .source = "m['a'][1/0]", .err = value.RuntimeError.DivisionByZero },
+        // The select is matched as `a` with a field before it is a name.
+        .{ .source = "a.b", .err = null },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case.source});
+        var program = try checker.compile(allocator, &environment, case.source);
+        defer program.deinit();
+        if (case.err) |err| {
+            try std.testing.expectError(err, eval(allocator, &program, &activation));
+            continue;
+        }
+        var result = try eval(allocator, &program, &activation);
+        defer result.deinit(allocator);
+        try std.testing.expect(result == .unknown);
+    }
+}
+
+test "partial evaluation frees an index target on every exit" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    try environment.addVarTyped("l", try environment.types.listOf(b.int_type));
+    try environment.addVarTyped("x", b.dyn_type);
+    var activation = try testActivation();
+    defer activation.deinit();
+
+    const Want = union(enum) { unknown, err: env.EvalError };
+    const cases = [_]struct { expr: []const u8, want: Want }{
+        .{ .expr = "l[x]", .want = .unknown },
+        .{ .expr = "l[1 / 0]", .want = .{ .err = value.RuntimeError.DivisionByZero } },
+        .{ .expr = "l[dyn([1])]", .want = .{ .err = value.RuntimeError.InvalidIndex } },
+    };
+    for (cases) |case| {
+        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
+        defer program.deinit();
+        switch (case.want) {
+            .unknown => {
+                var result = try eval(std.testing.allocator, &program, &activation);
+                defer result.deinit(std.testing.allocator);
+                try std.testing.expect(result == .unknown);
+            },
+            // `l` has no value, so the access itself fails first without one.
+            .err => |err| {
+                var items = [_]value.Value{.{ .int = 1 }};
+                try activation.put("l", .{ .list = .fromOwnedSlice(&items) });
+                try std.testing.expectError(err, eval(std.testing.allocator, &program, &activation));
+            },
+        }
+    }
+}
+
+test "a failing custom operator frees its operands once" {
+    const Fail = struct {
+        fn overflow(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return value.RuntimeError.Overflow;
+        }
+    };
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    _ = try environment.addFunction("@op_add", false, &.{ b.string_type, b.int_type }, b.string_type, Fail.overflow);
+    _ = try environment.addFunction("@op_negate", false, &.{b.string_type}, b.string_type, Fail.overflow);
+    var activation = Activation.init(std.testing.allocator);
+    defer activation.deinit();
+
+    for ([_][]const u8{ "'amount' + 1", "-'amount'" }) |expr| {
+        var program = try checker.compile(std.testing.allocator, &environment, expr);
+        defer program.deinit();
+        try std.testing.expectError(value.RuntimeError.Overflow, eval(std.testing.allocator, &program, &activation));
+    }
+}
+
+test "a list index above the address space is out of range" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    var activation = Activation.init(std.testing.allocator);
+    defer activation.deinit();
+
+    for ([_][]const u8{ "[1, 2][4294967296]", "[1, 2][dyn(4294967297u)]", "[1, 2][dyn(4294967296.0)]" }) |expr| {
+        var program = try checker.compile(std.testing.allocator, &environment, expr);
+        defer program.deinit();
+        try std.testing.expectError(value.RuntimeError.InvalidIndex, eval(std.testing.allocator, &program, &activation));
+    }
+    var program = try checker.compile(std.testing.allocator, &environment, "has(dyn([1, 2])[4294967296])");
+    defer program.deinit();
+    var result = try eval(std.testing.allocator, &program, &activation);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(!result.bool);
+}
+
+/// `[1]` through `stages` comprehensions that each wrap their element in
+/// `brackets` lists.
+fn appendDeepStages(source: *std.ArrayListUnmanaged(u8), name: []const u8, stages: usize, brackets: usize) !void {
+    const allocator = std.testing.allocator;
+    try source.appendSlice(allocator, "[1]");
+    for (0..stages) |_| {
+        try source.print(allocator, ".map({s}, dyn(", .{name});
+        try source.appendNTimes(allocator, '[', brackets);
+        try source.appendSlice(allocator, name);
+        try source.appendNTimes(allocator, ']', brackets);
+        try source.appendSlice(allocator, "))");
+    }
+}
+
+test "a copied value nests at most max_value_depth containers" {
+    const allocator = std.testing.allocator;
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(allocator);
+
+    for ([_][]const u8{ "a", "cel.iterVar(0, 0)" }) |name| {
+        for ([_]usize{ 100, 200 }) |size| {
+            source.clearRetainingCapacity();
+            try appendDeepStages(&source, name, size, size);
+            var program = try checker.compile(allocator, &environment, source.items);
+            defer program.deinit();
+            try std.testing.expectError(value.RuntimeError.Overflow, eval(allocator, &program, &activation));
+        }
+    }
+
+    source.clearRetainingCapacity();
+    try source.appendSlice(allocator, "cel.block([dyn(1)");
+    for (0..99) |i| {
+        try source.appendSlice(allocator, ", dyn(");
+        try source.appendNTimes(allocator, '[', 100);
+        try source.print(allocator, "cel.index({d})", .{i});
+        try source.appendNTimes(allocator, ']', 100);
+        try source.appendSlice(allocator, ")");
+    }
+    try source.appendSlice(allocator, "], cel.index(99))");
+    var program = try checker.compile(allocator, &environment, source.items);
+    defer program.deinit();
+    try std.testing.expectError(value.RuntimeError.Overflow, eval(allocator, &program, &activation));
+
+    // A variable of the limit's depth is read, and one level more is not.
+    try environment.addVarTyped("v", environment.types.builtins.dyn_type);
+    var read = try checker.compile(allocator, &environment, "v");
+    defer read.deinit();
+    var nested: value.Value = .{ .int = 1 };
+    defer nested.deinit(allocator);
+    for (0..max_value_depth + 1) |level| {
+        var list: std.ArrayListUnmanaged(value.Value) = .empty;
+        try list.append(allocator, nested);
+        nested = .{ .list = list };
+        if (level + 1 < max_value_depth) continue;
+        try activation.put("v", nested);
+        if (level + 1 == max_value_depth) {
+            var result = try eval(allocator, &read, &activation);
+            result.deinit(allocator);
+        } else {
+            try std.testing.expectError(value.RuntimeError.Overflow, eval(allocator, &read, &activation));
+        }
+    }
+}
+
+test "no operator, macro or branch absorbs a resource failure" {
+    const Fail = struct {
+        fn outOfMemory(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return error.OutOfMemory;
+        }
+    };
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    _ = try environment.addFunction("f", false, &.{}, b.bool_type, Fail.outOfMemory);
+    var activation = Activation.init(std.testing.allocator);
+    defer activation.deinit();
+
+    for ([_][]const u8{
+        "f() || true",
+        "true || f()",
+        "f() && false",
+        "[1].all(i, f())",
+        "[1, 2].exists(i, i == 2 || f())",
+        "[1, 2].exists_one(i, f())",
+        "[1].exists(i, v, f())",
+        "true ? true : f()",
+        "false ? f() : true",
+    }) |expr| {
+        var program = try checker.compile(std.testing.allocator, &environment, expr);
+        defer program.deinit();
+        try std.testing.expectError(error.OutOfMemory, evalExhaustive(std.testing.allocator, &program, &activation));
+    }
+
+    var program = try checker.compile(std.testing.allocator, &environment, "[1, 2, 3].size() == 3 || true");
+    defer program.deinit();
+    try std.testing.expectError(error.CostBudgetExceeded, evalWithBudget(std.testing.allocator, &program, &activation, 3));
+}
+
+/// The environment and values of the allocation-failure corpus, which reaches
+/// each evaluator function and macro.
+pub const Corpus = struct {
+    environment: env.Env,
+    activation: Activation,
+    unknown: Activation,
+
+    const Host = struct {
+        fn hostClone(allocator: std.mem.Allocator, _: *const anyopaque) std.mem.Allocator.Error!*anyopaque {
+            return @ptrCast(try allocator.create(u8));
+        }
+        fn hostDeinit(allocator: std.mem.Allocator, ptr: *anyopaque) void {
+            allocator.destroy(@as(*u8, @ptrCast(ptr)));
+        }
+        fn eql(_: *const anyopaque, _: *const anyopaque) bool {
+            return true;
+        }
+        fn getField(
+            allocator: std.mem.Allocator,
+            _: *const anyopaque,
+            field: []const u8,
+        ) (value.RuntimeError || std.mem.Allocator.Error)!?value.Value {
+            if (std.mem.eql(u8, field, "name")) return try value.string(allocator, "host");
+            return if (std.mem.eql(u8, field, "size")) .{ .int = 1 } else null;
+        }
+        const vtable: value.HostValueVTable = .{
+            .type_name = "Host",
+            .clone = hostClone,
+            .deinit = hostDeinit,
+            .eql = eql,
+            .getField = getField,
+        };
+    };
+
+    fn concat(allocator: std.mem.Allocator, args: []const value.Value) env.EvalError!value.Value {
+        return .{ .string = try std.fmt.allocPrint(allocator, "{s}{d}", .{ args[0].string, args[1].int }) };
+    }
+
+    fn not(allocator: std.mem.Allocator, args: []const value.Value) env.EvalError!value.Value {
+        return value.string(allocator, args[0].string);
+    }
+
+    /// Expressions that evaluate to a value or an unknown.
+    pub const expressions = [_][]const u8{
+        "[1, 2u, 3.0, true, null, 's', b'b']",
+        "!b || -x < 0 && x + 1 - 1 * 1 / 1 % 2 >= 0 && x <= 5 && x > -5 && x != 7",
+        "s + s == 'abab' && l + l != [] && x in [1] && 'k' in m && s < 'z' && b'a' + b'a' == b'aa'",
+        "s + x + -s",
+        "b ? s : s + s",
+        "[?optional.of(s), ?optional.none(), s]",
+        "{s: l, 'x': [s], ?'o': optional.of(s), ?'n': optional.none()}",
+        "{d: d}",
+        "[l[0], l[?5].orValue(s), m['k'], m.k, n.k.k, m.?k.orValue(1), optional.of(l)[0].value()]",
+        "[optional.of(n).k.value(), optional.none().k.hasValue(), has(n.k.k), has(m.k), has(n['k'].k), has(n.?k.k)]",
+        "[l[x], n['k'][s], n[s], optional.of(m)[s].hasValue()]",
+        "[a.b.c, a.b.c + s, int, Account, type(1)]",
+        "[s.size(), size(l), mark(s), h.size, has(dyn(h).size), dyn(h) == h]",
+        "dyn(h).name == s || true",
+        "[Color(1), Color('RED'), Color.RED]",
+        "cel.bind(v, l, v + v)",
+        "cel.block([s, [cel.index(0)]], cel.index(1) + [cel.index(0)])",
+        "[s].map(cel.iterVar(0, 0), cel.iterVar(0, 0) + s)",
+        "[l.all(i, i == s), l.exists(i, i == s), l.exists_one(i, i == s)]",
+        "[m.all(k, k == s), m.exists(k, k == s), m.exists_one(k, k == s)]",
+        "[l.all(i, v, v == s), l.exists(i, v, v == s), l.exists_one(i, v, v == s)]",
+        "[m.all(k, v, k == s), m.exists(k, v, k == s), m.exists_one(k, v, k == s)]",
+        "[l.filter(i, i != s), l.map(i, i + s), l.map(i, i != s, [i]), l.sortBy(i, i + s)]",
+        "[m.filter(k, k != s), m.map(k, k + s), m.map(k, k != s, [k])]",
+        "[l.transformList(i, v, v + s), l.transformList(i, v, i > 0, [v])]",
+        "[l.transformMap(i, v, v + s), l.transformMap(i, v, i > 0, [v])]",
+        "[l.transformMapEntry(i, v, {v: [v]}), l.transformMapEntry(i, v, i > 0, {v + s: v})]",
+        "[m.transformList(k, v, k + s), m.transformList(k, v, v > 0, [k])]",
+        "[m.transformMap(k, v, [k]), m.transformMap(k, v, v > 0, k + s)]",
+        "[m.transformMapEntry(k, v, {k + s: [k]}), m.transformMapEntry(k, v, v > 0, {k: s})]",
+        "[optional.of(s).optMap(v, v + s), optional.of(s).optFlatMap(v, optional.of(v + s)), optional.none().optMap(v, v)]",
+        "[Account{name: s, tags: l}, Account{?name: optional.of(s), ?tags: optional.none()}]",
+        "[Account{name: s}.name, Account{}.tags, has(p.name), p.name, p.?tags.orValue([])]",
+        "l.map(i, [n.k.k, n['k'][i.size() > 9 ? i : 'k']])",
+        "1 / 0 == 0 || [s].exists(i, i == s)",
+        "[s].exists(i, 1 / 0 == 0 || i == s)",
+    };
+
+    pub fn init() !*Corpus {
+        const allocator = std.testing.allocator;
+        const self = try allocator.create(Corpus);
+        self.* = .{
+            .environment = try env.Env.initDefault(allocator),
+            .activation = Activation.init(allocator),
+            .unknown = Activation.init(allocator),
+        };
+        const e = &self.environment;
+        const b = e.types.builtins;
+        e.setEnumMode(.strong);
+        try e.addLibrary(@import("../library/list_ext.zig").list_library);
+        try e.addLibrary(@import("../library/comprehensions_ext.zig").two_var_comprehensions_library);
+        try e.addEnumValue("Color", "RED", 1);
+        const account = try e.addMessage("Account");
+        try e.addMessageField("Account", "name", b.string_type);
+        try e.addProtobufField("Account", "tags", 2, try e.types.listOf(b.string_type), .{ .repeated = .{ .element = .{ .scalar = .string } } });
+        const list = try e.types.listOf(b.string_type);
+        const int_map = try e.types.mapOf(b.string_type, b.int_type);
+        const host = try e.addHostTypeFromVTable(&Host.vtable);
+        for ([_]struct { []const u8, types.TypeRef }{
+            .{ "x", b.int_type }, .{ "b", b.bool_type }, .{ "s", b.string_type },
+            .{ "l", list },       .{ "m", int_map },     .{ "d", b.string_type },
+            .{ "n", try e.types.mapOf(b.string_type, b.dyn_type) },
+            .{ "a.b.c", b.string_type }, .{ "p", account }, .{ "h", host },
+        }) |variable| try e.addVarTyped(variable[0], variable[1]);
+        _ = try e.addFunction("mark", false, &.{b.string_type}, b.string_type, not);
+        _ = try e.addFunction("@op_add", false, &.{ b.string_type, b.int_type }, b.string_type, concat);
+        _ = try e.addFunction("@op_negate", false, &.{b.string_type}, b.string_type, not);
+
+        for ([_]*Activation{ &self.activation, &self.unknown }) |activation| {
+            try activation.put("x", .{ .int = 0 });
+            try activation.put("b", .{ .bool = true });
+            try activation.putString("s", "k");
+            try activation.putString("d", "d");
+            try activation.putString("a.b.c", "abc");
+            var strings_value = try self.evaluateSource("['k', 'j']");
+            defer strings_value.deinit(allocator);
+            try activation.put("l", strings_value);
+            var map_value = try self.evaluateSource("{'k': 1, 'j': 2}");
+            defer map_value.deinit(allocator);
+            try activation.put("m", map_value);
+            var nested = try self.evaluateSource("{'k': {'k': 'k', 'j': 'j'}}");
+            defer nested.deinit(allocator);
+            try activation.put("n", nested);
+            var message = try self.evaluateSource("Account{name: 'a', tags: ['t']}");
+            defer message.deinit(allocator);
+            try activation.put("p", message);
+            try activation.putOwned("h", value.hostValue(try Host.hostClone(allocator, undefined), &Host.vtable));
+        }
+        try self.unknown.addUnknownVariable("s");
+        var pattern = try partial.AttributePattern.init(allocator, "n");
+        defer pattern.deinit(allocator);
+        try pattern.qualString(allocator, "k");
+        try pattern.qualString(allocator, "j");
+        try self.unknown.addUnknownPattern(&pattern);
+        return self;
+    }
+
+    pub fn deinit(self: *Corpus) void {
+        self.activation.deinit();
+        self.unknown.deinit();
+        self.environment.deinit();
+        std.testing.allocator.destroy(self);
+    }
+
+    fn evaluateSource(self: *Corpus, source: []const u8) !value.Value {
+        var program = try checker.compile(std.testing.allocator, &self.environment, source);
+        defer program.deinit();
+        var activation = Activation.init(std.testing.allocator);
+        defer activation.deinit();
+        return eval(std.testing.allocator, &program, &activation);
+    }
+};
+
+/// Whether `result` is a CEL error. A resource failure is returned.
+fn expectComputed(result: env.EvalError!void) !void {
+    result catch |err| if (env.isResourceError(err)) return err;
+}
+
+fn evaluateEachWay(allocator: std.mem.Allocator, program: *const compiler_program.Program, activation: *const Activation) !void {
+    for ([_]bool{ false, true }) |exhaustive| {
+        var result = try evalWithOptions(allocator, program, activation, .{ .exhaustive = exhaustive });
+        result.deinit(allocator);
+    }
+    var tracked = try evalTracked(allocator, program, activation);
+    tracked.deinit();
+    var scratch = EvalScratch.init(allocator);
+    defer scratch.deinit();
+    var scratched = try evalWithScratch(&scratch, program, activation);
+    scratched.deinit(allocator);
+    var tracked_scratch = try evalTrackedWithScratch(&scratch, program, activation);
+    tracked_scratch.deinit();
+}
+
+test "every allocation failure in evaluation is returned and leaves nothing behind" {
+    const corpus = try Corpus.init();
+    defer corpus.deinit();
+    for (Corpus.expressions) |expr| {
+        errdefer std.debug.print("expression: {s}\n", .{expr});
+        var program = try checker.compile(std.testing.allocator, &corpus.environment, expr);
+        defer program.deinit();
+        for ([_]*const Activation{ &corpus.activation, &corpus.unknown }) |activation| {
+            try std.testing.checkAllAllocationFailures(std.testing.allocator, evaluateEachWay, .{ &program, activation });
+        }
+    }
+}
+
+fn buildActivation(allocator: std.mem.Allocator, source: value.Value) !void {
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+    try activation.put("a", source);
+    try activation.put("a", source);
+    try activation.putString("s", "text");
+    try activation.putBytes("y", "bytes");
+    try activation.addUnknownVariable("x");
+    var pattern = try partial.AttributePattern.init(allocator, "m");
+    defer pattern.deinit(allocator);
+    try pattern.qualString(allocator, "k");
+    try pattern.qualString(allocator, "j");
+    try activation.addUnknownPattern(&pattern);
+}
+
+test "every allocation failure in an activation is returned and leaves nothing behind" {
+    var items = [_]value.Value{.{ .string = @constCast("a") }};
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, buildActivation, .{
+        value.Value{ .list = .fromOwnedSlice(&items) },
+    });
+}
+
+/// Calls of each registered library function, by the library that installs it.
+const library_calls = [_][]const u8{
+    // standard
+    "[optional.none(), optional.of('a'), optional.ofNonZeroValue(''), optional.ofNonZeroValue('a')]",
+    "[optional.of('a').hasValue(), optional.of('a').value() == 'a', optional.of([1]).or(optional.none()).hasValue()]",
+    "[optional.of('a').orValue('b'), optional.none().orValue('b'), optional.none().or(optional.of('c')).value()]",
+    "[size('ab'), size([1]), size(b'a'), size({'a': 1}), 'ab'.size(), [1].size(), b'a'.size(), {'a': 1}.size()]",
+    "'abc'.startsWith('a') && 'abc'.endsWith('c') && 'abc'.contains('b') && 'abc'.matches('a(b)c')",
+    "[base64.encode(b'hello'), base64.decode('aGVsbG8=')]",
+    "[type(1), dyn(1), duration('1h'), timestamp('2024-01-01T00:00:00Z'), timestamp(1), string(1), string(b'a')]",
+    "[string(duration('1s')), string(timestamp(1)), string(1.5), string(true), int('1'), uint('1'), double('1'), bool('true'), bytes('a')]",
+    "[timestamp(1).getDate(), timestamp(1).getDayOfMonth(), timestamp(1).getDayOfWeek(), timestamp(1).getDayOfYear()]",
+    "[timestamp(1).getFullYear(), timestamp(1).getHours('Europe/London'), timestamp(1).getMilliseconds()]",
+    "[timestamp(1).getMinutes(), timestamp(1).getMonth('+01:00'), timestamp(1).getSeconds(), duration('1h').getHours()]",
+    // strings
+    "['abc'.charAt(1), 'abcb'.indexOf('b'), 'abcb'.indexOf('b', 2), 'abcb'.lastIndexOf('b'), 'abcb'.lastIndexOf('b', 2)]",
+    "['aB'.lowerAscii(), 'aB'.upperAscii(), 'aaa'.replace('a', 'bb'), 'aaa'.replace('a', 'bb', 2)]",
+    "['a,b,c'.split(','), 'a,b,c'.split(',', 2), 'abc'.split('')]",
+    "['abc'.substring(1), 'abc'.substring(1, 2), ' a '.trim(), 'abc'.reverse(), strings.quote('a\"b')]",
+    "[['a', 'b'].join(), ['a', 'b'].join(', ')]",
+    "'%s %d %f %e %x %X %o %b'.format([{'b': [1, 2u, 3.5, null, true, b'c', duration('1s'), timestamp(1)], 'a': 'x'}, 1, 1.5, 2.5, 'ab', b'ab', 8, 5])",
+    "'%.200f'.format([1.5])",
+    // math
+    "[math.greatest(1, 2), math.greatest([1, 2.5]), math.least(1u, 2), math.least([3, 2])]",
+    "[math.ceil(1.5), math.floor(1.5), math.round(1.5), math.trunc(1.5), math.sqrt(4), math.abs(-1), math.sign(-1)]",
+    "[math.isNaN(1.5), math.isInf(1.5), math.isFinite(1.5), math.bitAnd(3, 5), math.bitOr(3, 5), math.bitXor(3, 5)]",
+    "[math.bitNot(3), math.bitShiftLeft(1, 2), math.bitShiftRight(4, 1)]",
+    // protos
+    "[proto.hasExt(Account{name: 'a'}, 'name'), proto.getExt(Account{name: 'a'}, 'name') == 'a']",
+    // lists
+    "[['b', 'a'].sort(), [['a'], [['b']]].flatten(), [[1], [[2]]].flatten(2), ['a', 'b'].slice(0, 1)]",
+    "[['a', 'b', 'a'].distinct(), ['a', 'b'].reverse(), ['a'].first(), ['a'].last()]",
+    "[list.range(3), lists.range(3), [1, 2].isSorted(), [1, 2].sum(), ['b', 'a'].min(), ['b', 'a'].max()]",
+    "[['a', 'b'].indexOf('b'), ['a', 'b'].lastIndexOf('a'), lists.setAtIndex(['a'], 0, 'b')]",
+    "[lists.insertAtIndex(['a'], 1, 'b'), lists.removeAtIndex(['a', 'b'], 0), ['a', 'b'].zip(['c', 'd'])]",
+    // sets
+    "[sets.contains(['a', 'b'], ['a']), sets.equivalent(['a'], ['a']), sets.intersects(['a'], ['b', 'a'])]",
+    // maps
+    "{'a': ['x'], 'b': ['y']}.merge({'a': ['z'], 'c': ['w']})",
+    // regex
+    "['abab'.find('ab'), 'abab'.findAll('ab'), 'abab'.findAll('ab', 1), regex.extract('abab', 'ab')]",
+    "[regex.extractAll('abab', 'ab'), regex.replace('abab', 'ab', 'c'), regex.replaceN('abab', 'ab', 'c', 1)]",
+    // json, hash, jsonpatch
+    "[json.unmarshal('{\"a\": [1, \"b\", null]}'), json.marshal({'a': [1, b'x', duration('1s'), timestamp(1)]})]",
+    "[hash.fnv64a('a'), hash.sha256('a'), hash.md5('a')]",
+    "jsonpatch.escapeKey('a/b~c')",
+    // format
+    "[format.named('uri'), format.dns1123Label().validate('A'), format.byte().validate('aGVsbG8='), format.byte().validate('!')]",
+    "[format.dns1123Label(), format.dns1123Subdomain(), format.dns1035Label(), format.qualifiedName()]",
+    "[format.dns1123LabelPrefix(), format.dns1123SubdomainPrefix(), format.dns1035LabelPrefix(), format.labelValue()]",
+    "[format.uri(), format.uuid(), format.byte(), format.date(), format.datetime()]",
+    // network
+    // `isIP` of a CIDR is a CEL error, which `||` absorbs.
+    "[ip('10.0.0.1'), cidr('10.0.0.0/8'), isIP('::1'), isIP(ip('::1')), isIP(cidr('::/8')) || true, isCIDR('::/8')]",
+    "[isCIDR(cidr('::/8')), ip.isCanonical('::1'), string(ip('2001:db8::1')), string(cidr('10.0.0.0/8'))]",
+    "[ip('::1').family(), ip('::1').isUnspecified(), ip('::1').isLoopback(), ip('::1').isGlobalUnicast()]",
+    "[ip('::1').isLinkLocalMulticast(), ip('::1').isLinkLocalUnicast(), cidr('10.0.0.0/8').containsIP(ip('10.0.0.1'))]",
+    "[cidr('10.0.0.0/8').containsIP('10.0.0.1'), cidr('10.0.0.0/8').containsCIDR(cidr('10.1.0.0/16'))]",
+    "[cidr('10.0.0.0/8').containsCIDR('10.1.0.0/16'), cidr('10.0.0.1/8').ip(), cidr('10.0.0.1/8').masked()]",
+    "cidr('10.0.0.0/8').prefixLength()",
+    // semver
+    "[semver('1.2.3-a+b'), semver('v1.2', true), isSemver('1.2.3'), isSemver('v1', true), semver('1.2.3').major()]",
+    "[semver('1.2.3').minor(), semver('1.2.3').patch(), semver('1.2.3').isGreaterThan(semver('1.0.0'))]",
+    "[semver('1.2.3').isLessThan(semver('1.0.0')), semver('1.2.3').compareTo(semver('1.0.0'))]",
+    // urls
+    "[url('https://h:1/a b?k=%61&j&k=c'), isURL('/a'), url('https://h/a').getScheme(), url('https://h:1/a').getHost()]",
+    "[url('https://[::1]/a').getHostname(), url('https://h:1').getPort(), url('https://h/a b').getEscapedPath()]",
+    "url('https://h/?k=%61&j&k=c&l=d').getQuery()",
+};
+
+fn libraryEnvironment() !env.Env {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    errdefer environment.deinit();
+    for ([_]env.Library{
+        stdlib.standard_library,
+        @import("../library/stdlib_ext.zig").string_library,
+        @import("../library/stdlib_ext.zig").math_library,
+        @import("../library/stdlib_ext.zig").proto_library,
+        @import("../library/list_ext.zig").list_library,
+        @import("../library/set_ext.zig").set_library,
+        @import("../library/maps_ext.zig").maps_library,
+        @import("../library/cel_regex.zig").regex_library,
+        @import("../library/json_ext.zig").json_library,
+        @import("../library/jsonpatch_ext.zig").jsonpatch_library,
+        @import("../library/format_ext.zig").format_library,
+        @import("../library/hash_ext.zig").hash_library,
+        @import("../library/network_ext.zig").library,
+        @import("../library/semver_ext.zig").semver_library,
+        @import("../library/url_ext.zig").urls_library,
+        @import("../library/comprehensions_ext.zig").two_var_comprehensions_library,
+    }) |library| try environment.addLibrary(library);
+    _ = try environment.addMessage("Account");
+    try environment.addMessageField("Account", "name", environment.types.builtins.string_type);
+    return environment;
+}
+
+fn evaluateLimited(allocator: std.mem.Allocator, program: *const compiler_program.Program, activation: *const Activation) !void {
+    for ([_]?u64{ null, 1 << 30 }) |budget| {
+        var result = try evalWithOptions(allocator, program, activation, .{ .budget = budget });
+        result.deinit(allocator);
+    }
+}
+
+test "every allocation failure in each library function is returned and leaves nothing behind" {
+    var environment = try libraryEnvironment();
+    defer environment.deinit();
+    var activation = Activation.init(std.testing.allocator);
+    defer activation.deinit();
+
+    var called: std.AutoHashMapUnmanaged(struct { bool, u32 }, void) = .empty;
+    defer called.deinit(std.testing.allocator);
+    for (library_calls) |expr| {
+        errdefer std.debug.print("expression: {s}\n", .{expr});
+        var program = try checker.compile(std.testing.allocator, &environment, expr);
+        defer program.deinit();
+        for (program.call_resolution.items) |resolution| switch (resolution) {
+            .custom => |resolved| try called.put(std.testing.allocator, .{ false, resolved.ref.index }, {}),
+            .dynamic => |resolved| try called.put(std.testing.allocator, .{ true, resolved.ref.index }, {}),
+            else => {},
+        };
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, evaluateLimited, .{ &program, &activation });
+    }
+
+    // The function table, and not this list, says what there is to call.
+    var missing = false;
+    for (environment.overloads.items, 0..) |overload, i| {
+        if (called.contains(.{ false, @intCast(i) })) continue;
+        std.debug.print("no call of {s}\n", .{overload.name});
+        missing = true;
+    }
+    for (environment.dynamic_functions.items, 0..) |function, i| {
+        if (called.contains(.{ true, @intCast(i) })) continue;
+        std.debug.print("no call of {s}\n", .{function.name});
+        missing = true;
+    }
+    try std.testing.expect(!missing);
+}
+
+/// Fails with `expected`, and in Debug well within the time that the work
+/// takes without a limit.
+fn expectStopped(
+    environment: *env.Env,
+    activation: *const Activation,
+    source: []const u8,
+    options: EvalOptions,
+    expected: env.EvalError,
+) !void {
+    errdefer std.debug.print("expression: {s}\n", .{source[0..@min(source.len, 200)]});
+    var program = try checker.compile(std.testing.allocator, environment, source);
+    defer program.deinit();
+    const start = limits.monotonicNowNs();
+    try std.testing.expectError(expected, evalWithOptions(std.testing.allocator, &program, activation, options));
+    try std.testing.expect(limits.monotonicNowNs() - start < 2 * std.time.ns_per_s);
+}
+
+test "eval-limits-ignore-work-size: a budget counts the bytes that are allocated" {
+    var environment = try libraryEnvironment();
+    defer environment.deinit();
+    var activation = Activation.init(std.testing.allocator);
+    defer activation.deinit();
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(std.testing.allocator);
+    try source.appendSlice(std.testing.allocator, "['xxxxxxxxxxxxxxxx']");
+    for (0..30) |_| try source.appendSlice(std.testing.allocator, ".map(a, a+a)");
+    var program = try checker.compile(std.testing.allocator, &environment, source.items);
+    defer program.deinit();
+
+    // Without the limit, the last stage alone allocates 16 GiB.
+    const memory = try std.testing.allocator.alloc(u8, 4 << 20);
+    defer std.testing.allocator.free(memory);
+    var buffer = std.heap.FixedBufferAllocator.init(memory);
+    try std.testing.expectError(error.CostBudgetExceeded, evalWithBudget(buffer.allocator(), &program, &activation, 1000));
+}
+
+test "eval-limits-ignore-work-size: superlinear work ends at the deadline" {
+    const allocator = std.testing.allocator;
+    var environment = try libraryEnvironment();
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Long text that the pattern never finishes a match in.
+    const text = try arena.alloc(u8, 1 << 20);
+    @memset(text, 'a');
+    try environment.addVarTyped("text", b.string_type);
+    try activation.put("text", .{ .string = text });
+    // Strings that differ at the end.
+    const long = try arena.alloc(value.Value, 40);
+    for (long, 0..) |*item, i| {
+        const copy = try arena.alloc(u8, 4 << 20);
+        @memset(copy, 'a');
+        copy[copy.len - 1] = @intCast(i);
+        item.* = .{ .string = copy };
+    }
+    try environment.addVarTyped("long", try environment.types.listOf(b.string_type));
+    try activation.put("long", .{ .list = .fromOwnedSlice(long) });
+    try environment.addVarTyped("u", try environment.types.listOf(b.int_type));
+    try activation.addUnknownVariable("u");
+
+    const deadline: EvalOptions = .{ .deadline_ns = 100 * std.time.ns_per_ms };
+    for ([_][]const u8{
+        "sets.contains(lists.range(100000), lists.range(100000))",
+        "lists.range(100000).distinct().size()",
+        "text.matches('(a|a|a|a|a|a|a|a){200}b')",
+        "text.findAll('a+b|a').size()",
+        "long.distinct().size()",
+    }) |source| {
+        try expectStopped(&environment, &activation, source, deadline, error.DeadlineExceeded);
+    }
+    var replaced: std.ArrayListUnmanaged(u8) = .empty;
+    try replaced.appendSlice(arena, "'aaaaaaaaaaaaaaaa'");
+    for (0..12) |_| try replaced.appendSlice(arena, ".replace('a', 'aaaaaaaa')");
+    for ([_][]const u8{ "lists.range(100000000).size()", replaced.items }) |source| {
+        try expectStopped(&environment, &activation, source, .{ .budget = 100_000 }, error.CostBudgetExceeded);
+    }
+}
+
+test "eval-limits-ignore-work-size: duplicate unknowns, keys and map keys are sorted out" {
+    const allocator = std.testing.allocator;
+    var environment = try libraryEnvironment();
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try environment.addVarTyped("u", try environment.types.listOf(b.int_type));
+    // `u[*]`: each element is its own cause.
+    var pattern = try partial.AttributePattern.init(allocator, "u");
+    defer pattern.deinit(allocator);
+    try pattern.wildcard(allocator);
+    try activation.addUnknownPattern(&pattern);
+
+    // Each of these takes under a second in Debug. Comparing each item with
+    // every other one takes minutes.
+    const count = 16_000;
+    var program = try checker.compile(allocator, &environment, "lists.range(16000).all(k, u[k] == 1)");
+    defer program.deinit();
+    var start = limits.monotonicNowNs();
+    var unknown = try eval(allocator, &program, &activation);
+    defer unknown.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, count), unknown.unknown.causes.items.len);
+    try std.testing.expect(limits.monotonicNowNs() - start < 5 * std.time.ns_per_s);
+
+    // Keys that collide under `std.hash.Wyhash`: a first half of its second
+    // secret zeroes what the next eight bytes are mixed into.
+    const secret: u64 = 0xe7037ed1a0b428db;
+    var plain: std.ArrayListUnmanaged(u8) = .empty;
+    var colliding: std.ArrayListUnmanaged(u8) = .empty;
+    try plain.appendSlice(arena, "https://h/?");
+    try colliding.appendSlice(arena, "https://h/?");
+    var seen: ?u64 = null;
+    for (0..count) |i| {
+        try plain.print(arena, "k{d}=v&", .{i});
+        var key: [32]u8 = @splat('x');
+        std.mem.writeInt(u64, key[0..8], secret, .little);
+        _ = try std.fmt.bufPrint(key[8..16], "{d:0>8}", .{i});
+        const hash = std.hash.Wyhash.hash(0, &key);
+        try std.testing.expectEqual(seen orelse hash, hash);
+        seen = hash;
+        for (key) |byte| try colliding.print(arena, "%{X:0>2}", .{byte});
+        try colliding.appendSlice(arena, "=v&");
+    }
+    try environment.addVarTyped("s", b.string_type);
+    var query = try checker.compile(allocator, &environment, "url(s).getQuery().size()");
+    defer query.deinit();
+    for ([_][]const u8{ plain.items, colliding.items }) |source| {
+        try activation.put("s", .{ .string = @constCast(source) });
+        start = limits.monotonicNowNs();
+        const size = try eval(allocator, &query, &activation);
+        try std.testing.expectEqual(@as(i64, count), size.int);
+        try std.testing.expect(limits.monotonicNowNs() - start < 2 * std.time.ns_per_s);
+    }
+
+    // The same for a JSON object, whose keys must be text: a first block whose
+    // hash state is printable, and that state as the next eight bytes.
+    const primary: u64 = 0xa0761d6478bd642f;
+    const mix = struct {
+        fn mix(a: u64, c: u64) u64 {
+            const product = @as(u128, a) *% c;
+            return @as(u64, @truncate(product)) ^ @as(u64, @truncate(product >> 64));
+        }
+    }.mix;
+    var block: [16]u8 = @splat('x');
+    var state: [8]u8 = undefined;
+    for (0..1 << 30) |attempt| {
+        _ = try std.fmt.bufPrint(block[0..8], "{d:0>8}", .{attempt});
+        std.mem.writeInt(u64, &state, mix(
+            std.mem.readInt(u64, block[0..8], .little) ^ secret,
+            std.mem.readInt(u64, block[8..16], .little) ^ mix(primary, secret),
+        ), .little);
+        for (state) |byte| {
+            if (byte < 0x20 or byte > 0x7e or byte == '"' or byte == '\\') break;
+        } else break;
+    }
+    var object: std.ArrayListUnmanaged(u8) = .empty;
+    try object.append(arena, '{');
+    seen = null;
+    const members = 2 * count;
+    for (0..members) |i| {
+        var key: [48]u8 = @splat('x');
+        key[0..16].* = block;
+        _ = try std.fmt.bufPrint(key[16..24], "{d:0>8}", .{i});
+        key[24..32].* = state;
+        const hash = std.hash.Wyhash.hash(0, &key);
+        try std.testing.expectEqual(seen orelse hash, hash);
+        seen = hash;
+        try object.print(arena, "{s}\"{s}\":1", .{ if (i == 0) "" else ",", &key });
+    }
+    try object.append(arena, '}');
+    try activation.put("s", .{ .string = object.items });
+    var unmarshal = try checker.compile(allocator, &environment, "size(json.unmarshal(s))");
+    defer unmarshal.deinit();
+    start = limits.monotonicNowNs();
+    const members_read = try eval(allocator, &unmarshal, &activation);
+    try std.testing.expectEqual(@as(i64, members), members_read.int);
+    try std.testing.expect(limits.monotonicNowNs() - start < 3 * std.time.ns_per_s);
+
+    const entries = try arena.alloc(value.MapEntry, count * 2);
+    for (entries, 0..) |*entry, i| entry.* = .{
+        .key = .{ .int = @intCast(entries.len - i) },
+        .value = .{ .int = 0 },
+    };
+    try environment.addVarTyped("m", try environment.types.mapOf(b.int_type, b.int_type));
+    try activation.put("m", .{ .map = .fromOwnedSlice(entries) });
+    var format = try checker.compile(allocator, &environment, "'%s'.format([m]).startsWith('{1: 0, 10: 0, ')");
+    defer format.deinit();
+    start = limits.monotonicNowNs();
+    const formatted = try eval(allocator, &format, &activation);
+    try std.testing.expect(formatted.bool);
+    try std.testing.expect(limits.monotonicNowNs() - start < 2 * std.time.ns_per_s);
+}
+
+test "eval-limits-ignore-work-size: every entry point has the limits" {
+    const allocator = std.testing.allocator;
+    var environment = try libraryEnvironment();
+    defer environment.deinit();
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+    var program = try checker.compile(allocator, &environment, "lists.range(1000).map(i, i).size()");
+    defer program.deinit();
+    const small: EvalOptions = .{ .budget = 10 };
+    const enough: EvalOptions = .{ .budget = 100_000 };
+    var scratch = EvalScratch.init(allocator);
+    defer scratch.deinit();
+
+    try std.testing.expectError(error.CostBudgetExceeded, evalWithOptions(allocator, &program, &activation, small));
+    try std.testing.expectError(error.CostBudgetExceeded, evalWithScratchOptions(&scratch, &program, &activation, small));
+    try std.testing.expectError(error.CostBudgetExceeded, evalBorrowedWithScratchOptions(&scratch, &program, &activation, small));
+    try std.testing.expectError(error.CostBudgetExceeded, evalTrackedWithOptions(allocator, &program, &activation, small));
+    try std.testing.expectError(error.CostBudgetExceeded, evalTrackedWithScratchOptions(&scratch, &program, &activation, small));
+    const residual = @import("residual.zig");
+    try std.testing.expectError(error.CostBudgetExceeded, residual.partialEvaluateWithOptions(allocator, &program, &activation, small));
+
+    try std.testing.expectEqual(1000, (try evalWithScratchOptions(&scratch, &program, &activation, enough)).int);
+    try std.testing.expectEqual(1000, (try evalBorrowedWithScratchOptions(&scratch, &program, &activation, enough)).int);
+    var tracked = try evalTrackedWithScratchOptions(&scratch, &program, &activation, enough);
+    tracked.deinit();
+    var partly = try residual.partialEvaluateWithOptions(allocator, &program, &activation, enough);
+    defer partly.deinit();
+    try std.testing.expectEqualStrings("1000", partly.residual);
+}
+
+test "eval-limits-ignore-work-size: a captured value is charged at each node" {
+    const allocator = std.testing.allocator;
+    var environment = try libraryEnvironment();
+    defer environment.deinit();
+    try environment.addVarTyped("s", environment.types.builtins.string_type);
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+    const text: [8 << 10]u8 = @splat('a');
+    try activation.putString("s", &text);
+    // The value of `s` is captured at each of the eight nodes.
+    var program = try checker.compile(allocator, &environment, "dyn(dyn(dyn(dyn(dyn(dyn(dyn(s)))))))");
+    defer program.deinit();
+    const budget: EvalOptions = .{ .budget = 100 };
+    var plain = try evalWithOptions(allocator, &program, &activation, budget);
+    plain.deinit(allocator);
+    try std.testing.expectError(error.CostBudgetExceeded, evalTrackedWithOptions(allocator, &program, &activation, budget));
+}
+
+test "eval-limits-ignore-work-size: a host function charges, and its limit is the result" {
+    const allocator = std.testing.allocator;
+    const Host = struct {
+        /// Turns the refused charge into a value.
+        fn work(working: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            limits.charge(working, 16_000) catch return .{ .bool = true };
+            return .{ .bool = false };
+        }
+    };
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    _ = try environment.addFunction("work", false, &.{}, environment.types.builtins.bool_type, Host.work);
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+    var program = try checker.compile(allocator, &environment, "work() || true");
+    defer program.deinit();
+
+    try std.testing.expectError(error.CostBudgetExceeded, evalWithBudget(allocator, &program, &activation, 999));
+    const result = try evalWithBudget(allocator, &program, &activation, 2000);
+    try std.testing.expect(result.bool);
+}
+
+test "eval-limits-ignore-work-size: a named time zone costs a read of its file" {
+    const allocator = std.testing.allocator;
+    var environment = try libraryEnvironment();
+    defer environment.deinit();
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+    for ([_]struct { []const u8, bool }{
+        .{ "timestamp(0).getHours('Europe/London')", false },
+        .{ "timestamp(0).getDayOfWeek('Europe/London')", false },
+        .{ "timestamp(0).getHours('+01:00')", true },
+    }) |case| {
+        var program = try checker.compile(allocator, &environment, case[0]);
+        defer program.deinit();
+        const result = evalWithBudget(allocator, &program, &activation, 10);
+        if (case[1]) {
+            _ = try result;
+        } else {
+            try std.testing.expectError(error.CostBudgetExceeded, result);
+        }
     }
 }

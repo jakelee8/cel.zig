@@ -3,6 +3,9 @@ const cel_time = @import("cel_time.zig");
 const cel_env = @import("../env/env.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
+const limits = @import("../eval/limits.zig");
+const mergeSort = @import("../util/sort.zig").mergeSort;
+const optionalClone = @import("stdlib.zig").optionalClone;
 
 pub const list_library = cel_env.Library{
     .name = "cel.lib.ext.lists",
@@ -152,14 +155,23 @@ fn evalFirst(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Ev
     if (args.len != 1 or args[0] != .list) return value.RuntimeError.TypeMismatch;
     const items = args[0].list.items;
     if (items.len == 0) return value.optionalNone();
-    return value.optionalSome(allocator, try items[0].clone(allocator));
+    return optionalClone(allocator, items[0]);
 }
 
 fn evalLast(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1 or args[0] != .list) return value.RuntimeError.TypeMismatch;
     const items = args[0].list.items;
     if (items.len == 0) return value.optionalNone();
-    return value.optionalSome(allocator, try items[items.len - 1].clone(allocator));
+    return optionalClone(allocator, items[items.len - 1]);
+}
+
+fn appendClone(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(value.Value),
+    item: value.Value,
+) cel_env.EvalError!void {
+    try out.ensureUnusedCapacity(allocator, 1);
+    out.appendAssumeCapacity(try item.clone(allocator));
 }
 
 // ---------------------------------------------------------------------------
@@ -168,61 +180,17 @@ fn evalLast(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Eva
 
 fn evalSort(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1 or args[0] != .list) return value.RuntimeError.TypeMismatch;
-    const src = args[0].list.items;
 
-    var out: std.ArrayListUnmanaged(value.Value) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit(allocator);
+    var out = try args[0].clone(allocator);
+    errdefer out.deinit(allocator);
+    const items = out.list.items;
+
+    for (items) |item| {
+        if (!item.sortsWith(items[0])) return value.RuntimeError.TypeMismatch;
     }
-    try out.ensureTotalCapacity(allocator, src.len);
-    for (src) |item| {
-        out.appendAssumeCapacity(try item.clone(allocator));
-    }
+    try mergeSort(value.Value, limits.Error, allocator, items, allocator, value.Value.sortsBefore);
 
-    try validateSortableValues(out.items);
-    std.mem.sortUnstable(value.Value, out.items, {}, sortableValueLessThan);
-
-    return .{ .list = out };
-}
-
-fn validateSortableValues(items: []const value.Value) cel_env.EvalError!void {
-    if (items.len == 0) return;
-    const first_tag = std.meta.activeTag(items[0]);
-    if (!isSortableValue(items[0])) return value.RuntimeError.TypeMismatch;
-    if (items[0] == .double and std.math.isNan(items[0].double)) return value.RuntimeError.TypeMismatch;
-    for (items[1..]) |item| {
-        if (std.meta.activeTag(item) != first_tag) return value.RuntimeError.TypeMismatch;
-        if (!isSortableValue(item)) return value.RuntimeError.TypeMismatch;
-        if (item == .double and std.math.isNan(item.double)) return value.RuntimeError.TypeMismatch;
-    }
-}
-
-fn isSortableValue(v: value.Value) bool {
-    return switch (v) {
-        .int, .uint, .double, .bool, .string, .bytes, .timestamp, .duration => true,
-        else => false,
-    };
-}
-
-fn sortableValueLessThan(_: void, lhs: value.Value, rhs: value.Value) bool {
-    return switch (lhs) {
-        .int => lhs.int < rhs.int,
-        .uint => lhs.uint < rhs.uint,
-        .double => lhs.double < rhs.double,
-        .bool => @intFromBool(lhs.bool) < @intFromBool(rhs.bool),
-        .string => std.mem.order(u8, lhs.string, rhs.string) == .lt,
-        .bytes => std.mem.order(u8, lhs.bytes, rhs.bytes) == .lt,
-        .timestamp => if (lhs.timestamp.seconds == rhs.timestamp.seconds)
-            lhs.timestamp.nanos < rhs.timestamp.nanos
-        else
-            lhs.timestamp.seconds < rhs.timestamp.seconds,
-        .duration => if (lhs.duration.seconds == rhs.duration.seconds)
-            lhs.duration.nanos < rhs.duration.nanos
-        else
-            lhs.duration.seconds < rhs.duration.seconds,
-        else => false,
-    };
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -238,17 +206,14 @@ fn evalFlatten(allocator: std.mem.Allocator, args: []const value.Value) cel_env.
         break :blk @intCast(args[1].int);
     } else 1;
 
-    var out: std.ArrayListUnmanaged(value.Value) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
+    var out: value.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
 
     for (src) |item| {
-        try appendFlattened(allocator, &out, item, depth);
+        try appendFlattened(allocator, &out.list, item, depth);
     }
 
-    return .{ .list = out };
+    return out;
 }
 
 fn appendFlattened(
@@ -263,7 +228,7 @@ fn appendFlattened(
         }
         return;
     }
-    try out.append(allocator, try item.clone(allocator));
+    try appendClone(allocator, out, item);
 }
 
 // ---------------------------------------------------------------------------
@@ -281,17 +246,14 @@ fn evalSlice(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Ev
     const end: usize = @intCast(end_raw);
     if (start > src.len or end > src.len or start > end) return value.RuntimeError.InvalidIndex;
 
-    var out: std.ArrayListUnmanaged(value.Value) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
-    try out.ensureTotalCapacity(allocator, end - start);
+    var out: value.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
+    try out.list.ensureTotalCapacity(allocator, end - start);
     for (src[start..end]) |item| {
-        out.appendAssumeCapacity(try item.clone(allocator));
+        out.list.appendAssumeCapacity(try item.clone(allocator));
     }
 
-    return .{ .list = out };
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -302,26 +264,14 @@ fn evalDistinct(allocator: std.mem.Allocator, args: []const value.Value) cel_env
     if (args.len != 1 or args[0] != .list) return value.RuntimeError.TypeMismatch;
     const src = args[0].list.items;
 
-    var out: std.ArrayListUnmanaged(value.Value) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
+    var out: value.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
 
     for (src) |item| {
-        var found = false;
-        for (out.items) |existing| {
-            if (item.eql(existing)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            try out.append(allocator, try item.clone(allocator));
-        }
+        if (try value.indexOfEqual(allocator, out.list.items, item) == null) try appendClone(allocator, &out.list, item);
     }
 
-    return .{ .list = out };
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -357,20 +307,17 @@ fn evalReverse(allocator: std.mem.Allocator, args: []const value.Value) cel_env.
     if (args.len != 1 or args[0] != .list) return value.RuntimeError.TypeMismatch;
     const src = args[0].list.items;
 
-    var out: std.ArrayListUnmanaged(value.Value) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
-    try out.ensureTotalCapacity(allocator, src.len);
+    var out: value.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
+    try out.list.ensureTotalCapacity(allocator, src.len);
 
     var i: usize = src.len;
     while (i > 0) {
         i -= 1;
-        out.appendAssumeCapacity(try src[i].clone(allocator));
+        out.list.appendAssumeCapacity(try src[i].clone(allocator));
     }
 
-    return .{ .list = out };
+    return out;
 }
 
 fn evalListIsSorted(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -425,21 +372,17 @@ fn evalListMax(allocator: std.mem.Allocator, args: []const value.Value) cel_env.
 }
 
 fn evalListIndexOf(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
     if (args.len != 2 or args[0] != .list) return value.RuntimeError.TypeMismatch;
-    for (args[0].list.items, 0..) |item, i| {
-        if (valuesEqual(item, args[1])) return .{ .int = @intCast(i) };
-    }
-    return .{ .int = -1 };
+    const found = try value.indexOfEqual(allocator, args[0].list.items, args[1]);
+    return .{ .int = if (found) |i| @intCast(i) else -1 };
 }
 
 fn evalListLastIndexOf(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
     if (args.len != 2 or args[0] != .list) return value.RuntimeError.TypeMismatch;
     var i = args[0].list.items.len;
     while (i > 0) {
         i -= 1;
-        if (valuesEqual(args[0].list.items[i], args[1])) return .{ .int = @intCast(i) };
+        if (try value.Value.equal(.rounded, allocator, args[0].list.items[i], args[1])) return .{ .int = @intCast(i) };
     }
     return .{ .int = -1 };
 }
@@ -450,20 +393,17 @@ fn evalListSetAtIndex(allocator: std.mem.Allocator, args: []const value.Value) c
     const idx = args[1].int;
     if (idx < 0 or idx >= src.len) return value.RuntimeError.InvalidIndex;
 
-    var out: std.ArrayListUnmanaged(value.Value) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
-    try out.ensureTotalCapacity(allocator, src.len);
+    var out: value.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
+    try out.list.ensureTotalCapacity(allocator, src.len);
     for (src, 0..) |item, i| {
         if (i == @as(usize, @intCast(idx))) {
-            out.appendAssumeCapacity(try args[2].clone(allocator));
+            out.list.appendAssumeCapacity(try args[2].clone(allocator));
         } else {
-            out.appendAssumeCapacity(try item.clone(allocator));
+            out.list.appendAssumeCapacity(try item.clone(allocator));
         }
     }
-    return .{ .list = out };
+    return out;
 }
 
 fn evalListInsertAtIndex(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -473,18 +413,15 @@ fn evalListInsertAtIndex(allocator: std.mem.Allocator, args: []const value.Value
     if (idx < 0 or idx > src.len) return value.RuntimeError.InvalidIndex;
     const index: usize = @intCast(idx);
 
-    var out: std.ArrayListUnmanaged(value.Value) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
-    try out.ensureTotalCapacity(allocator, src.len + 1);
+    var out: value.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
+    try out.list.ensureTotalCapacity(allocator, src.len + 1);
     for (src, 0..) |item, i| {
-        if (i == index) out.appendAssumeCapacity(try args[2].clone(allocator));
-        out.appendAssumeCapacity(try item.clone(allocator));
+        if (i == index) out.list.appendAssumeCapacity(try args[2].clone(allocator));
+        out.list.appendAssumeCapacity(try item.clone(allocator));
     }
-    if (index == src.len) out.appendAssumeCapacity(try args[2].clone(allocator));
-    return .{ .list = out };
+    if (index == src.len) out.list.appendAssumeCapacity(try args[2].clone(allocator));
+    return out;
 }
 
 fn evalListRemoveAtIndex(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -493,17 +430,14 @@ fn evalListRemoveAtIndex(allocator: std.mem.Allocator, args: []const value.Value
     const idx = args[1].int;
     if (idx < 0 or idx >= src.len) return value.RuntimeError.InvalidIndex;
 
-    var out: std.ArrayListUnmanaged(value.Value) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
-    try out.ensureTotalCapacity(allocator, src.len - 1);
+    var out: value.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
+    try out.list.ensureTotalCapacity(allocator, src.len - 1);
     for (src, 0..) |item, i| {
         if (i == @as(usize, @intCast(idx))) continue;
-        out.appendAssumeCapacity(try item.clone(allocator));
+        out.list.appendAssumeCapacity(try item.clone(allocator));
     }
-    return .{ .list = out };
+    return out;
 }
 
 fn compareOrderedValues(lhs: value.Value, rhs: value.Value) value.RuntimeError!std.math.Order {
@@ -536,10 +470,6 @@ fn addSummableValues(lhs: value.Value, rhs: value.Value) value.RuntimeError!valu
         .duration => .{ .duration = cel_time.addDurations(lhs.duration, rhs.duration) catch return value.RuntimeError.Overflow },
         else => value.RuntimeError.TypeMismatch,
     };
-}
-
-fn valuesEqual(lhs: value.Value, rhs: value.Value) bool {
-    return lhs.eql(rhs);
 }
 
 fn isNumericValue(v: value.Value) bool {
@@ -596,27 +526,20 @@ fn evalZip(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Eval
     const list1 = args[1].list.items;
     const len = @min(list0.len, list1.len);
 
-    var out: std.ArrayListUnmanaged(value.Value) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
-    try out.ensureTotalCapacity(allocator, len);
+    var out: value.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
+    try out.list.ensureTotalCapacity(allocator, len);
 
     for (0..len) |i| {
-        var pair: std.ArrayListUnmanaged(value.Value) = .empty;
-        errdefer {
-            for (pair.items) |*item| item.deinit(allocator);
-            pair.deinit(allocator);
-        }
-        try pair.ensureTotalCapacity(allocator, 2);
-        pair.appendAssumeCapacity(try list0[i].clone(allocator));
-        errdefer pair.items[0].deinit(allocator);
-        pair.appendAssumeCapacity(try list1[i].clone(allocator));
-        out.appendAssumeCapacity(.{ .list = pair });
+        var pair: value.Value = .{ .list = .empty };
+        errdefer pair.deinit(allocator);
+        try pair.list.ensureTotalCapacity(allocator, 2);
+        pair.list.appendAssumeCapacity(try list0[i].clone(allocator));
+        pair.list.appendAssumeCapacity(try list1[i].clone(allocator));
+        out.list.appendAssumeCapacity(pair);
     }
 
-    return .{ .list = out };
+    return out;
 }
 
 // ===========================================================================
@@ -992,3 +915,21 @@ test "list.zip pairs elements from two lists" {
         try std.testing.expect(result.bool);
     }
 }
+
+test "allocation-failure-double-free: list functions own each item once" {
+    var a = "a".*;
+    var b = "b".*;
+    var items: std.ArrayListUnmanaged(value.Value) = .empty;
+    defer items.deinit(std.testing.allocator);
+    try items.appendSlice(std.testing.allocator, &.{ .{ .string = &a }, .{ .string = &b } });
+    const list: value.Value = .{ .list = items };
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ evalZip, @as([]const value.Value, &.{ list, list }) });
+    for ([_]*const fn (std.mem.Allocator, []const value.Value) cel_env.EvalError!value.Value{
+        evalFirst, evalLast, evalDistinct, evalFlatten,
+    }) |function| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ function, @as([]const value.Value, &.{list}) });
+    }
+}
+
+const callAndFree = @import("../util/alloc_check.zig").callAndFree;
