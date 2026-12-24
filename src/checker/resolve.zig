@@ -75,17 +75,6 @@ pub fn joinQualifiedCallName(comptime ErrorType: type, self: anytype, target: as
     };
 }
 
-/// The name of a node that is a relative identifier of one segment.
-pub fn extractSimpleIdent(self: anytype, index: ast.Index) ?strings.StringTable.Id {
-    return switch (self.ast.node(index).data) {
-        .ident => |name_ref| blk: {
-            if (name_ref.absolute or name_ref.segments.len != 1) break :blk null;
-            break :blk self.ast.name_segments.items[name_ref.segments.start];
-        },
-        else => null,
-    };
-}
-
 pub fn joinNameRefInto(
     comptime ErrorType: type,
     self: anytype,

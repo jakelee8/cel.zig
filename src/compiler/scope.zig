@@ -116,7 +116,8 @@ pub fn bindingRefOf(tree: *const ast.Ast, index: ast.Index) ?BindingRef {
     };
 }
 
-fn simpleIdent(tree: *const ast.Ast, index: ast.Index) ?@FieldType(BindingRef, "ident") {
+/// The name of a node that is a relative identifier of one segment.
+pub fn simpleIdent(tree: *const ast.Ast, index: ast.Index) ?@FieldType(BindingRef, "ident") {
     return switch (tree.node(index).data) {
         .ident => |name_ref| if (name_ref.absolute or name_ref.segments.len != 1)
             null

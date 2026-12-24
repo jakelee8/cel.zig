@@ -243,13 +243,6 @@ pub fn bindingRefEql(a: BindingRef, b: BindingRef) bool {
     };
 }
 
-pub fn bindingMatchesIdent(binding: BindingRef, id: strings.StringTable.Id) bool {
-    return switch (binding) {
-        .ident => |binding_id| binding_id == id,
-        else => false,
-    };
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -278,26 +271,12 @@ test "bindingRefEql - different tags always false" {
     }
 }
 
-test "bindingMatchesIdent - ident variant matches" {
-    const id_a: strings.StringTable.Id = @enumFromInt(5);
-    const id_b: strings.StringTable.Id = @enumFromInt(6);
-
-    const cases = [_]struct { binding: BindingRef, id: strings.StringTable.Id, expected: bool }{
-        .{ .binding = .{ .ident = id_a }, .id = id_a, .expected = true },
-        .{ .binding = .{ .ident = id_a }, .id = id_b, .expected = false },
-        .{ .binding = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .id = id_a, .expected = false },
-    };
-
-    for (cases) |c| {
-        try std.testing.expectEqual(c.expected, bindingMatchesIdent(c.binding, c.id));
-    }
-}
-
 test "CallResolution variants are distinct tags" {
     const variants = [_]CallResolution{
         .none,
         .{ .macro = .has },
         .{ .iter_var = .{ .depth = 0, .slot = 0 } },
+        .{ .block_index = .{ .depth = 0, .index = 0 } },
     };
 
     for (variants, 0..) |a, i| {

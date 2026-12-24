@@ -1,9 +1,7 @@
 const std = @import("std");
 const ast = @import("../parse/ast.zig");
 const scope_mod = @import("../compiler/scope.zig");
-const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
-
 
 pub fn checkHasMacro(comptime ErrorType: type, self: anytype, index: ast.Index, call: ast.Call) ErrorType!types.TypeRef {
     if (call.args.len != 1) return ErrorType.InvalidMacro;
@@ -46,7 +44,7 @@ pub fn checkHasMacro(comptime ErrorType: type, self: anytype, index: ast.Index, 
 
 pub fn checkBindMacro(comptime ErrorType: type, self: anytype, index: ast.Index, call: ast.Call) ErrorType!types.TypeRef {
     if (call.args.len != 3) return ErrorType.InvalidMacro;
-    const binding_name = self.extractSimpleIdent(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
+    const binding_name = scope_mod.simpleIdent(self.ast, self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
     const binding_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
     try self.scope.pushName(self.allocator, .{ .ident = binding_name }, binding_ty);
     defer _ = self.scope.popName();
@@ -363,7 +361,7 @@ fn checkSingleEntryMapTransform(comptime ErrorType: type, self: anytype, transfo
 }
 
 pub fn receiverTargetIsNamespace(self: anytype, target: ast.Index, namespace: []const u8) bool {
-    const ident_id = self.extractSimpleIdent(target) orelse return false;
+    const ident_id = scope_mod.simpleIdent(self.ast, target) orelse return false;
     return std.mem.eql(u8, self.ast.strings.get(ident_id), namespace);
 }
 

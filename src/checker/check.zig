@@ -40,7 +40,6 @@ pub const BindingRef = compiler_program.BindingRef;
 pub const CallResolution = compiler_program.CallResolution;
 pub const Program = compiler_program.Program;
 pub const PrepareError = compile_prepare.PrepareError;
-pub const bindingRefEql = compiler_program.bindingRefEql;
 
 pub fn compile(
     allocator: std.mem.Allocator,
@@ -1155,10 +1154,6 @@ const Checker = struct {
 
     pub fn parseU32LiteralArg(self: *Checker, index: ast.Index) Error!u32 {
         return scope_mod.u32Literal(self.ast, index) orelse Error.InvalidMacro;
-    }
-
-    pub fn extractSimpleIdent(self: *Checker, index: ast.Index) ?strings.StringTable.Id {
-        return resolve.extractSimpleIdent(self, index);
     }
 
     fn nameRefText(self: *Checker, name_ref: ast.NameRef) ?[]const u8 {
