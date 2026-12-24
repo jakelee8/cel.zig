@@ -858,7 +858,8 @@ pub const Env = struct {
     /// as `cel.listsWith` beside `cel.lists`.
     pub fn addLibrary(self: *Env, library: Library) !void {
         if (self.installerOf(library.name)) |installer| {
-            return if (installer == library.install) {} else error.LibraryExists;
+            if (installer != library.install) return error.LibraryExists;
+            return;
         }
         const owned_name = try self.allocator.dupe(u8, library.name);
         errdefer self.allocator.free(owned_name);

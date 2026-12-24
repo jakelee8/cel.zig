@@ -221,6 +221,9 @@ fn estimateMacro(
         // has(x.field) => cost 1
         .has => return .{ .min = 1, .max = 1 },
 
+        // cel.bind(var, init, body) => cost 1 + init + body
+        .bind => return estimateNode(program, args[1]).absorbed().add(estimateNode(program, args[2])).addScalar(1),
+
         // block([bindings], body) => cost 1 + the list of bindings + body
         .block => {
             var sum: CostEstimate = .zero;
@@ -239,17 +242,10 @@ fn estimateMacro(
         else => {},
     }
 
-    const first = compiler_program.macroArguments(macro_call, args.len).body;
-    var sum: CostEstimate = .zero;
-    if (macro_call == .bind) {
-        // cel.bind(var, init, body) => cost 1 + init + body
-        sum = estimateNode(program, args[1]).absorbed();
-        return sum.add(estimateNode(program, args[2])).addScalar(1);
-    }
-    if (maybe_target) |target| sum = estimateNode(program, target);
+    const sum: CostEstimate = if (maybe_target) |target| estimateNode(program, target) else .zero;
     // What runs for each element, or for the value of an optional.
     var body: CostEstimate = .zero;
-    for (args[first..]) |arg| body = body.add(estimateNode(program, arg));
+    for (args[compiler_program.macroArguments(macro_call, args.len).body..]) |arg| body = body.add(estimateNode(program, arg));
     switch (macro_call) {
         .opt_map, .opt_flat_map => {},
         // Unknown collection size: 1000 elements in the maximum.

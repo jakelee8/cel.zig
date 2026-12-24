@@ -321,8 +321,8 @@ pub fn evaluateTrackedWithScratchOptions(
     return eval.eval.evalTrackedWithScratchOptions(scratch, program, activation, options);
 }
 
-/// The static cost in evaluated nodes. The size of the data is not in the
-/// estimate, while `EvalOptions.budget` also counts it.
+/// The static cost, without the size of the data, which `EvalOptions.budget`
+/// also counts. `CostEstimate` says what its bounds are.
 pub fn estimateCost(program: *const Program) CostEstimate {
     return eval.cost.estimateCost(program);
 }
