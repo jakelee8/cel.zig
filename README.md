@@ -2,7 +2,7 @@
 
 A Zig implementation of the [Common Expression Language](https://cel.dev/) (CEL).
 
-**2,771/2,771 conformance tests passing · cel-go parity, except for [regular expressions, IPv4-mapped addresses, size limits and an uncapped `lists.range`](#limits) · 5-21x faster · Zero hidden allocations**
+**2,771/2,771 conformance tests passing · [differences from cel-go](#differences-from-cel-go) · 5-21x faster · Zero hidden allocations**
 
 ![Zig 0.17](https://img.shields.io/badge/zig-0.17-f7a41d?logo=zig)
 ![Conformance](https://img.shields.io/badge/conformance-2%2C771%2F2%2C771-brightgreen)
@@ -106,9 +106,11 @@ var program = try env.compile("request.method == 'GET' && 'admin' in items");
 defer program.deinit();
 ```
 
-A field of `cel.message` holds a bool, an int, a uint, a double, a string, bytes or another message.
+A field of `cel.message` holds a bool, an int, a uint, a double, a string, bytes, a timestamp, a duration or another message, or a list or a map of these. A list and a map field have no presence, so an empty one equals an absent one; each other field has explicit presence.
 
 `Env.init` takes the value of each `cel.constant` option and frees it, also when `Env.init` fails.
+
+`compileOptimized` runs a function or operator during the compile only when it is pure: it gives the same result for the same arguments and has no effects. The libraries of cel.zig say so. A host's function is not pure unless a library with `.pure = true` adds it.
 
 An `Env` installs a library name once, and counts what its parents hold. A library that is installed again is left as it is, and another library under an installed name, such as `cel.listsWith` beside `cel.lists` or two different caps, is `error.LibraryExists`.
 
@@ -135,19 +137,6 @@ The values of the arguments pick the function that a call runs, as in cel-go. A 
 - An unchecked compile does the same with the types that the tree shows.
 - `or` and `orValue` of an optional evaluate their argument only when the optional is empty.
 - `cel.bind` and the slots of `cel.block` are evaluated where they are defined, but an unknown or an error counts only where the binding is read. A binding that nothing reads still costs its units.
-
-Code that used the library when names were looked up at each evaluation and static types alone picked a function has to expect these changes:
-
-- An activation and an unknown pattern give a variable only under its full name.
-- A constant or message of a near scope wins over a variable of an outer one.
-- A function runs only for values that fit its parameters, so a call can be `NoMatchingOverload`.
-- A call whose candidates disagree has the type `dyn`, which changes `Program.result_type` and what `homogeneousLiterals` reports.
-- A declared `bool` that holds another value is `TypeMismatch`.
-- An error or unknown of a binding that nothing reads does not count.
-- `orValue` and `or` do not fail for an argument that they do not need.
-- `has(x.a)` on a value without fields is false, except on a list.
-- `optional.ofNonZeroValue` keeps `timestamp(0)`, `optional.of(false)` and a message with a set field.
-- `Program.call_resolution` has the tags `optional_or` and `several`, and `enum_ctor` holds a name.
 
 ### Abbreviations
 
@@ -252,7 +241,8 @@ defer program.deinit();
 - `.arg = i` and `.target` take the parsed expression, and copy it on each further use. A call in a template is not expanded again: write a loop or a binding as the receiver call of `all`, `map`, `cel.bind` and the like.
 - `.fresh = k` is a name that no name of the source can meet.
 - `.args = null` takes any count. The nearest environment's macro wins, and within one environment an exact count before any count. `error.MacroExists` rejects a second one for the same name, style and count, and the name of a macro of the language. Calls on `cel` are never given to a host macro.
-- Unparsed text holds the expansion, which can nest deeper than its source and then needs a higher `nesting_depth` to compile.
+- Text that cel.zig wrote, a residual or an unparsed program, holds the expansion. `cel.compileExpanded` reads it without the host macros, which could expand one of its calls once more, so `cel.compile` reads such text only for an `Env` without host macros. The expansion can nest deeper than its source and then needs a higher `nesting_depth`.
+- A template with a double that is not finite, or with a string that is not UTF-8, is `error.InvalidMacro`: it has no text.
 
 ### Type parameters in type values
 
@@ -388,7 +378,13 @@ defer partial.deinit();
 try std.testing.expectEqualStrings("x > 0 && x < 100", partial.residual);
 ```
 
-A residual can name a known variable, such as one that holds an empty list, so evaluate it with the known variables too. It can hold `dyn(...)` and names written from the root (`.int`). `evaluateTracked` holds no value for a node in a comprehension body.
+`cel.compileExpanded` reads a residual, in the `Env` of its program. A residual can name a known variable, such as one that holds an empty list, so evaluate it with the known variables too.
+
+A value stands in a residual only as text that means it there. The writer adds names from the root (`.int`, `.timestamp(...)`, `.dyn(...)`), and only when the root of the `Env` gives that name the type, message, enum or standard function; `dyn(...)` keeps the static type of a part. It opens no more nesting than `nesting_depth` allows. Else the expression that gave the value stays.
+
+A rewrite could take away the part that gives an empty literal its type: `[]` beside `[1]` in a conditional, or a binding such as `cel.bind(x, [], ...)` that a later `x + [1]` types. No rewrite puts such a branch in place of its conditional. A program with such a binding is not rewritten: its residual is its unparsed text, and `compileOptimized` folds nothing in it.
+
+`evaluateTracked` holds no value for a node in a comprehension body.
 
 ### Expression Unparsing
 
@@ -431,7 +427,7 @@ Code that used these internal declarations has to expect that they are gone: `ce
 
 ### Budget, deadline, cost and cancel
 
-`EvalOptions.budget` is a number of units, and `deadline_ns` a time from the start of the evaluation. `compileOptimized` folds constants under a budget of its own, and leaves what does not fit in it as it is.
+`EvalOptions.budget` is a number of units, and `deadline_ns` a time from the start of the evaluation. `compileOptimized` folds constants under a budget of its own, and leaves what does not fit in it as it is. It prepares the literal patterns of `matches` within 32 MiB of allocation for one program; the other calls compile their pattern at each evaluation, under the limits of the evaluation.
 
 `EvalOptions.cost` receives the units that the evaluation spent, rounded down, also when it ends in an error. It needs no budget. A budget gives a part of a unit for free, so the cost of an evaluation that succeeds is never above its budget, and is enough as its budget.
 
@@ -548,6 +544,221 @@ pub const cel_options: cel.Options = .{ .regex_unicode = false };
 ### `lists.range`
 
 `cel.lists` puts no cap on `lists.range`: the budget of an evaluation bounds the call. The specification expects an error below 1,000,001 and calls the limit overridable, so the conformance run installs `cel.listsWith(.{ .max_range = 1_000_000 })`.
+
+## Differences from cel-go
+
+These are the differences that are left. cel.zig follows cel-spec where the two disagree.
+
+### Compile
+
+`2 == li`, `true != [0.1][0]` and `(b ? 1 : 'a')` are accepted. `{1.5: 2}`, which cel-spec forbids, `--s1` for a string, and `optional.of(2)` below a macro variable `optional` are rejected.
+
+```zig
+var env = try cel.Env.init(allocator, &.{
+    cel.variable("li", comptime cel.ListType(cel.IntType)),
+    cel.variable("b", cel.BoolType),
+    cel.variable("s1", cel.StringType),
+});
+defer env.deinit();
+for ([_][]const u8{ "2 == li", "true != [0.1][0]", "b ? 1 : 'a'" }) |source| {
+    var program = try env.compile(source);
+    program.deinit();
+}
+try std.testing.expectError(error.InvalidMapKeyType, env.compile("{1.5: 2}"));
+try std.testing.expectError(error.InvalidUnaryOperand, env.compile("--s1"));
+try std.testing.expectError(error.InvalidCall, env.compile("[1].map(optional, optional.of(2))"));
+```
+
+### Functions and calls
+
+- An overload is searched under every prefix of the container, not only under the nearest one that has the name.
+- Two dynamic functions of a host cannot be told apart by values, and the first runs.
+- An operator that a host declares is found by the exact static types.
+- Only the functions that the static types accept can run, so a value that contradicts its static type finds no other one.
+- Without strong enums, an enum parameter accepts every `int`.
+
+```zig top
+fn one(_: std.mem.Allocator, _: []const cel.Value) cel.env.EvalError!cel.Value {
+    return .{ .int = 1 };
+}
+fn two(_: std.mem.Allocator, _: []const cel.Value) cel.env.EvalError!cel.Value {
+    return .{ .int = 2 };
+}
+fn anyInt(env: *const cel.Env, _: []const cel.types.TypeRef) ?cel.types.TypeRef {
+    return env.types.builtins.int_type;
+}
+fn intOf(env: *cel.Env, source: []const u8, activation: *const cel.Activation) !i64 {
+    var program = try env.compile(source);
+    defer program.deinit();
+    var result = try program.evaluate(allocator, activation, .{});
+    defer result.deinit(allocator);
+    return result.int;
+}
+```
+
+```zig
+var env = try cel.Env.init(allocator, &.{
+    cel.container("acme"),
+    cel.variable("n", cel.IntType),
+    cel.variable("flag", cel.BoolType),
+});
+defer env.deinit();
+const t = env.types.builtins;
+var activation = cel.Activation.init(allocator);
+defer activation.deinit();
+
+// `acme.f` takes no int, so `f` of the root runs.
+_ = try env.addFunction("acme.f", false, &.{t.string_type}, t.int_type, two);
+_ = try env.addFunction("f", false, &.{t.int_type}, t.int_type, one);
+try std.testing.expectEqual(1, try intOf(&env, "f(1)", &activation));
+
+_ = try env.addDynamicFunction("g", false, anyInt, one);
+_ = try env.addDynamicFunction("g", false, anyInt, two);
+try std.testing.expectEqual(1, try intOf(&env, "g(true)", &activation));
+
+// `bool + bool` of the host does not run for a `dyn` operand.
+_ = try env.addBinaryOperator(.add, t.bool_type, t.bool_type, t.int_type, one);
+try activation.put("flag", .{ .bool = true });
+try std.testing.expectEqual(1, try intOf(&env, "flag + flag", &activation));
+try std.testing.expectError(error.TypeMismatch, intOf(&env, "dyn(flag) + flag", &activation));
+
+// `n` is declared `int` and holds a string: `k(string)` does not run.
+_ = try env.addFunction("k", false, &.{t.int_type}, t.int_type, one);
+_ = try env.addFunction("k", false, &.{t.string_type}, t.int_type, two);
+var text = try cel.value.string(allocator, "a");
+defer text.deinit(allocator);
+try activation.put("n", text);
+try std.testing.expectError(error.NoMatchingOverload, intOf(&env, "k(n)", &activation));
+
+try env.addEnumValue("acme.Color", "RED", 1);
+_ = try env.addFunction("paint", false, &.{try env.addEnum("acme.Color")}, t.int_type, one);
+try std.testing.expectEqual(1, try intOf(&env, "paint(dyn(7))", &activation));
+```
+
+### Values
+
+- A repeated key of a map is an error, as cel-spec requires, where cel-go keeps the last value.
+- Numbers compare exactly for equality, where cel-go rounds an int to a double first.
+- Comparing NaN by order gives `false`, and `math.greatest` and `math.least` pass over it, where cel-go gives an error.
+- A duration can be longer than the 292 years of Go.
+- A binding that nothing reads still costs its units.
+- `t.M{d: -0.0} == t.M{d: 0.0}` is `true`, where cel-go gives `false`.
+- `has(x.a)` on a value without fields is an error, as cel-spec requires, where cel-go gives `false`, except for a list.
+- An invalid escape in a query stays literal text, see [URLs](#urls).
+
+```zig
+var env = try cel.Env.init(allocator, &.{
+    cel.message("t.M", &.{cel.field("d", cel.DoubleType)}),
+    cel.withLibrary(cel.math),
+    cel.withLibrary(cel.lists),
+});
+defer env.deinit();
+for ([_][]const u8{
+    "9007199254740993 != 9007199254740992.0",
+    "!(0.0 / 0.0 < 1.0)",
+    "math.greatest(1.0, 0.0 / 0.0) == 1.0",
+    "duration('2600000h') > duration('1h')",
+    "t.M{d: -0.0} == t.M{d: 0.0}",
+}) |source| {
+    var program = try env.compile(source);
+    defer program.deinit();
+    var result = try program.evaluate(allocator, .{}, .{});
+    defer result.deinit(allocator);
+    try std.testing.expect(result.bool);
+}
+
+var repeated = try env.compile("{'a': 1, 'a': 2}");
+defer repeated.deinit();
+try std.testing.expectError(error.DuplicateMapKey, repeated.evaluate(allocator, .{}, .{}));
+
+var costs: [2]u64 = undefined;
+for ([_][]const u8{ "1", "cel.bind(unread, lists.range(1000), 1)" }, &costs) |source, *cost| {
+    var program = try env.compile(source);
+    defer program.deinit();
+    var result = try program.evaluate(allocator, .{}, .{ .cost = cost });
+    result.deinit(allocator);
+}
+try std.testing.expect(costs[1] > costs[0]);
+```
+
+### Strings
+
+- `indexOf` and `lastIndexOf` with an offset beyond the end are an error, as cel-spec requires, where cel-go gives -1.
+- Some functions refuse text that is not UTF-8, see [Strings and numbers as text](#strings-and-numbers-as-text).
+
+```zig
+var env = try cel.Env.init(allocator, &.{cel.withLibrary(cel.strings)});
+defer env.deinit();
+for ([_][]const u8{ "'abc'.indexOf('a', 10)", "'abc'.lastIndexOf('a', 10)" }) |source| {
+    var program = try env.compile(source);
+    defer program.deinit();
+    try std.testing.expectError(error.InvalidIndex, program.evaluate(allocator, .{}, .{}));
+}
+```
+
+### Data
+
+- The time zone `Local` is an error, see [Time zones](#time-zones).
+- [URLs](#urls) differ in two results.
+- A typed `json.parse` gives an empty optional for a quoted number that text follows, see [JSON](#json).
+- Seconds and nanos of a protobuf `Timestamp` or `Duration` out of their range are refused, see [Protobuf](#protobuf).
+
+```zig
+var env = try cel.Env.init(allocator, &.{cel.withLibrary(cel.json)});
+defer env.deinit();
+var local = try env.compile("timestamp(0).getHours('Local')");
+defer local.deinit();
+try std.testing.expectError(error.TypeMismatch, local.evaluate(allocator, .{}, .{}));
+var parsed = try env.compile("json.parse('\"1}\"', int).hasValue()");
+defer parsed.deinit();
+var result = try parsed.evaluate(allocator, .{}, .{});
+defer result.deinit(allocator);
+try std.testing.expect(!result.bool);
+```
+
+### Names
+
+- A name with a leading dot is the name as it is written, also when its first segment is an [abbreviation](#abbreviations).
+- `json.encode` writes the field names of a message as they are declared, see [JSON](#json).
+- A declared message has no `oneof`, see [Protobuf](#protobuf).
+
+```zig
+var env = try cel.Env.init(allocator, &.{
+    cel.abbreviation("acme.User"),
+    cel.variable("acme.User", cel.IntType),
+    cel.variable("User", cel.StringType),
+});
+defer env.deinit();
+var program = try env.compile(".User + 'a'");
+program.deinit();
+```
+
+### Limits that differ
+
+[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). A message drops the unknown fields of the wire, so `==` does not see them, where cel-spec compares them.
+
+## Changes that a caller has to expect
+
+Code that used an earlier version of the library has to expect these:
+
+- A program reads a variable by the full name that the compile resolved: with `acme.x` declared and `x` compiled in the container `acme`, an activation that fills only `x` gets `UndefinedVariable`. An unknown pattern applies to the full name.
+- A constant or message of a near scope wins over a variable of an outer one.
+- A function runs only for values that fit its parameters, so `k(double)` with a `dyn` that holds an int is `NoMatchingOverload`. A call whose candidates disagree has the type `dyn`, which changes `Program.result_type` and what `homogeneousLiterals` reports.
+- A declared `bool` that holds another value, `null` too, is `TypeMismatch`.
+- An error or unknown of a binding that nothing reads does not count. `orValue` and `or` do not fail for an argument that they do not need.
+- `optional.ofNonZeroValue` keeps `timestamp(0)` and `optional.of(false)`.
+- Messages are equal by proto3: a field without presence that holds its default equals an absent one, so `t.User{nums: []} == t.User{}`.
+- `string(1e6)` is `'1e+06'`, and the infinities are `'+Inf'` and `'-Inf'`.
+- The time zone `Z` and a precision above 100 are errors.
+- `isURL`, `url`, `format.uri`, `isIP`, `ip`, `cidr`, `isSemver` and `semver` refuse texts that Go refuses. Wire data that protobuf refuses is refused, and a field that occurs twice is read as protobuf reads it.
+- `lastIndexOf` gives -1 when the text does not fit any more at the offset. `replace` of `''` inserts the text, and `''.split('', 1)` is `[]`. `strings.quote` writes control characters as cel-go does. `math.sign` of NaN is NaN, `uint(-0.3)` is an error, `%d` takes a double, and `json.parse` gives U+FFFD for invalid UTF-8.
+- `getScheme` is lower case, `isGlobalUnicast` is true for `240.0.0.0/4`, and `string(ip)` writes `64:ff9b::/96` without dots.
+- The reported cost is rounded down, and a growth of memory costs more, so a budget that is just enough can be too small.
+- `compileOptimized` does not run a host function with constant arguments unless its library is pure.
+- A second library under an installed name with another installer is `LibraryExists`. `Env.init` owns the constants that it gets, also when it fails.
+- A template literal that has no text is `InvalidMacro`.
+- The names that a residual adds have a leading dot.
+- `Program.call_resolution` has the tags `optional_or` and `several`, and `enum_ctor` holds a name.
 
 ## JSON
 
