@@ -106,7 +106,7 @@ var program = try env.compile("request.method == 'GET' && 'admin' in items");
 defer program.deinit();
 ```
 
-A field of `cel.message` holds a bool, an int, a uint, a double, a string, bytes, a timestamp, a duration or another message, or a list or a map of these. A list and a map field have no presence, so an empty one equals an absent one; each other field has explicit presence.
+A field of `cel.message` holds a bool, an int, a uint, a double, a string, bytes or a message, a timestamp and a duration included, or a list of these, or a map of these with bool, int, uint or string keys. A list or map field is present when it is not empty. A scalar or message field has explicit presence, so one that holds its default differs from an absent one.
 
 `Env.init` takes the value of each `cel.constant` option and frees it, also when `Env.init` fails.
 
@@ -133,10 +133,11 @@ The values of the arguments pick the function that a call runs, as in cel-go. A 
 
 - The type of a call is the one that its candidates agree on, else `dyn`.
 - A parameter of a well-known type takes what cel-go declares it as: `Struct` a map, `ListValue` a list, `Value` and `Any` every value, a wrapper its value or `null`. Without strong enums an enum parameter also takes an int.
-- Two dynamic functions cannot be told apart by values, and the first runs. An operator that a host declares is found by the exact static types.
 - An unchecked compile does the same with the types that the tree shows.
 - `or` and `orValue` of an optional evaluate their argument only when the optional is empty.
-- `cel.bind` and the slots of `cel.block` are evaluated where they are defined, but an unknown or an error counts only where the binding is read. A binding that nothing reads still costs its units.
+- `cel.bind` and the slots of `cel.block` are evaluated where they are defined, but an unknown or an error counts only where the binding is read.
+
+[Differences from cel-go](#functions-and-calls) says which functions a call can find.
 
 ### Abbreviations
 
@@ -648,7 +649,7 @@ try std.testing.expectEqual(1, try intOf(&env, "paint(dyn(7))", &activation));
 
 ```zig
 var env = try cel.Env.init(allocator, &.{
-    cel.message("t.M", &.{cel.field("d", cel.DoubleType)}),
+    cel.message("t.M", &.{ cel.field("d", cel.DoubleType), cel.field("nums", comptime cel.ListType(cel.IntType)) }),
     cel.withLibrary(cel.math),
     cel.withLibrary(cel.lists),
 });
@@ -659,6 +660,8 @@ for ([_][]const u8{
     "math.greatest(1.0, 0.0 / 0.0) == 1.0",
     "duration('2600000h') > duration('1h')",
     "t.M{d: -0.0} == t.M{d: 0.0}",
+    "t.M{nums: []} == t.M{}",
+    "t.M{d: 0.0} != t.M{}",
 }) |source| {
     var program = try env.compile(source);
     defer program.deinit();
@@ -670,6 +673,10 @@ for ([_][]const u8{
 var repeated = try env.compile("{'a': 1, 'a': 2}");
 defer repeated.deinit();
 try std.testing.expectError(error.DuplicateMapKey, repeated.evaluate(allocator, .{}, .{}));
+
+var no_fields = try env.compile("has(dyn(1).a)");
+defer no_fields.deinit();
+try std.testing.expectError(error.NoSuchField, no_fields.evaluate(allocator, .{}, .{}));
 
 var costs: [2]u64 = undefined;
 for ([_][]const u8{ "1", "cel.bind(unread, lists.range(1000), 1)" }, &costs) |source, *cost| {
@@ -735,7 +742,7 @@ program.deinit();
 
 ### Limits that differ
 
-[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). A message drops the unknown fields of the wire, so `==` does not see them, where cel-spec compares them.
+[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). A message drops the unknown fields of the wire, so `==` does not see them, where cel-spec compares them. `proto.getExt`, `proto.hasExt` and `google.protobuf.Any` fields have the limits that [Protobuf](#protobuf) names.
 
 ## Changes that a caller has to expect
 
@@ -746,6 +753,7 @@ Code that used an earlier version of the library has to expect these:
 - A function runs only for values that fit its parameters, so `k(double)` with a `dyn` that holds an int is `NoMatchingOverload`. A call whose candidates disagree has the type `dyn`, which changes `Program.result_type` and what `homogeneousLiterals` reports.
 - A declared `bool` that holds another value, `null` too, is `TypeMismatch`.
 - An error or unknown of a binding that nothing reads does not count. `orValue` and `or` do not fail for an argument that they do not need.
+- `has(x.a)` on a value without fields is `NoSuchField`.
 - `optional.ofNonZeroValue` keeps `timestamp(0)` and `optional.of(false)`.
 - Messages are equal by proto3: a field without presence that holds its default equals an absent one, so `t.User{nums: []} == t.User{}`.
 - `string(1e6)` is `'1e+06'`, and the infinities are `'+Inf'` and `'-Inf'`.
@@ -777,7 +785,7 @@ The types are `bool`, `int`, `uint`, `double`, `string`, `bytes`, `null_type`, `
 
 ## Strings and numbers as text
 
-The strings functions and the conversions follow cel-go. `string` of a double writes it as `%g` of Go, with an exponent below 1e-4 and from 1e6 on, and as `NaN`, `+Inf` or `-Inf`, so `double()` reads it back. `format` writes its own text, `Infinity` for one. `indexOf` and `lastIndexOf` with an offset beyond the end are an error, as cel-spec requires, where cel-go gives -1.
+The strings functions and the conversions follow cel-go. `string` of a double writes it as `%g` of Go, with an exponent below 1e-4 and from 1e6 on, and as `NaN`, `+Inf` or `-Inf`, so `double()` reads it back. `format` writes its own text, `Infinity` for one.
 
 The strings of an activation are not checked for UTF-8. `strings.quote`, the replacement of `regex.replace` and `json.parse` write U+FFFD for a byte that is no UTF-8, as cel-go does. Of the other functions, `size`, `charAt`, `indexOf`, `lastIndexOf` and `substring` reject such a text, and `indexOf` and `lastIndexOf` search an argument that is not UTF-8 as bytes, and `lowerAscii`, `upperAscii` and `reverse` keep its bytes, where cel-go reads each as U+FFFD.
 
@@ -793,7 +801,7 @@ Two results differ from Go. `getEscapedPath` keeps each `%XX` of the text, so th
 
 ## Semantic versions
 
-`semver` and `isSemver` read a version as cel-go does, with and without normalization. Each number of a version, and of its prerelease, fits 64 unsigned bits. `major`, `minor` and `patch` are an error above the range of an `int`.
+`semver` and `isSemver` read a version as cel-go does, with and without normalization, and `string` writes it as cel-go does, with its prerelease and build metadata. Each number of a version, and of its prerelease, fits 64 unsigned bits. `major`, `minor` and `patch` are an error above the range of an `int`.
 
 ## Protobuf
 
@@ -807,6 +815,10 @@ Descriptor-driven protobuf support:
 A message on the wire, from an `Any`, is read as protobuf reads it. The last value of a scalar field wins, a message field that occurs again is merged, and a map entry replaces the one of its key. A field with another wire type than its declaration is an unknown field. Repeated numbers are read packed or not. An enum keeps 32 bits, and a string must be UTF-8. An `Any` of a type that the `Env` does not have stays as its `type_url` and `value`, and one of a known type whose payload does not decode is an error. The seconds and nanos of a `Timestamp` or `Duration` must be in their range, as protobuf requires, where cel-go carries the nanos over.
 
 A declared message has no `oneof`, so two members of one can both be present.
+
+Messages are equal as in proto3: a field without presence that holds its default equals an absent one. A host that builds a message value by hand sets `MessageField.implicit` on such a field for this; without it, the field equals only one that holds the same value. `has` of a proto3 `double` field that holds -0.0 is true.
+
+`proto.getExt` of an extension that is declared and not set is `NoSuchField`, and `proto.hasExt` does not look at presence. The checker refuses a message value in a field of the type `google.protobuf.Any`, and a field that is declared as `dyn` takes it.
 
 ## Benchmarks
 
