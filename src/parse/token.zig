@@ -154,9 +154,9 @@ test "tagName returns correct names for all tags" {
 
 test "isReservedWord identifies all reserved words" {
     const reserved = [_][]const u8{
-        "as", "break", "const", "continue", "else", "for", "function",
-        "if", "import", "let", "loop", "package", "namespace", "return",
-        "var", "void", "while",
+        "as",  "break",  "const", "continue", "else",    "for",       "function",
+        "if",  "import", "let",   "loop",     "package", "namespace", "return",
+        "var", "void",   "while",
     };
     for (reserved) |word| {
         try std.testing.expect(isReservedWord(word));

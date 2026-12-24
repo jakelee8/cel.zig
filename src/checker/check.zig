@@ -1,4 +1,5 @@
 const std = @import("std");
+const cpu_time = @import("../util/cpu_time.zig");
 const ast = @import("../parse/ast.zig");
 const check_macro = @import("check_macro.zig");
 const check_overload = @import("check_overload.zig");
@@ -158,7 +159,7 @@ fn compileParsedMode(
     };
     // The program keeps the overlay only when a node type lives in it.
     const keeps_overlay = for (node_types) |ty| {
-        if (@intFromEnum(ty) >= overlay.parent_len) break true;
+        if (@backingInt(ty) >= overlay.parent_len) break true;
     } else false;
     if (!keeps_overlay) overlay.deinit();
     return .{
@@ -205,7 +206,7 @@ const UncheckedCompiler = struct {
 
     fn walk(self: *UncheckedCompiler, index: ast.Index) parser.Error!types.TypeRef {
         const ty = try self.walkNode(index);
-        self.checker.node_types[@intFromEnum(index)] = ty;
+        self.checker.node_types[@backingInt(index)] = ty;
         return ty;
     }
 
@@ -275,7 +276,7 @@ const UncheckedCompiler = struct {
     /// The result type of the overload that the operator rule recorded, else
     /// `otherwise`.
     fn operatorResult(self: *UncheckedCompiler, index: ast.Index, otherwise: types.TypeRef) types.TypeRef {
-        const ref = self.checker.operator_resolutions[@intFromEnum(index)] orelse return otherwise;
+        const ref = self.checker.operator_resolutions[@backingInt(index)] orelse return otherwise;
         return self.checker.env.overloadAt(ref).result;
     }
 
@@ -309,7 +310,7 @@ const UncheckedCompiler = struct {
     /// and the macro then fails when it is evaluated.
     fn walkMacro(self: *UncheckedCompiler, index: ast.Index, macro: MacroCall, range: ast.Range) parser.Error!void {
         const c = &self.checker;
-        c.resolutions[@intFromEnum(index)] = .{ .macro = macro };
+        c.resolutions[@backingInt(index)] = .{ .macro = macro };
         const args = c.ast.expr_ranges.items[range.start..][0..range.len];
         const shape = compiler_program.macroArguments(macro, args.len);
 
@@ -333,7 +334,7 @@ const UncheckedCompiler = struct {
     /// `cel.block`: each slot sees the slots before it.
     fn walkBlock(self: *UncheckedCompiler, index: ast.Index, range: ast.Range) parser.Error!void {
         const c = &self.checker;
-        c.resolutions[@intFromEnum(index)] = .{ .macro = .block };
+        c.resolutions[@backingInt(index)] = .{ .macro = .block };
         const args = c.ast.expr_ranges.items[range.start..][0..range.len];
         const slots = switch (c.ast.node(args[0]).data) {
             .list => |list| list,
@@ -357,7 +358,7 @@ const UncheckedCompiler = struct {
     fn walkCelMacro(self: *UncheckedCompiler, index: ast.Index, name: []const u8, args: ast.Range) parser.Error!?types.TypeRef {
         const c = &self.checker;
         const dyn_type = c.env.types.builtins.dyn_type;
-        const resolution = &c.resolutions[@intFromEnum(index)];
+        const resolution = &c.resolutions[@backingInt(index)];
         if (std.mem.eql(u8, name, "bind") and args.len == 3) {
             try self.walkMacro(index, .bind, args);
         } else if (std.mem.eql(u8, name, "block") and args.len == 2) {
@@ -416,7 +417,7 @@ const UncheckedCompiler = struct {
         const c = &self.checker;
         if (c.env.enum_mode != .strong or args.len != 1) return null;
         const decl = try c.env.lookupEnumScoped(c.allocator, name, absolute) orelse return null;
-        c.resolutions[@intFromEnum(index)] = .{ .enum_ctor = decl.ty };
+        c.resolutions[@backingInt(index)] = .{ .enum_ctor = decl.ty };
         return decl.ty;
     }
 
@@ -439,11 +440,11 @@ const UncheckedCompiler = struct {
         else
             try c.env.findOverloadScoped(c.allocator, name, absolute, false, params);
         if (static) |ref| {
-            c.resolutions[@intFromEnum(index)] = .{ .custom = .{ .ref = ref, .receiver_style = receiver_style } };
+            c.resolutions[@backingInt(index)] = .{ .custom = .{ .ref = ref, .receiver_style = receiver_style } };
             return c.env.overloadAt(ref).result;
         }
         const dynamic = try findDynamicFunction(c.env, c.allocator, name, absolute or receiver_style, receiver_style, params) orelse return null;
-        c.resolutions[@intFromEnum(index)] = .{ .dynamic = .{ .ref = dynamic.ref, .receiver_style = receiver_style } };
+        c.resolutions[@backingInt(index)] = .{ .dynamic = .{ .ref = dynamic.ref, .receiver_style = receiver_style } };
         return dynamic.result;
     }
 
@@ -553,7 +554,7 @@ const Checker = struct {
             .receiver_call => |call| self.checkReceiverCall(index, call),
             .message => |msg| self.checkMessage(msg),
         };
-        self.node_types[@intFromEnum(index)] = ty;
+        self.node_types[@backingInt(index)] = ty;
         return ty;
     }
 
@@ -697,19 +698,21 @@ const Checker = struct {
                 break :blk Error.InvalidBinaryOperand;
             },
             .in_set => switch (rhs_spec) {
-                .list => |elem_ty| if (lhs == elem_ty or lhs_base == (self.unwrapWrapperType(elem_ty) orelse elem_ty) or lhs_spec == .dyn or self.env.types.spec(elem_ty) == .dyn or self.env.types.spec(elem_ty) == .type_param)
+                .list => |elem_ty| if (lhs == elem_ty or lhs_base == (self.unwrapWrapperType(elem_ty) orelse elem_ty) or lhs_spec == .dyn or lhs_spec == .type_param or self.env.types.spec(elem_ty) == .dyn or self.env.types.spec(elem_ty) == .type_param)
                     self.env.types.builtins.bool_type
                 else if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
                     resolved
                 else
                     Error.InvalidBinaryOperand,
-                .map => |m| if (lhs == m.key or lhs_base == (self.unwrapWrapperType(m.key) orelse m.key) or lhs_spec == .dyn or self.env.types.spec(m.key) == .dyn or self.env.types.spec(m.key) == .type_param)
+                .map => |m| if (lhs == m.key or lhs_base == (self.unwrapWrapperType(m.key) orelse m.key) or lhs_spec == .dyn or lhs_spec == .type_param or self.env.types.spec(m.key) == .dyn or self.env.types.spec(m.key) == .type_param)
                     self.env.types.builtins.bool_type
                 else if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
                     resolved
                 else
                     Error.InvalidBinaryOperand,
                 .dyn => self.env.types.builtins.bool_type,
+                // A value is no member of itself, whatever its type.
+                .type_param => if (lhs != rhs) self.env.types.builtins.bool_type else Error.InvalidBinaryOperand,
                 else => if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
                     resolved
                 else
@@ -887,7 +890,7 @@ const Checker = struct {
         var args = InlineList(types.TypeRef, 8).init(self.allocator);
         defer args.deinit();
         try self.checkArgs(call.args, &args);
-        return try self.resolveFunction(index, joined_name, call.name.absolute, false, args.items()) orelse Error.InvalidCall;
+        return try self.resolveFunction(index, joined_name, call.name.absolute, false, args.itemsMut()) orelse Error.InvalidCall;
     }
 
     /// A call of a strong enum's name converts its argument to the enum.
@@ -900,7 +903,7 @@ const Checker = struct {
         {
             return Error.InvalidCall;
         }
-        self.resolutions[@intFromEnum(index)] = .{ .enum_ctor = enum_ty };
+        self.resolutions[@backingInt(index)] = .{ .enum_ctor = enum_ty };
         return enum_ty;
     }
 
@@ -918,22 +921,24 @@ const Checker = struct {
         name: []const u8,
         absolute: bool,
         receiver_style: bool,
-        params: []const types.TypeRef,
+        params: []types.TypeRef,
     ) Error!?types.TypeRef {
         const static = if (receiver_style)
             try self.resolveStaticOverload(name, true, params)
         else
             try self.resolveStaticOverloadScoped(name, absolute, false, params);
         if (static) |resolved| {
-            self.resolutions[@intFromEnum(index)] = .{ .custom = .{
+            self.resolutions[@backingInt(index)] = .{ .custom = .{
                 .ref = resolved.ref,
                 .receiver_style = receiver_style,
             } };
             return resolved.result;
         }
+        // A matcher reads what each type is and binds none.
+        for (params) |*param| param.* = try self.boundType(param.*);
         // A receiver function has no container scope.
         if (try findDynamicFunction(self.env, self.allocator, name, absolute or receiver_style, receiver_style, params)) |resolved| {
-            self.resolutions[@intFromEnum(index)] = .{ .dynamic = .{
+            self.resolutions[@backingInt(index)] = .{ .dynamic = .{
                 .ref = resolved.ref,
                 .receiver_style = receiver_style,
             } };
@@ -1002,7 +1007,7 @@ const Checker = struct {
                 }
                 try self.checkArgs(call.args, &args);
                 args_checked = true;
-                if (try self.resolveFunction(index, qualified.text, qualified.absolute, false, args.items()[1..])) |result| {
+                if (try self.resolveFunction(index, qualified.text, qualified.absolute, false, args.itemsMut()[1..])) |result| {
                     return result;
                 }
             }
@@ -1013,7 +1018,7 @@ const Checker = struct {
         args.itemsMut()[0] = target_ty;
 
         const field_name = self.ast.strings.get(call.name);
-        return try self.resolveFunction(index, field_name, false, true, args.items()) orelse Error.InvalidCall;
+        return try self.resolveFunction(index, field_name, false, true, args.itemsMut()) orelse Error.InvalidCall;
     }
 
     fn checkHasMacro(self: *Checker, index: ast.Index, call: ast.Call) Error!types.TypeRef {
@@ -1125,6 +1130,10 @@ const Checker = struct {
 
     fn joinTypes(self: *Checker, previous: types.TypeRef, current: types.TypeRef) Error!types.TypeRef {
         return typing.joinTypes(Error, self, previous, current);
+    }
+
+    pub fn boundType(self: *Checker, ty: types.TypeRef) Error!types.TypeRef {
+        return typing.boundType(Error, self, ty);
     }
 
     pub fn newTypeVar(self: *Checker) Error!types.TypeRef {
@@ -1700,10 +1709,10 @@ test "checker checks each node of nested has and receiver calls once" {
         const source = try repeated(trigger[0], trigger[1], trigger[2], 100);
         defer std.testing.allocator.free(source);
 
-        const start = nanoseconds();
+        const start = cpu_time.threadNanoseconds();
         var program = try compile(std.testing.allocator, &environment, source);
         defer program.deinit();
-        try std.testing.expect(nanoseconds() - start < std.time.ns_per_s);
+        try std.testing.expect(cpu_time.threadNanoseconds() - start < std.time.ns_per_s);
     }
 }
 
@@ -1827,13 +1836,6 @@ test "compile returns OutOfMemory for each failed allocation" {
     }
 }
 
-/// The CPU time of this thread, which a loaded host does not stretch.
-fn nanoseconds() u64 {
-    var ts: std.c.timespec = undefined;
-    std.debug.assert(std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts) == 0);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
-}
-
 /// The fastest of three compiles of a list of `elements` empty lists.
 fn emptyListsCompileTime(environment: *env.Env, elements: usize) !u64 {
     var source: std.ArrayListUnmanaged(u8) = .empty;
@@ -1844,9 +1846,9 @@ fn emptyListsCompileTime(environment: *env.Env, elements: usize) !u64 {
 
     var fastest: u64 = std.math.maxInt(u64);
     for (0..3) |_| {
-        const start = nanoseconds();
+        const start = cpu_time.threadNanoseconds();
         var program = try compile(std.testing.allocator, environment, source.items);
-        fastest = @min(fastest, nanoseconds() - start);
+        fastest = @min(fastest, cpu_time.threadNanoseconds() - start);
         program.deinit();
     }
     return fastest;
@@ -1978,10 +1980,10 @@ test "compile widens a type that would nest too deep to dyn" {
     try appendDeepeningChain(&source, "[1]", 190, 240);
     try source.appendSlice(std.testing.allocator, " : ");
     try appendDeepeningChain(&source, "[1u]", 190, 240);
-    const start = nanoseconds();
+    const start = cpu_time.threadNanoseconds();
     var program = try compile(std.testing.allocator, &environment, source.items);
     defer program.deinit();
-    try std.testing.expect(nanoseconds() - start < 20 * std.time.ns_per_s);
+    try std.testing.expect(cpu_time.threadNanoseconds() - start < 20 * std.time.ns_per_s);
     const name = try program.outputType(std.testing.allocator);
     defer std.testing.allocator.free(name);
     try std.testing.expect(name.len <= types.max_derived_type_depth * "list()".len);
@@ -2006,10 +2008,10 @@ test "checker joins deep types in time linear in their depth" {
     for (0..200) |_| try source.appendSlice(std.testing.allocator, "[t, u] == [] || ");
     try source.appendSlice(std.testing.allocator, "true))");
 
-    const start = nanoseconds();
+    const start = cpu_time.threadNanoseconds();
     var program = try compile(std.testing.allocator, &environment, source.items);
     defer program.deinit();
-    try std.testing.expect(nanoseconds() - start < std.time.ns_per_s);
+    try std.testing.expect(cpu_time.threadNanoseconds() - start < std.time.ns_per_s);
 }
 
 /// `pair(x)` has the type `pair(T, T)` for the type `T` of `x`.
@@ -2045,10 +2047,10 @@ test "compile widens a type that doubles at each level" {
     for (0..levels) |_| try source.append(std.testing.allocator, ')');
 
     for ([_][]const u8{ maps, source.items }) |text| {
-        const start = nanoseconds();
+        const start = cpu_time.threadNanoseconds();
         var program = try compile(std.testing.allocator, &environment, text);
         defer program.deinit();
-        try std.testing.expect(nanoseconds() - start < std.time.ns_per_s);
+        try std.testing.expect(cpu_time.threadNanoseconds() - start < std.time.ns_per_s);
         const name = try program.outputType(std.testing.allocator);
         defer std.testing.allocator.free(name);
         try std.testing.expect(name.len <= types.max_derived_type_size * "optional_type".len);

@@ -880,8 +880,8 @@ fn appendStringifiedValue(
     arg: value.Value,
 ) cel_env.EvalError!void {
     switch (arg) {
-        .int => try appendFormat(out, allocator,"{d}", .{arg.int}),
-        .uint => try appendFormat(out, allocator,"{d}", .{arg.uint}),
+        .int => try appendFormat(out, allocator, "{d}", .{arg.int}),
+        .uint => try appendFormat(out, allocator, "{d}", .{arg.uint}),
         .double => {
             if (std.math.isNan(arg.double)) {
                 try out.appendSlice(allocator, "NaN");
@@ -890,7 +890,7 @@ fn appendStringifiedValue(
             } else if (std.math.isNegativeInf(arg.double)) {
                 try out.appendSlice(allocator, "-Infinity");
             } else {
-                try appendFormat(out, allocator,"{d}", .{arg.double});
+                try appendFormat(out, allocator, "{d}", .{arg.double});
             }
         },
         .bool => try out.appendSlice(allocator, if (arg.bool) "true" else "false"),
@@ -909,7 +909,7 @@ fn appendStringifiedValue(
             defer allocator.free(text);
             try out.appendSlice(allocator, text);
         },
-        .enum_value => try appendFormat(out, allocator,"{d}", .{arg.enum_value.value}),
+        .enum_value => try appendFormat(out, allocator, "{d}", .{arg.enum_value.value}),
         .host => return value.RuntimeError.TypeMismatch,
         .null => try out.appendSlice(allocator, "null"),
         .unknown => return value.RuntimeError.TypeMismatch,
@@ -959,8 +959,8 @@ fn appendDecimalValue(
     arg: value.Value,
 ) cel_env.EvalError!void {
     switch (arg) {
-        .int => try appendFormat(out, allocator,"{d}", .{arg.int}),
-        .uint => try appendFormat(out, allocator,"{d}", .{arg.uint}),
+        .int => try appendFormat(out, allocator, "{d}", .{arg.int}),
+        .uint => try appendFormat(out, allocator, "{d}", .{arg.uint}),
         .double => {
             if (std.math.isNan(arg.double)) {
                 try out.appendSlice(allocator, "NaN");
@@ -982,8 +982,8 @@ fn appendBinaryValue(
     arg: value.Value,
 ) cel_env.EvalError!void {
     switch (arg) {
-        .int => try appendFormat(out, allocator,"{b}", .{arg.int}),
-        .uint => try appendFormat(out, allocator,"{b}", .{arg.uint}),
+        .int => try appendFormat(out, allocator, "{b}", .{arg.int}),
+        .uint => try appendFormat(out, allocator, "{b}", .{arg.uint}),
         .bool => try out.appendSlice(allocator, if (arg.bool) "1" else "0"),
         else => return value.RuntimeError.TypeMismatch,
     }
@@ -995,8 +995,8 @@ fn appendOctalValue(
     arg: value.Value,
 ) cel_env.EvalError!void {
     switch (arg) {
-        .int => try appendFormat(out, allocator,"{o}", .{arg.int}),
-        .uint => try appendFormat(out, allocator,"{o}", .{arg.uint}),
+        .int => try appendFormat(out, allocator, "{o}", .{arg.int}),
+        .uint => try appendFormat(out, allocator, "{o}", .{arg.uint}),
         else => return value.RuntimeError.TypeMismatch,
     }
 }
@@ -1009,13 +1009,13 @@ fn appendHexValue(
 ) cel_env.EvalError!void {
     switch (arg) {
         .int => if (uppercase)
-            try appendFormat(out, allocator,"{X}", .{arg.int})
+            try appendFormat(out, allocator, "{X}", .{arg.int})
         else
-            try appendFormat(out, allocator,"{x}", .{arg.int}),
+            try appendFormat(out, allocator, "{x}", .{arg.int}),
         .uint => if (uppercase)
-            try appendFormat(out, allocator,"{X}", .{arg.uint})
+            try appendFormat(out, allocator, "{X}", .{arg.uint})
         else
-            try appendFormat(out, allocator,"{x}", .{arg.uint}),
+            try appendFormat(out, allocator, "{x}", .{arg.uint}),
         .string => try appendHexBytes(allocator, out, uppercase, arg.string),
         .bytes => try appendHexBytes(allocator, out, uppercase, arg.bytes),
         else => return value.RuntimeError.TypeMismatch,

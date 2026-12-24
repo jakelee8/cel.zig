@@ -112,6 +112,17 @@ pub fn newTypeVar(comptime ErrorType: type, self: anytype) ErrorType!types.TypeR
     return self.env.types.typeParamOf(name);
 }
 
+/// What `ty` stands for. A type that nothing has fixed, such as that of the
+/// element of `[]`, is bound to `dyn`: for where the checker must know what a
+/// type is and cannot bind it by assignment.
+pub fn boundType(comptime ErrorType: type, self: anytype, ty: types.TypeRef) ErrorType!types.TypeRef {
+    const end = try self.type_mappings.resolve(self.allocator, ty);
+    if (self.env.types.spec(end) != .type_param) return end;
+    const dyn = self.env.types.builtins.dyn_type;
+    try self.type_mappings.set(self.allocator, end, dyn);
+    return dyn;
+}
+
 pub fn substituteType(comptime ErrorType: type, self: anytype, ty: types.TypeRef, type_param_to_dyn: bool) ErrorType!types.TypeRef {
     var budget: u32 = types.max_derived_type_size;
     return substituteWithin(ErrorType, self, ty, type_param_to_dyn, types.max_derived_type_depth - 1, &budget);
@@ -175,30 +186,30 @@ pub fn isEqualOrLessSpecific(self: anytype, a: types.TypeRef, b: types.TypeRef) 
     if (a_spec == .null_type) return false;
 
     return switch (a_spec) {
-            .list => |a_elem| switch (b_spec) {
-                .list => |b_elem| isEqualOrLessSpecific(self, a_elem, b_elem),
-                else => false,
-            },
-            .map => |a_map| switch (b_spec) {
-                .map => |b_map| isEqualOrLessSpecific(self, a_map.key, b_map.key) and
-                    isEqualOrLessSpecific(self, a_map.value, b_map.value),
-                else => false,
-            },
+        .list => |a_elem| switch (b_spec) {
+            .list => |b_elem| isEqualOrLessSpecific(self, a_elem, b_elem),
+            else => false,
+        },
+        .map => |a_map| switch (b_spec) {
+            .map => |b_map| isEqualOrLessSpecific(self, a_map.key, b_map.key) and
+                isEqualOrLessSpecific(self, a_map.value, b_map.value),
+            else => false,
+        },
         .abstract => |a_opaque| switch (b_spec) {
             .abstract => |b_opaque| blk: {
                 if (!std.mem.eql(u8, a_opaque.name, b_opaque.name)) break :blk false;
                 if (a_opaque.params.len != b_opaque.params.len) break :blk false;
                 for (a_opaque.params, b_opaque.params) |a_param, b_param| {
-                        if (!isEqualOrLessSpecific(self, a_param, b_param)) break :blk false;
+                    if (!isEqualOrLessSpecific(self, a_param, b_param)) break :blk false;
                 }
                 break :blk true;
             },
             else => false,
         },
-            .wrapper => |a_inner| switch (b_spec) {
-                .wrapper => |b_inner| isEqualOrLessSpecific(self, a_inner, b_inner),
-                else => isEqualOrLessSpecific(self, a_inner, b),
-            },
+        .wrapper => |a_inner| switch (b_spec) {
+            .wrapper => |b_inner| isEqualOrLessSpecific(self, a_inner, b_inner),
+            else => isEqualOrLessSpecific(self, a_inner, b),
+        },
         else => false,
     };
 }
@@ -282,13 +293,13 @@ fn isAssignableSubstituted(comptime ErrorType: type, self: anytype, resolved_exp
             .abstract => |actual_opaque| blk: {
                 if (!std.mem.eql(u8, expected_opaque.name, actual_opaque.name)) break :blk false;
                 if (expected_opaque.params.len != actual_opaque.params.len) break :blk false;
-                    for (expected_opaque.params, actual_opaque.params) |expected_param, actual_param| {
-                        if (!(try isAssignablePart(ErrorType, self, expected_param, actual_param, mark))) break :blk false;
-                    }
-                    break :blk true;
-                },
-                else => false,
+                for (expected_opaque.params, actual_opaque.params) |expected_param, actual_param| {
+                    if (!(try isAssignablePart(ErrorType, self, expected_param, actual_param, mark))) break :blk false;
+                }
+                break :blk true;
             },
+            else => false,
+        },
         .wrapper => |expected_inner| switch (actual_spec) {
             .wrapper => |actual_inner| try isAssignablePart(ErrorType, self, expected_inner, actual_inner, mark),
             else => try isAssignablePart(ErrorType, self, expected_inner, resolved_actual, mark),
@@ -432,13 +443,13 @@ test "isAssignableType" {
     const wrapped = try te.types.wrapperOf(b.int_type);
 
     const true_cases = [_]struct { expected: types.TypeRef, actual: types.TypeRef }{
-        .{ .expected = b.int_type, .actual = b.int_type },       // same type
-        .{ .expected = b.dyn_type, .actual = b.int_type },       // dyn accepts anything
-        .{ .expected = b.int_type, .actual = b.dyn_type },       // anything assignable to dyn
-        .{ .expected = list_int, .actual = list_int },            // structural list
-        .{ .expected = map_si, .actual = map_si },                // structural map
-        .{ .expected = b.dyn_type, .actual = b.null_type },      // null to nullable
-        .{ .expected = wrapped, .actual = b.int_type },          // wrapper unwraps
+        .{ .expected = b.int_type, .actual = b.int_type }, // same type
+        .{ .expected = b.dyn_type, .actual = b.int_type }, // dyn accepts anything
+        .{ .expected = b.int_type, .actual = b.dyn_type }, // anything assignable to dyn
+        .{ .expected = list_int, .actual = list_int }, // structural list
+        .{ .expected = map_si, .actual = map_si }, // structural map
+        .{ .expected = b.dyn_type, .actual = b.null_type }, // null to nullable
+        .{ .expected = wrapped, .actual = b.int_type }, // wrapper unwraps
     };
     for (true_cases) |case| {
         ctx.type_mappings.rollback(0);

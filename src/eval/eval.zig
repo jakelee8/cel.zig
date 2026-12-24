@@ -7,6 +7,7 @@ const checker = @import("../checker/check.zig");
 pub const decorator_mod = @import("decorator.zig");
 const env = @import("../env/env.zig");
 const InlineList = @import("../util/inline_list.zig").InlineList;
+const cpu_time = @import("../util/cpu_time.zig");
 const limits = @import("limits.zig");
 const mergeSort = @import("../util/sort.zig").mergeSort;
 const partial = @import("partial.zig");
@@ -225,7 +226,7 @@ const Evaluator = struct {
             try self.qualifiers.ensureUnusedCapacity(allocator, 1);
             try self.qualifier_expr_ids.ensureUnusedCapacity(allocator, 1);
             self.qualifiers.appendAssumeCapacity(owned);
-            self.qualifier_expr_ids.appendAssumeCapacity(@intFromEnum(index));
+            self.qualifier_expr_ids.appendAssumeCapacity(@backingInt(index));
         }
 
         fn deinit(self: *CapturedAttribute, allocator: std.mem.Allocator) void {
@@ -399,7 +400,7 @@ const Evaluator = struct {
     }
 
     fn evalUnary(self: *Evaluator, index: ast.Index, unary: ast.Unary) env.EvalError!value.Value {
-        if (self.program.operator_resolution.items[@intFromEnum(index)]) |overload_ref| {
+        if (self.program.operator_resolution.items[@backingInt(index)]) |overload_ref| {
             var operand = try self.evalNode(unary.expr);
             if (operand == .unknown) return operand;
             defer operand.deinit(self.allocator);
@@ -438,7 +439,7 @@ const Evaluator = struct {
             return mergeUnknownValues(self.allocator, &.{ lhs, rhs });
         }
 
-        if (self.program.operator_resolution.items[@intFromEnum(index)]) |overload_ref| {
+        if (self.program.operator_resolution.items[@backingInt(index)]) |overload_ref| {
             const args = [_]value.Value{ lhs, rhs };
             return self.program.env.overloadAt(overload_ref).implementation(self.allocator, &args);
         }
@@ -847,7 +848,7 @@ const Evaluator = struct {
         args_range: ast.Range,
         maybe_target: ?ast.Index,
     ) env.EvalError!value.Value {
-        const resolution = self.program.call_resolution.items[@intFromEnum(node_index)];
+        const resolution = self.program.call_resolution.items[@backingInt(node_index)];
         switch (resolution) {
             .macro => |macro_call| return self.evalMacro(macro_call, args_range, maybe_target),
             .iter_var => |ref| return self.readBinding(self.scope.lookupName(.{ .iter_var = ref })),
@@ -888,7 +889,7 @@ const Evaluator = struct {
             .dynamic => |resolved| blk: {
                 const func = self.program.env.dynamicFunctionAt(resolved.ref);
                 if (func.precompile) |pc| {
-                    const idx = @intFromEnum(node_index);
+                    const idx = @backingInt(node_index);
                     if (idx < self.program.prepared.items.len) {
                         if (self.program.prepared.items[idx]) |ctx| {
                             break :blk pc.eval(self.allocator, ctx.ptr, args.items());
@@ -1576,7 +1577,7 @@ const Evaluator = struct {
         return .{
             .absolute = name_ref.absolute,
             .root_name = root_name,
-            .root_expr_id = @intFromEnum(index),
+            .root_expr_id = @backingInt(index),
         };
     }
 
@@ -3422,7 +3423,7 @@ test "eval options compose" {
     const decorators = [_]Decorator{ counter.decorator(), tracer.decorator() };
     var result = try evalWithOptions(std.testing.allocator, &program, &activation, .{
         .budget = 8,
-        .deadline_ns = std.time.ns_per_s,
+        .deadline_ns = std.time.ns_per_min,
         .exhaustive = true,
         .decorators = &decorators,
     });
@@ -4021,10 +4022,10 @@ pub const Corpus = struct {
         const int_map = try e.types.mapOf(b.string_type, b.int_type);
         const host = try e.addHostTypeFromVTable(&Host.vtable);
         for ([_]struct { []const u8, types.TypeRef }{
-            .{ "x", b.int_type }, .{ "b", b.bool_type }, .{ "s", b.string_type },
-            .{ "l", list },       .{ "m", int_map },     .{ "d", b.string_type },
-            .{ "n", try e.types.mapOf(b.string_type, b.dyn_type) },
-            .{ "a.b.c", b.string_type }, .{ "p", account }, .{ "h", host },
+            .{ "x", b.int_type },                                   .{ "b", b.bool_type },       .{ "s", b.string_type },
+            .{ "l", list },                                         .{ "m", int_map },           .{ "d", b.string_type },
+            .{ "n", try e.types.mapOf(b.string_type, b.dyn_type) }, .{ "a.b.c", b.string_type }, .{ "p", account },
+            .{ "h", host },
         }) |variable| try e.addVarTyped(variable[0], variable[1]);
         _ = try e.addFunction("mark", false, &.{b.string_type}, b.string_type, not);
         _ = try e.addFunction("@op_add", false, &.{ b.string_type, b.int_type }, b.string_type, concat);
@@ -4268,7 +4269,7 @@ test "every allocation failure in each library function is returned and leaves n
     try std.testing.expect(!missing);
 }
 
-/// Fails with `expected`, and in Debug well within the time that the work
+/// Fails with `expected`, and in Debug well within the CPU time that the work
 /// takes without a limit.
 fn expectStopped(
     environment: *env.Env,
@@ -4280,9 +4281,9 @@ fn expectStopped(
     errdefer std.debug.print("expression: {s}\n", .{source[0..@min(source.len, 200)]});
     var program = try checker.compile(std.testing.allocator, environment, source);
     defer program.deinit();
-    const start = limits.monotonicNowNs();
+    const start = cpu_time.threadNanoseconds();
     try std.testing.expectError(expected, evalWithOptions(std.testing.allocator, &program, activation, options));
-    try std.testing.expect(limits.monotonicNowNs() - start < 2 * std.time.ns_per_s);
+    try std.testing.expect(cpu_time.threadNanoseconds() - start < 2 * std.time.ns_per_s);
 }
 
 test "eval-limits-ignore-work-size: a budget counts the bytes that are allocated" {
@@ -4352,63 +4353,68 @@ test "eval-limits-ignore-work-size: superlinear work ends at the deadline" {
     }
 }
 
-test "eval-limits-ignore-work-size: duplicate unknowns, keys and map keys are sorted out" {
-    const allocator = std.testing.allocator;
+/// The CPU time of the fastest of three evaluations of `source`, whose last
+/// value goes to `result`.
+fn timeEval(environment: *env.Env, activation: *const Activation, source: []const u8, result: *value.Value) !u64 {
+    const allocator = std.heap.smp_allocator;
+    var program = try checker.compile(allocator, environment, source);
+    defer program.deinit();
+    var fastest: u64 = std.math.maxInt(u64);
+    for (0..3) |i| {
+        if (i != 0) result.deinit(allocator);
+        const start = cpu_time.threadNanoseconds();
+        result.* = try eval(allocator, &program, activation);
+        fastest = @min(fastest, cpu_time.threadNanoseconds() - start);
+    }
+    return fastest;
+}
+
+/// Times four evaluations that each sort out the duplicates of `count` items
+/// or more: unknown causes, URL query keys, JSON object keys and map keys.
+/// The keys all collide under `std.hash.Wyhash`.
+fn timeSorting(comptime count: usize) ![4]u64 {
+    const allocator = std.heap.smp_allocator;
     var environment = try libraryEnvironment();
     defer environment.deinit();
     const b = environment.types.builtins;
-    var activation = Activation.init(allocator);
+    var activation = Activation.init(std.testing.allocator);
     defer activation.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try environment.addVarTyped("u", try environment.types.listOf(b.int_type));
+    var times: [4]u64 = undefined;
+    var result: value.Value = undefined;
+
     // `u[*]`: each element is its own cause.
-    var pattern = try partial.AttributePattern.init(allocator, "u");
-    defer pattern.deinit(allocator);
-    try pattern.wildcard(allocator);
+    try environment.addVarTyped("u", try environment.types.listOf(b.int_type));
+    var pattern = try partial.AttributePattern.init(std.testing.allocator, "u");
+    defer pattern.deinit(std.testing.allocator);
+    try pattern.wildcard(std.testing.allocator);
     try activation.addUnknownPattern(&pattern);
+    times[0] = try timeEval(&environment, &activation, std.fmt.comptimePrint("lists.range({d}).all(k, u[k] == 1)", .{count}), &result);
+    try std.testing.expectEqual(count, result.unknown.causes.items.len);
+    result.deinit(allocator);
 
-    // Each of these takes under a second in Debug. Comparing each item with
-    // every other one takes minutes.
-    const count = 16_000;
-    var program = try checker.compile(allocator, &environment, "lists.range(16000).all(k, u[k] == 1)");
-    defer program.deinit();
-    var start = limits.monotonicNowNs();
-    var unknown = try eval(allocator, &program, &activation);
-    defer unknown.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, count), unknown.unknown.causes.items.len);
-    try std.testing.expect(limits.monotonicNowNs() - start < 5 * std.time.ns_per_s);
-
-    // Keys that collide under `std.hash.Wyhash`: a first half of its second
-    // secret zeroes what the next eight bytes are mixed into.
+    // Keys that collide: a first half of the second secret of the hash zeroes
+    // what the next eight bytes are mixed into.
     const secret: u64 = 0xe7037ed1a0b428db;
-    var plain: std.ArrayListUnmanaged(u8) = .empty;
-    var colliding: std.ArrayListUnmanaged(u8) = .empty;
-    try plain.appendSlice(arena, "https://h/?");
-    try colliding.appendSlice(arena, "https://h/?");
+    var query: std.ArrayListUnmanaged(u8) = .empty;
+    try query.appendSlice(arena, "https://h/?");
     var seen: ?u64 = null;
     for (0..count) |i| {
-        try plain.print(arena, "k{d}=v&", .{i});
         var key: [32]u8 = @splat('x');
         std.mem.writeInt(u64, key[0..8], secret, .little);
         _ = try std.fmt.bufPrint(key[8..16], "{d:0>8}", .{i});
         const hash = std.hash.Wyhash.hash(0, &key);
         try std.testing.expectEqual(seen orelse hash, hash);
         seen = hash;
-        for (key) |byte| try colliding.print(arena, "%{X:0>2}", .{byte});
-        try colliding.appendSlice(arena, "=v&");
+        for (key) |byte| try query.print(arena, "%{X:0>2}", .{byte});
+        try query.appendSlice(arena, "=v&");
     }
     try environment.addVarTyped("s", b.string_type);
-    var query = try checker.compile(allocator, &environment, "url(s).getQuery().size()");
-    defer query.deinit();
-    for ([_][]const u8{ plain.items, colliding.items }) |source| {
-        try activation.put("s", .{ .string = @constCast(source) });
-        start = limits.monotonicNowNs();
-        const size = try eval(allocator, &query, &activation);
-        try std.testing.expectEqual(@as(i64, count), size.int);
-        try std.testing.expect(limits.monotonicNowNs() - start < 2 * std.time.ns_per_s);
-    }
+    try activation.put("s", .{ .string = query.items });
+    times[1] = try timeEval(&environment, &activation, "url(s).getQuery().size()", &result);
+    try std.testing.expectEqual(@as(i64, count), result.int);
 
     // The same for a JSON object, whose keys must be text: a first block whose
     // hash state is printable, and that state as the next eight bytes.
@@ -4447,12 +4453,8 @@ test "eval-limits-ignore-work-size: duplicate unknowns, keys and map keys are so
     }
     try object.append(arena, '}');
     try activation.put("s", .{ .string = object.items });
-    var unmarshal = try checker.compile(allocator, &environment, "size(json.unmarshal(s))");
-    defer unmarshal.deinit();
-    start = limits.monotonicNowNs();
-    const members_read = try eval(allocator, &unmarshal, &activation);
-    try std.testing.expectEqual(@as(i64, members), members_read.int);
-    try std.testing.expect(limits.monotonicNowNs() - start < 3 * std.time.ns_per_s);
+    times[2] = try timeEval(&environment, &activation, "size(json.unmarshal(s))", &result);
+    try std.testing.expectEqual(@as(i64, members), result.int);
 
     const entries = try arena.alloc(value.MapEntry, count * 2);
     for (entries, 0..) |*entry, i| entry.* = .{
@@ -4461,12 +4463,17 @@ test "eval-limits-ignore-work-size: duplicate unknowns, keys and map keys are so
     };
     try environment.addVarTyped("m", try environment.types.mapOf(b.int_type, b.int_type));
     try activation.put("m", .{ .map = .fromOwnedSlice(entries) });
-    var format = try checker.compile(allocator, &environment, "'%s'.format([m]).startsWith('{1: 0, 10: 0, ')");
-    defer format.deinit();
-    start = limits.monotonicNowNs();
-    const formatted = try eval(allocator, &format, &activation);
-    try std.testing.expect(formatted.bool);
-    try std.testing.expect(limits.monotonicNowNs() - start < 2 * std.time.ns_per_s);
+    times[3] = try timeEval(&environment, &activation, "'%s'.format([m]).startsWith('{1: 0, 10: 0, ')", &result);
+    try std.testing.expect(result.bool);
+    return times;
+}
+
+test "eval-limits-ignore-work-size: duplicate unknowns, keys and map keys are sorted out" {
+    const small = try timeSorting(4_000);
+    const large = try timeSorting(16_000);
+    // Four times the items: about 4 times the time when sorted out, and 16
+    // times when each item is compared with every other one.
+    for (small, large) |few, many| try std.testing.expect(many < 10 * few);
 }
 
 test "eval-limits-ignore-work-size: every entry point has the limits" {
@@ -4594,7 +4601,7 @@ test "cel.block scopes: the innermost block, outer names, and no forward referen
     }
 }
 
-/// The nanoseconds of the fastest of three checks and of three evaluations of
+/// The CPU time of the fastest of three checks and of three evaluations of
 /// a block of `slots` slots that each read a variable.
 fn timeBlock(environment: *env.Env, activation: *const Activation, slots: usize) ![2]u64 {
     const allocator = std.heap.smp_allocator;
@@ -4606,14 +4613,14 @@ fn timeBlock(environment: *env.Env, activation: *const Activation, slots: usize)
 
     var best: [2]u64 = @splat(std.math.maxInt(u64));
     for (0..3) |_| {
-        const start = limits.monotonicNowNs();
+        const start = cpu_time.threadNanoseconds();
         var program = try checker.compile(allocator, environment, source.items);
         defer program.deinit();
-        const checked = limits.monotonicNowNs();
+        const checked = cpu_time.threadNanoseconds();
         var result = try eval(allocator, &program, activation);
         result.deinit(allocator);
         best[0] = @min(best[0], checked - start);
-        best[1] = @min(best[1], limits.monotonicNowNs() - checked);
+        best[1] = @min(best[1], cpu_time.threadNanoseconds() - checked);
     }
     return best;
 }

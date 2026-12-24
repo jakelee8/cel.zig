@@ -94,7 +94,7 @@ pub const Program = struct {
     /// none. It may only exist for this program: read it with `typeSpec`, not
     /// with `env.types`.
     pub fn nodeType(self: *const Program, index: ast.Index) types.TypeRef {
-        return self.node_types[@intFromEnum(index)];
+        return self.node_types[@backingInt(index)];
     }
 
     pub fn typeSpec(self: *const Program, ref: types.TypeRef) types.TypeSpec {
@@ -200,7 +200,7 @@ pub const Program = struct {
                     @compileError("unsupported field type for CEL context: " ++ @typeName(T));
                 }
             },
-            .@"enum" => try activation.put(name, try self.integerValue(name, @intFromEnum(val))),
+            .@"enum" => try activation.put(name, try self.integerValue(name, @backingInt(val))),
             .optional => {
                 if (val) |v| {
                     try self.putFieldValue(activation, name, @TypeOf(v), v);
@@ -249,8 +249,8 @@ pub fn bindingRefEql(a: BindingRef, b: BindingRef) bool {
 
 test "bindingRefEql - same tag same values" {
     const cases = [_]struct { a: BindingRef, b: BindingRef, expected: bool }{
-        .{ .a = .{ .ident = @enumFromInt(1) }, .b = .{ .ident = @enumFromInt(1) }, .expected = true },
-        .{ .a = .{ .ident = @enumFromInt(1) }, .b = .{ .ident = @enumFromInt(2) }, .expected = false },
+        .{ .a = .{ .ident = @fromBackingInt(@intCast(1)) }, .b = .{ .ident = @fromBackingInt(@intCast(1)) }, .expected = true },
+        .{ .a = .{ .ident = @fromBackingInt(@intCast(1)) }, .b = .{ .ident = @fromBackingInt(@intCast(2)) }, .expected = false },
         .{ .a = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .b = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .expected = true },
         .{ .a = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .b = .{ .iter_var = .{ .depth = 1, .slot = 0 } }, .expected = false },
         .{ .a = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .b = .{ .iter_var = .{ .depth = 0, .slot = 1 } }, .expected = false },
@@ -263,7 +263,7 @@ test "bindingRefEql - same tag same values" {
 
 test "bindingRefEql - different tags always false" {
     const cases = [_]struct { a: BindingRef, b: BindingRef }{
-        .{ .a = .{ .ident = @enumFromInt(0) }, .b = .{ .iter_var = .{ .depth = 0, .slot = 0 } } },
+        .{ .a = .{ .ident = @fromBackingInt(@intCast(0)) }, .b = .{ .iter_var = .{ .depth = 0, .slot = 0 } } },
     };
 
     for (cases) |c| {
@@ -290,10 +290,10 @@ test "CallResolution variants are distinct tags" {
 test "MacroCall enum has expected members" {
     // Verify the enum can be exhaustively switched over with all expected variants.
     const expected_names = [_][]const u8{
-        "has",          "bind",           "block",               "all",
-        "exists",       "exists_one",     "opt_map",             "opt_flat_map",
-        "map",          "map_filter",     "sort_by",             "filter",
-        "transform_list", "transform_list_filter", "transform_map", "transform_map_filter",
+        "has",                 "bind",                       "block",         "all",
+        "exists",              "exists_one",                 "opt_map",       "opt_flat_map",
+        "map",                 "map_filter",                 "sort_by",       "filter",
+        "transform_list",      "transform_list_filter",      "transform_map", "transform_map_filter",
         "transform_map_entry", "transform_map_entry_filter",
     };
 

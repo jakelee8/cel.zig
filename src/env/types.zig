@@ -250,7 +250,7 @@ pub const TypeProvider = struct {
     }
 
     pub fn spec(self: *const TypeProvider, ref: TypeRef) TypeSpec {
-        const idx = @intFromEnum(ref);
+        const idx = @backingInt(ref);
         if (self.parent) |parent| {
             if (idx < self.parent_len) return parent.spec(ref);
             return self.items.items[idx - self.parent_len];
@@ -260,7 +260,7 @@ pub const TypeProvider = struct {
 
     /// Whether `ref` is a type of the provider that this one extends.
     pub fn isDeclared(self: *const TypeProvider, ref: TypeRef) bool {
-        return self.parent != null and @intFromEnum(ref) < self.parent_len;
+        return self.parent != null and @backingInt(ref) < self.parent_len;
     }
 
     pub fn dynType(self: *const TypeProvider) TypeRef {
@@ -399,7 +399,7 @@ pub const TypeProvider = struct {
     fn intern(self: *TypeProvider, candidate: TypeSpec) !TypeRef {
         const key = TypeKey.of(candidate);
         const missing = switch (self.index.find(TypeKeys{ .provider = self }, key)) {
-            .item => |existing| return @enumFromInt(existing),
+            .item => |existing| return @fromBackingInt(@intCast(existing)),
             .missing => |position| position,
         };
         if (self.parent) |parent| {
@@ -422,7 +422,7 @@ pub const TypeProvider = struct {
         errdefer _ = self.extents.pop();
         // `key` borrows the slices of `candidate`, which equal those of `owned`.
         try self.index.insert(self.allocator, key, missing, idx);
-        return @enumFromInt(idx);
+        return @fromBackingInt(@intCast(idx));
     }
 
     fn extentOfNew(self: *const TypeProvider, candidate: TypeSpec) Extent {
@@ -440,7 +440,7 @@ pub const TypeProvider = struct {
     }
 
     fn extentOf(self: *const TypeProvider, ref: TypeRef) Extent {
-        const idx = @intFromEnum(ref);
+        const idx = @backingInt(ref);
         if (self.parent) |parent| {
             if (idx < self.parent_len) return parent.extentOf(ref);
             return self.extents.items[idx - self.parent_len];
@@ -452,7 +452,7 @@ pub const TypeProvider = struct {
     /// parents.
     fn findBelow(self: *const TypeProvider, key: TypeKey, limit: u32) ?TypeRef {
         switch (self.index.find(TypeKeys{ .provider = self }, key)) {
-            .item => |idx| if (idx < limit) return @enumFromInt(idx),
+            .item => |idx| if (idx < limit) return @fromBackingInt(@intCast(idx)),
             .missing => {},
         }
         const parent = self.parent orelse return null;
@@ -463,7 +463,7 @@ pub const TypeProvider = struct {
     /// provider that `extend` made from this one.
     pub fn adopt(self: *TypeProvider, overlay: *const TypeProvider, ref: TypeRef) !TypeRef {
         std.debug.assert(overlay.parent == self);
-        if (@intFromEnum(ref) < overlay.parent_len) return ref;
+        if (@backingInt(ref) < overlay.parent_len) return ref;
         return switch (overlay.spec(ref)) {
             .list => |child| self.listOf(try self.adopt(overlay, child)),
             .map => |m| self.mapOf(try self.adopt(overlay, m.key), try self.adopt(overlay, m.value)),
@@ -702,7 +702,6 @@ pub const TypeProvider = struct {
     }
 };
 
-
 fn inferDefaultProtobufPresence(encoding: schema.FieldEncoding) schema.FieldPresence {
     return switch (encoding) {
         .singular => |value_ty| switch (value_ty) {
@@ -775,13 +774,13 @@ const TypeKey = struct {
     /// The key borrows the slices of `ty_spec`.
     fn of(ty_spec: TypeSpec) TypeKey {
         var key: TypeKey = .{ .head = undefined };
-        key.head[0] = @intFromEnum(ty_spec);
+        key.head[0] = @backingInt(ty_spec);
         switch (ty_spec) {
             .dyn, .null_type, .bool, .int, .uint, .double, .string, .bytes, .type_type => {},
-            .list, .wrapper => |child| key.append(@intFromEnum(child)),
+            .list, .wrapper => |child| key.append(@backingInt(child)),
             .map => |m| {
-                key.append(@intFromEnum(m.key));
-                key.append(@intFromEnum(m.value));
+                key.append(@backingInt(m.key));
+                key.append(@backingInt(m.value));
             },
             .abstract => |abstract_ty| {
                 key.append(@intCast(abstract_ty.params.len));
@@ -812,7 +811,7 @@ const TypeKeys = struct {
     provider: *const TypeProvider,
 
     pub fn key(self: TypeKeys, id: u32) TypeKey {
-        return TypeKey.of(self.provider.spec(@enumFromInt(id)));
+        return TypeKey.of(self.provider.spec(@fromBackingInt(@intCast(id))));
     }
 };
 
@@ -854,9 +853,9 @@ test "all builtin types exist and are distinct" {
 
     const b = arena.builtins;
     const all = [_]TypeRef{
-        b.dyn_type,    b.null_type,   b.bool_type,
-        b.int_type,    b.uint_type,   b.double_type,
-        b.string_type, b.bytes_type,  b.type_type,
+        b.dyn_type,       b.null_type,     b.bool_type,
+        b.int_type,       b.uint_type,     b.double_type,
+        b.string_type,    b.bytes_type,    b.type_type,
         b.timestamp_type, b.duration_type,
     };
     // Every pair is distinct.
@@ -1002,7 +1001,7 @@ test "type classification predicates" {
 
     // isSimpleComparable
     const comparable_yes = [_]TypeRef{
-        b.bool_type, b.int_type,       b.uint_type, b.double_type,
+        b.bool_type,   b.int_type,   b.uint_type,      b.double_type,
         b.string_type, b.bytes_type, b.timestamp_type, b.duration_type,
     };
     const comparable_no = [_]TypeRef{ b.dyn_type, b.null_type };

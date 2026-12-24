@@ -24,7 +24,7 @@ pub const StringTable = struct {
         const probe: prefix_index.Bytes = .{ .slice = text };
         const texts: Texts = .{ .items = self.items.items };
         const missing = switch (self.index.find(texts, probe)) {
-            .item => |existing| return @enumFromInt(existing),
+            .item => |existing| return @fromBackingInt(@intCast(existing)),
             .missing => |position| position,
         };
 
@@ -36,7 +36,7 @@ pub const StringTable = struct {
         errdefer _ = self.items.pop();
 
         try self.index.insert(allocator, probe, missing, next_index);
-        return @enumFromInt(next_index);
+        return @fromBackingInt(@intCast(next_index));
     }
 
     const Texts = struct {
@@ -48,7 +48,7 @@ pub const StringTable = struct {
     };
 
     pub fn get(self: *const StringTable, id: Id) []const u8 {
-        return self.items.items[@intFromEnum(id)];
+        return self.items.items[@backingInt(id)];
     }
 };
 

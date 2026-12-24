@@ -157,13 +157,11 @@ test "long logical chains compile and evaluate correctly" {
     try std.testing.expect(result.bool);
 }
 
-fn now() i96 {
-    return std.Io.Clock.awake.now(std.testing.io).nanoseconds;
-}
+const now = cel.util.cpu_time.threadNanoseconds;
 
 /// The shortest of the times that three runs of `run` return.
-fn fastest(context: anytype, comptime run: fn (@TypeOf(context)) anyerror!i96) !i96 {
-    var best: i96 = std.math.maxInt(i96);
+fn fastest(context: anytype, comptime run: fn (@TypeOf(context)) anyerror!u64) !u64 {
+    var best: u64 = std.math.maxInt(u64);
     for (0..3) |_| best = @min(best, try run(context));
     return best;
 }
@@ -194,7 +192,7 @@ fn bytesLiterals(allocator: std.mem.Allocator, count: usize, colliding: bool) ![
     return out.toOwnedSlice(allocator);
 }
 
-fn parse(source: []const u8) !i96 {
+fn parse(source: []const u8) !u64 {
     const start = now();
     var tree = try cel.parseExpr(std.testing.allocator, source);
     tree.deinit();
@@ -213,7 +211,7 @@ test "literals that collide under a hash parse as fast as random ones" {
 }
 
 /// The time to intern the map types, without that of their children.
-fn internMaps(pairs: []const [2]cel.TypeRef) !i96 {
+fn internMaps(pairs: []const [2]cel.TypeRef) !u64 {
     var types = try cel.TypeProvider.init(std.testing.allocator);
     defer types.deinit();
     // The children of each pair, in the order that gave their references.
@@ -245,7 +243,7 @@ test "map types that collide under a hash intern as fast as random ones" {
         pool[prng.random().uintLessThan(usize, pool.len)],
     };
     // Pairs whose hash, seeded with the tag of a map, ends in the same bits.
-    const tag = @intFromEnum(@as(std.meta.Tag(cel.env.types.TypeSpec), .map));
+    const tag = @backingInt(@as(std.meta.Tag(cel.env.types.TypeSpec), .map));
     var found: usize = 0;
     outer: for (pool) |key| for (pool) |value| {
         var hasher = std.hash.Wyhash.init(tag);

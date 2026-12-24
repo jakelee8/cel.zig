@@ -322,7 +322,7 @@ pub const UnknownCollector = struct {
 };
 
 fn orderQualifiers(allocator: std.mem.Allocator, a: Qualifier, b: Qualifier) limits.Error!std.math.Order {
-    const tags = std.math.order(@intFromEnum(a), @intFromEnum(b));
+    const tags = std.math.order(@backingInt(a), @backingInt(b));
     if (tags != .eq) return tags;
     return switch (a) {
         .wildcard => .eq,

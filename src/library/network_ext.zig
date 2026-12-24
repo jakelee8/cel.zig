@@ -180,7 +180,7 @@ fn evalStringCIDR(allocator: std.mem.Allocator, args: []const value.Value) cel_e
 fn evalIPFamily(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     _ = allocator;
     const ip = try extractUnaryIP(args);
-    return .{ .int = @intFromEnum(ip.family) };
+    return .{ .int = @backingInt(ip.family) };
 }
 
 fn evalIPIsUnspecified(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {

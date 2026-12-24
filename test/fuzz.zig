@@ -189,7 +189,7 @@ fn writeRandomExpr(
             const count = random.intRangeAtMost(u8, 0, 2);
             for (0..count) |i| {
                 if (i != 0) try buffer.appendSlice(allocator, ", ");
-                try appendFormat(buffer, allocator,"'k{d}': ", .{i});
+                try appendFormat(buffer, allocator, "'k{d}': ", .{i});
                 try writeRandomExpr(allocator, random, buffer, depth + 1);
             }
             try buffer.append(allocator, '}');
@@ -200,7 +200,7 @@ fn writeRandomExpr(
             const count = random.intRangeAtMost(u8, 0, 3);
             for (0..count) |i| {
                 if (i != 0) try buffer.appendSlice(allocator, ", ");
-                try appendFormat(buffer, allocator,"{d}", .{random.intRangeAtMost(i64, -3, 9)});
+                try appendFormat(buffer, allocator, "{d}", .{random.intRangeAtMost(i64, -3, 9)});
             }
             try buffer.appendSlice(allocator, "])");
         },
@@ -213,7 +213,7 @@ fn writeAtom(
     buffer: *std.ArrayListUnmanaged(u8),
 ) !void {
     switch (random.uintLessThan(u8, 5)) {
-        0 => try appendFormat(buffer, allocator,"{d}", .{random.intRangeAtMost(i64, -10, 10)}),
+        0 => try appendFormat(buffer, allocator, "{d}", .{random.intRangeAtMost(i64, -10, 10)}),
         1 => try buffer.appendSlice(allocator, if (random.boolean()) "true" else "false"),
         2 => {
             try buffer.append(allocator, '\'');
