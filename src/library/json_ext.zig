@@ -6,6 +6,7 @@ const go_number = @import("../util/go_number.zig");
 const limits = @import("../eval/limits.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
+const utf8 = @import("../util/utf8.zig");
 const compile_mod = @import("../compiler/compile.zig");
 const eval_impl = @import("../eval/eval.zig");
 const Activation = @import("../eval/activation.zig").Activation;
@@ -137,10 +138,15 @@ fn jsonParser(comptime rules: Rules) cel_env.FunctionImpl {
 /// The value of `text`, converted to `target` when there is one. Null when it
 /// does not convert, and an error when it is no JSON.
 fn parseAs(allocator: std.mem.Allocator, text: []const u8, target: ?Target, rules: Rules) !?value.Value {
-    // cel-go reads an unpaired surrogate as U+FFFD, and the scanner rejects it.
-    const paired = if (rules == .parse) try pairSurrogates(allocator, text) else null;
+    // cel-go reads an unpaired surrogate and a byte that is no UTF-8 as
+    // U+FFFD, and the scanner rejects both.
+    var valid: std.ArrayListUnmanaged(u8) = .empty;
+    defer valid.deinit(allocator);
+    if (rules == .parse and !std.unicode.utf8ValidateSlice(text)) try utf8.appendValid(&valid, allocator, text);
+    const checked = if (valid.items.len != 0) valid.items else text;
+    const paired = if (rules == .parse) try pairSurrogates(allocator, checked) else null;
     defer if (paired) |copy| allocator.free(copy);
-    const input = paired orelse text;
+    const input = paired orelse checked;
 
     var scanner = std.json.Scanner.initCompleteInput(allocator, input);
     defer scanner.deinit();

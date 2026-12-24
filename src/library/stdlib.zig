@@ -471,7 +471,10 @@ fn evalString(allocator: std.mem.Allocator, args: []const value.Value) cel_env.E
         .bool => if (args[0].bool) value.string(allocator, "true") else value.string(allocator, "false"),
         .int => .{ .string = try std.fmt.allocPrint(allocator, "{d}", .{args[0].int}) },
         .uint => .{ .string = try std.fmt.allocPrint(allocator, "{d}", .{args[0].uint}) },
-        .double => .{ .string = try std.fmt.allocPrint(allocator, "{d}", .{args[0].double}) },
+        .double => blk: {
+            var buffer: [go_number.max_float_len]u8 = undefined;
+            break :blk value.string(allocator, go_number.formatFloat(&buffer, args[0].double));
+        },
         .timestamp => .{ .string = try cel_time.formatTimestamp(allocator, args[0].timestamp) },
         .duration => .{ .string = try cel_time.formatDuration(allocator, args[0].duration) },
         .bytes => blk: {
@@ -515,9 +518,10 @@ fn evalUint(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Eva
             break :blk .{ .uint = @intCast(args[0].int) };
         },
         .double => blk: {
-            const truncated = @trunc(args[0].double);
-            if (!std.math.isFinite(truncated) or truncated < 0 or truncated >= 0x1p64) return value.RuntimeError.Overflow;
-            break :blk .{ .uint = @as(u64, @intFromFloat(truncated)) };
+            // A negative number is out of range, also one above -1.
+            const number = args[0].double;
+            if (!(number >= 0 and number < 0x1p64)) return value.RuntimeError.Overflow;
+            break :blk .{ .uint = @intFromFloat(@trunc(number)) };
         },
         .string => .{ .uint = go_number.parseInt(u64, args[0].string) catch |err| switch (err) {
             error.Overflow => return value.RuntimeError.Overflow,
@@ -1013,6 +1017,9 @@ test "stdlib string conversion" {
         .{ "string(0)", TestResult{ .string_val = "0" } },
         .{ "string(10u)", TestResult{ .string_val = "10" } },
         .{ "string(0u)", TestResult{ .string_val = "0" } },
+        // NaN and the infinities read back.
+        .{ "string(double(string(0.0/0.0)))", TestResult{ .string_val = "NaN" } },
+        .{ "string(double(string(-1.0/0.0)))", TestResult{ .string_val = "-Inf" } },
     };
     inline for (cases) |c| {
         try expectCelResult(&env, c[0], c[1]);

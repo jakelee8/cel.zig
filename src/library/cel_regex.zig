@@ -7,6 +7,7 @@
 const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const value_mod = @import("../env/value.zig");
+const utf8 = @import("../util/utf8.zig");
 const engine = @import("regex_engine.zig");
 const re2 = @import("re2/regexp.zig");
 const stdlib = @import("stdlib.zig");
@@ -321,7 +322,7 @@ fn appendReplacement(
 ) cel_env.EvalError!void {
     var rest = replacement;
     while (std.mem.indexOfScalar(u8, rest, '\\')) |at| {
-        try out.appendSlice(allocator, rest[0..at]);
+        try utf8.appendValid(out, allocator, rest[0..at]);
         if (at + 1 == rest.len) return value_mod.RuntimeError.TypeMismatch;
         switch (rest[at + 1]) {
             '\\' => try out.append(allocator, '\\'),
@@ -335,7 +336,7 @@ fn appendReplacement(
         }
         rest = rest[at + 2 ..];
     }
-    try out.appendSlice(allocator, rest);
+    try utf8.appendValid(out, allocator, rest);
 }
 
 test "regex matcher covers upstream string suite patterns" {

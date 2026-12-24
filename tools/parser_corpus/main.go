@@ -716,6 +716,60 @@ func protobufTable() {
 	t.write("protobuf", "What cel-go gives for messages on the wire.")
 }
 
+func stringsTable() {
+	t := newTable(ext.Strings(), ext.Math())
+	words := []string{"", "a", "aa", "aaa", "abcabc", "é", "éaé", "日本語", "a,b,,c", "a b", "\x00\x07\x08\x0b\x0c\n\r\t\x1b\x7f", "\"\\'", "\u0085\u2028\U0001f600"}
+	needles := []string{"", "a", "aa", "é", "bc", ",", "abcabcabc"}
+	offsets := []string{"-1", "0", "1", "2", "3", "6", "7", "100"}
+	for _, s := range words {
+		q := quote(s)
+		t.add("strings.quote(" + q + ")")
+		for _, needle := range needles {
+			n := quote(needle)
+			t.add(q + ".replace(" + n + ", '-')")
+			t.add(q + ".split(" + n + ")")
+			for _, limit := range []string{"-1", "0", "1", "2", "4"} {
+				t.add(q + ".replace(" + n + ", '-', " + limit + ")")
+				t.add(q + ".split(" + n + ", " + limit + ")")
+			}
+			t.add(q + ".indexOf(" + n + ")")
+			t.add(q + ".lastIndexOf(" + n + ")")
+			offset := pick(offsets...)
+			t.add(q + ".indexOf(" + n + ", " + offset + ")")
+			t.add(q + ".lastIndexOf(" + n + ", " + offset + ")")
+		}
+	}
+	for _, of := range []string{"", "a", "aa"} {
+		for _, needle := range []string{"", "a", "aa", "aaa"} {
+			for _, offset := range offsets {
+				t.add(quote(of) + ".indexOf(" + quote(needle) + ", " + offset + ")")
+				t.add(quote(of) + ".lastIndexOf(" + quote(needle) + ", " + offset + ")")
+			}
+		}
+	}
+	doubles := []string{"0.0", "-0.0", "1.0", "-1.5", "100000.0", "999999.0", "1000000.0", "1234567.5", "0.0001", "0.00001", "1.5e-7", "1e21", "1e300", "5e-324", "1.7976931348623157e308", "0.1", "-0.3", "-0.9999", "-1.0", "18446744073709549568.0", "18446744073709551616.0", "0.0/0.0", "1.0/0.0", "-1.0/0.0"}
+	for i := 0; i < 80; i++ {
+		f := math.Float64frombits(r.Uint64())
+		if i%2 == 0 {
+			f = float64(r.Intn(20000000)-10000000) / math.Pow(10, float64(r.Intn(10)))
+		}
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			doubles = append(doubles, literal(types.Double(f)))
+		}
+	}
+	for _, d := range doubles {
+		t.add("string(" + d + ")")
+		t.add("uint(" + d + ")")
+		t.add("math.sign(" + d + ")")
+		t.add("'%d'.format([" + d + "])")
+		t.add("'%s'.format([" + d + "])")
+	}
+	for _, clause := range []string{"%.0f", "%.6f", "%.100f", "%.101f", "%.100e", "%.101e"} {
+		t.add("'" + clause + "'.format([1.5])")
+	}
+	t.write("strings", "What cel-go gives for the functions of strings and for numbers as text.")
+}
+
 func main() {
 	tables := map[string]func(){
 		"semver":   semverTable,
@@ -723,6 +777,7 @@ func main() {
 		"url":      urlTable,
 		"zones":    zonesTable,
 		"protobuf": protobufTable,
+		"strings":  stringsTable,
 	}
 	if len(os.Args) != 2 || tables[os.Args[1]] == nil {
 		fmt.Fprintln(os.Stderr, "usage: parser_corpus NAME")

@@ -37,6 +37,26 @@ pub fn parseFloat(gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Er
     }
 }
 
+/// The longest text of `formatFloat`.
+pub const max_float_len = 32;
+
+/// A double as `%g` of Go writes it, which cel-go does and `parseFloat` reads
+/// back: the shortest digits, with an exponent below 1e-4 and from 1e6 on, and
+/// `NaN`, `+Inf` and `-Inf`.
+pub fn formatFloat(buffer: *[max_float_len]u8, number: f64) []const u8 {
+    if (std.math.isNan(number)) return "NaN";
+    if (std.math.isInf(number)) return if (number > 0) "+Inf" else "-Inf";
+    var scientific_buffer: [max_float_len]u8 = undefined;
+    const scientific = std.fmt.bufPrint(&scientific_buffer, "{e}", .{number}) catch unreachable;
+    const e = std.mem.lastIndexOfScalar(u8, scientific, 'e').?;
+    const exponent = std.fmt.parseInt(i16, scientific[e + 1 ..], 10) catch unreachable;
+    if (exponent >= -4 and exponent < 6) {
+        return std.fmt.bufPrint(buffer, "{d}", .{number}) catch unreachable;
+    }
+    const sign: u8 = if (exponent < 0) '-' else '+';
+    return std.fmt.bufPrint(buffer, "{s}e{c}{d:0>2}", .{ scientific[0..e], sign, @abs(exponent) }) catch unreachable;
+}
+
 const Float = union(enum) {
     /// `inf`, `infinity` or `nan`.
     word,
@@ -272,5 +292,26 @@ test "numbers are read as Go reads them" {
         try std.testing.expectEqual(double, got);
         try std.testing.expectEqual(int, parseInt(i64, text) catch null);
         try std.testing.expectEqual(uint, parseInt(u64, text) catch null);
+    }
+}
+
+test "a written double reads back" {
+    var random: std.Random.DefaultPrng = .init(7);
+    for (0..10_000) |i| {
+        const number: f64 = switch (i) {
+            0 => std.math.inf(f64),
+            1 => -std.math.inf(f64),
+            2 => -0.0,
+            3 => std.math.floatTrueMin(f64),
+            4 => -std.math.floatMax(f64),
+            else => @bitCast(random.random().int(u64)),
+        };
+        var buffer: [max_float_len]u8 = undefined;
+        const read = (try parseFloat(std.testing.allocator, formatFloat(&buffer, number))).?;
+        if (std.math.isNan(number)) {
+            try std.testing.expect(std.math.isNan(read));
+        } else {
+            try std.testing.expectEqual(@as(u64, @bitCast(number)), @as(u64, @bitCast(read)));
+        }
     }
 }

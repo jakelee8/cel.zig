@@ -4224,7 +4224,7 @@ const library_calls = [_][]const u8{
     "['abc'.substring(1), 'abc'.substring(1, 2), ' a '.trim(), 'abc'.reverse(), strings.quote('a\"b')]",
     "[['a', 'b'].join(), ['a', 'b'].join(', ')]",
     "'%s %d %f %e %x %X %o %b'.format([{'b': [1, 2u, 3.5, null, true, b'c', duration('1s'), timestamp(1)], 'a': 'x'}, 1, 1.5, 2.5, 'ab', b'ab', 8, 5])",
-    "'%.200f'.format([1.5])",
+    "'%.100f'.format([1.5])",
     // math
     "[math.greatest(1, 2), math.greatest([1, 2.5]), math.least(1u, 2), math.least([3, 2])]",
     "[math.ceil(1.5), math.floor(1.5), math.round(1.5), math.trunc(1.5), math.sqrt(4), math.abs(-1), math.sign(-1)]",

@@ -2,6 +2,7 @@ const std = @import("std");
 const limits = @import("../eval/limits.zig");
 const mergeSort = @import("../util/sort.zig").mergeSort;
 const search = @import("../util/search.zig");
+const utf8 = @import("../util/utf8.zig");
 const appendFormat = @import("../util/fmt.zig").appendFormat;
 const cel_env = @import("../env/env.zig");
 const cel_time = @import("cel_time.zig");
@@ -11,7 +12,7 @@ const value = @import("../env/value.zig");
 extern "c" fn snprintf(str: ?[*]u8, size: usize, format: [*:0]const u8, ...) c_int;
 
 /// Largest precision of a `%f` or `%e` clause.
-const max_format_precision = 1000;
+const max_format_precision = 100;
 
 pub const string_library = cel_env.Library{
     .name = "cel.lib.ext.strings",
@@ -260,11 +261,20 @@ fn evalIndexOfFrom(allocator: std.mem.Allocator, args: []const value.Value) cel_
 fn evalIndexOfImpl(text_val: value.Value, needle_val: value.Value, from_val: ?value.Value) cel_env.EvalError!value.Value {
     if (text_val != .string or needle_val != .string) return value.RuntimeError.TypeMismatch;
     const total = try codepointCount(text_val.string);
-    const start: usize = if (from_val) |from| blk: {
-        if (from != .int) return value.RuntimeError.TypeMismatch;
-        break :blk try normalizeCodepointIndex(from.int, total, true);
-    } else 0;
-    return .{ .int = try indexOfCodepoints(text_val.string, needle_val.string, start) };
+    const from = try offsetArgument(from_val) orelse 0;
+    // As cel-go, the empty text is found at the offset, or at the end, and
+    // another is found nowhere from the end on.
+    if (needle_val.string.len == 0) return .{ .int = @intCast(@min(from, total)) };
+    if (from >= total) return .{ .int = -1 };
+    return .{ .int = try indexOfCodepoints(text_val.string, needle_val.string, @intCast(from)) };
+}
+
+/// The offset of `indexOf` or `lastIndexOf`, which may not be negative.
+fn offsetArgument(from: ?value.Value) cel_env.EvalError!?u64 {
+    const given = from orelse return null;
+    if (given != .int) return value.RuntimeError.TypeMismatch;
+    if (given.int < 0) return value.RuntimeError.InvalidIndex;
+    return @intCast(given.int);
 }
 
 fn evalLastIndexOf(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -282,11 +292,11 @@ fn evalLastIndexOfFrom(allocator: std.mem.Allocator, args: []const value.Value) 
 fn evalLastIndexOfImpl(text_val: value.Value, needle_val: value.Value, from_val: ?value.Value) cel_env.EvalError!value.Value {
     if (text_val != .string or needle_val != .string) return value.RuntimeError.TypeMismatch;
     const total = try codepointCount(text_val.string);
-    const from_index: ?usize = if (from_val) |from| blk: {
-        if (from != .int) return value.RuntimeError.TypeMismatch;
-        break :blk try normalizeCodepointIndex(from.int, total, true);
-    } else null;
-    return .{ .int = try lastIndexOfCodepoints(text_val.string, needle_val.string, from_index) };
+    const given = try offsetArgument(from_val);
+    const from = given orelse total;
+    if (needle_val.string.len == 0) return .{ .int = @intCast(@min(from, total)) };
+    if (given != null and from >= total) return .{ .int = -1 };
+    return .{ .int = try lastIndexOfCodepoints(text_val.string, needle_val.string, @intCast(from)) };
 }
 
 fn evalLowerAscii(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -377,7 +387,7 @@ fn evalTrim(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Eva
     const text = args[0].string;
     var start: usize = 0;
     while (start < text.len) {
-        const len = utf8UnitLen(text[start..]);
+        const len = utf8.unitLen(text[start..]);
         if (!isTrimUnit(text[start..][0..len])) break;
         start += len;
     }
@@ -387,21 +397,13 @@ fn evalTrim(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Eva
         var prev = end - 1;
         while (prev > start and (text[prev] & 0b1100_0000) == 0b1000_0000) : (prev -= 1) {}
         // A shorter unit means that the last byte is invalid on its own.
-        if (utf8UnitLen(text[prev..end]) != end - prev or !isTrimUnit(text[prev..end])) break;
+        if (utf8.unitLen(text[prev..end]) != end - prev or !isTrimUnit(text[prev..end])) break;
         end = prev;
     }
     return value.string(allocator, text[start..end]);
 }
 
-/// Length of the unit that starts `text`: one valid UTF-8 sequence, or one byte
-/// of invalid input. Activation strings are not validated.
-fn utf8UnitLen(text: []const u8) usize {
-    const len = std.unicode.utf8ByteSequenceLength(text[0]) catch return 1;
-    if (len > text.len or !std.unicode.utf8ValidateSlice(text[0..len])) return 1;
-    return len;
-}
-
-/// `unit` has the length that `utf8UnitLen` gave.
+/// `unit` has the length that `utf8.unitLen` gave.
 fn isTrimUnit(unit: []const u8) bool {
     // A lone byte above 0x7f is invalid, not the code point of that number.
     if (unit.len == 1) return unit[0] < 0x80 and isTrimSpace(unit[0]);
@@ -526,7 +528,8 @@ fn evalMathSign(allocator: std.mem.Allocator, args: []const value.Value) cel_env
     return switch (args[0]) {
         .int => .{ .int = if (args[0].int > 0) 1 else if (args[0].int < 0) -1 else 0 },
         .uint => .{ .uint = if (args[0].uint == 0) 0 else 1 },
-        .double => .{ .double = if (args[0].double > 0) 1 else if (args[0].double < 0) -1 else 0 },
+        // NaN stays NaN.
+        .double => |d| .{ .double = if (d > 0) 1 else if (d < 0) -1 else if (d == 0) 0 else d },
         else => value.RuntimeError.TypeMismatch,
     };
 }
@@ -686,10 +689,22 @@ fn replaceString(
     replacement: []const u8,
     limit: ?usize,
 ) ![]u8 {
-    if (needle.len == 0) return allocator.dupe(u8, haystack);
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
     var cursor: usize = 0;
+    // As Go, an empty needle stands before each code point and at the end.
+    if (needle.len == 0) {
+        var left = limit orelse haystack.len + 1;
+        while (left != 0) : (left -= 1) {
+            try out.appendSlice(allocator, replacement);
+            if (cursor == haystack.len) break;
+            const len = utf8.unitLen(haystack[cursor..]);
+            try out.appendSlice(allocator, haystack[cursor..][0..len]);
+            cursor += len;
+        }
+        try out.appendSlice(allocator, haystack[cursor..]);
+        return out.toOwnedSlice(allocator);
+    }
     var replaced: usize = 0;
     var finder = search.Finder.init(haystack, needle);
     while (cursor < haystack.len) {
@@ -726,7 +741,8 @@ fn splitString(
 
     if (limit) |n| {
         if (n == 0) return out;
-        if (n == 1) {
+        // With an empty separator, no part is made of an empty text.
+        if (n == 1 and sep.len != 0) {
             try appendString(allocator, &out.list, text);
             return out;
         }
@@ -742,7 +758,7 @@ fn splitString(
                     return out;
                 }
             }
-            const len = utf8UnitLen(text[cursor..]);
+            const len = utf8.unitLen(text[cursor..]);
             try appendString(allocator, &out.list, text[cursor..][0..len]);
             cursor += len;
             count += 1;
@@ -781,30 +797,28 @@ fn quoteString(allocator: std.mem.Allocator, text: []const u8) cel_env.EvalError
     errdefer out.deinit(allocator);
     try out.append(allocator, '"');
 
-    var cursor: usize = 0;
-    while (cursor < text.len) {
-        const len = utf8UnitLen(text[cursor..]);
-        // An invalid byte is copied as it is.
-        const cp: u21 = if (len == 1) text[cursor] else std.unicode.utf8Decode(text[cursor..][0..len]) catch unreachable;
-        switch (cp) {
-            '\n' => try out.appendSlice(allocator, "\\n"),
-            '\r' => try out.appendSlice(allocator, "\\r"),
-            '\t' => try out.appendSlice(allocator, "\\t"),
-            0x07 => try out.appendSlice(allocator, "\\a"),
-            0x08 => try out.appendSlice(allocator, "\\b"),
-            0x0b => try out.appendSlice(allocator, "\\v"),
-            0x0c => try out.appendSlice(allocator, "\\f"),
-            '"' => try out.appendSlice(allocator, "\\\""),
-            '\\' => try out.appendSlice(allocator, "\\\\"),
+    // As cel-go: the escapes of a control character that has one, and each
+    // other code point as it is.
+    var valid: std.ArrayListUnmanaged(u8) = .empty;
+    defer valid.deinit(allocator);
+    try utf8.appendValid(&valid, allocator, text);
+    for (valid.items) |byte| {
+        const escape: []const u8 = switch (byte) {
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            0x07 => "\\a",
+            0x08 => "\\b",
+            0x0b => "\\v",
+            0x0c => "\\f",
+            '"' => "\\\"",
+            '\\' => "\\\\",
             else => {
-                if (cp >= 0x20 and cp != 0x7f) {
-                    try out.appendSlice(allocator, text[cursor .. cursor + len]);
-                } else {
-                    try appendFormat(&out, allocator, "\\x{X:0>2}", .{@as(u8, @intCast(cp))});
-                }
+                try out.append(allocator, byte);
+                continue;
             },
-        }
-        cursor += len;
+        };
+        try out.appendSlice(allocator, escape);
     }
 
     try out.append(allocator, '"');
@@ -961,17 +975,7 @@ fn appendDecimalValue(
     switch (arg) {
         .int => try appendFormat(out, allocator, "{d}", .{arg.int}),
         .uint => try appendFormat(out, allocator, "{d}", .{arg.uint}),
-        .double => {
-            if (std.math.isNan(arg.double)) {
-                try out.appendSlice(allocator, "NaN");
-            } else if (std.math.isPositiveInf(arg.double)) {
-                try out.appendSlice(allocator, "Infinity");
-            } else if (std.math.isNegativeInf(arg.double)) {
-                try out.appendSlice(allocator, "-Infinity");
-            } else {
-                return value.RuntimeError.TypeMismatch;
-            }
-        },
+        .double => try appendStringifiedValue(allocator, out, arg),
         else => return value.RuntimeError.TypeMismatch,
     }
 }
@@ -1122,7 +1126,6 @@ fn byteOffsetForCodepointIndex(text: []const u8, target: usize) cel_env.EvalErro
 }
 
 fn indexOfCodepoints(text: []const u8, needle: []const u8, start_index: usize) cel_env.EvalError!i64 {
-    if (needle.len == 0) return @intCast(start_index);
     const start_byte = try byteOffsetForCodepointIndex(text, start_index);
     if (startsInsideCodepoint(needle)) return -1;
     const at = search.find(text[start_byte..], needle) orelse return -1;
@@ -1135,12 +1138,9 @@ fn startsInsideCodepoint(needle: []const u8) bool {
     return needle[0] & 0b1100_0000 == 0b1000_0000;
 }
 
-fn lastIndexOfCodepoints(text: []const u8, needle: []const u8, from_index: ?usize) cel_env.EvalError!i64 {
-    const total = try codepointCount(text);
-    const last_allowed = from_index orelse total;
-    if (last_allowed > total) return value.RuntimeError.InvalidIndex;
-    if (needle.len == 0) return @intCast(last_allowed);
-
+/// Where the last match of `needle`, which is not empty, starts at or before
+/// the code point `last_allowed`, which is at most the length of `text`.
+fn lastIndexOfCodepoints(text: []const u8, needle: []const u8, last_allowed: usize) cel_env.EvalError!i64 {
     if (startsInsideCodepoint(needle)) return -1;
     const last_start = try byteOffsetForCodepointIndex(text, last_allowed);
     var finder = search.Finder.init(text[0..@min(text.len, last_start +| needle.len)], needle);
@@ -1758,7 +1758,7 @@ test "ext math.bitShift" {
     }
 }
 
-test "strings-invalid-utf8-oob: an invalid byte is a unit of one byte" {
+test "strings-invalid-utf8-oob: an invalid byte is a unit of one byte, and U+FFFD quoted" {
     var truncated = "a\xf0".*;
     var empty = "".*;
     var parts = try evalSplit(std.testing.allocator, &.{ .{ .string = &truncated }, .{ .string = &empty } });
@@ -1783,16 +1783,16 @@ test "strings-invalid-utf8-oob: an invalid byte is a unit of one byte" {
 
     var quoted = try evalQuote(std.testing.allocator, &.{.{ .string = &truncated }});
     defer quoted.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("\"a\xf0\"", quoted.string);
+    try std.testing.expectEqualStrings("\"a\u{fffd}\"", quoted.string);
 }
 
-test "format-precision-unbounded: a precision above 1000 is an error" {
+test "format-precision-unbounded: a precision above 100 is an error" {
     var environment = try makeStringEnv();
     defer environment.deinit();
 
-    try expectCelError(&environment, "'%.1001f'.format([1.0])");
-    try expectCelError(&environment, "'%.1001e'.format([1.0])");
-    try expectCelResult(&environment, "'%.1000f'.format([1.0]).size()", .{ .int = 1002 });
+    try expectCelError(&environment, "'%.101f'.format([1.0])");
+    try expectCelError(&environment, "'%.101e'.format([1.0])");
+    try expectCelResult(&environment, "'%.100f'.format([1.0]).size()", .{ .int = 102 });
 }
 
 test "allocation-failure-double-free: string splits own each part once" {
@@ -1811,3 +1811,43 @@ test "allocation-failure-double-free: string splits own each part once" {
 }
 
 const callAndFree = @import("../util/alloc_check.zig").callAndFree;
+
+test "strings and numbers as text are as cel-go gives them" {
+    const both: cel_env.Library = .{ .name = "test.strings", .install = installBoth };
+    try @import("../util/eval_check.zig").expectAllTrue(both, &go_strings.trues);
+    try @import("../util/eval_check.zig").expectAllFail(both, &go_strings.errors);
+}
+
+fn installBoth(environment: *cel_env.Env) !void {
+    try environment.addLibrary(string_library);
+    try environment.addLibrary(math_library);
+}
+
+const go_strings = @import("go_strings.zig");
+
+test "a byte that is no UTF-8 is U+FFFD in a quoted string, a replacement and parsed JSON" {
+    var environment = try cel_env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    try environment.addLibrary(string_library);
+    try environment.addLibrary(@import("cel_regex.zig").regex_library);
+    try environment.addLibrary(@import("json_ext.zig").json_library);
+    _ = try environment.addVarTyped("s", environment.types.builtins.string_type);
+    var activation = Activation.init(std.testing.allocator);
+    defer activation.deinit();
+    try activation.putString("s", "\xff");
+
+    for ([_][]const u8{
+        "strings.quote(s) == '\"\\ufffd\"'",
+        "regex.replace('a', 'a', s) == '\\ufffd'",
+        "json.parse('\"' + s + '\"') == optional.of('\\ufffd')",
+        "json.parseStrict('\"' + s + '\"') == optional.none()",
+        "('a' + s).replace('', '-') == '-a-' + s + '-'",
+    }) |expr| {
+        errdefer std.debug.print("expression: {s}\n", .{expr});
+        var program = try compile_mod.compile(std.testing.allocator, &environment, expr);
+        defer program.deinit();
+        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expect(result.bool);
+    }
+}
