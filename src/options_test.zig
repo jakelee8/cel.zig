@@ -1,9 +1,13 @@
-//! The environment options: abbreviations and validators.
+//! The environment options: abbreviations, validators, parse limits, optional
+//! types and host macros.
 
 const std = @import("std");
 const cel = @import("cel.zig");
+const repeated = @import("parse/test_source.zig").repeated;
 
 const gpa = std.testing.allocator;
+const Template = cel.Template;
+const CallSite = cel.parse.macro.CallSite;
 const validate = cel.checker.validate;
 
 fn expectInt(expected: i64, environment: *cel.Env, source: []const u8, activation: *const cel.Activation) !void {
@@ -279,4 +283,457 @@ test "homogeneous literals, the cases of cel-go" {
         try std.testing.expectEqualStrings(case.message, result.err.message);
         try std.testing.expectEqual(case.column, result.err.column);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Parse limits
+// ---------------------------------------------------------------------------
+
+fn expectLimit(limits: cel.ParseLimits, expected: ?anyerror, source: []const u8) !void {
+    if (cel.parse.parseWithOptions(gpa, source, .{ .limits = limits })) |parsed| {
+        var tree = parsed;
+        tree.deinit();
+        try std.testing.expectEqual(expected, null);
+    } else |err| try std.testing.expectEqual(expected, @as(?anyerror, err));
+}
+
+test "each parse limit at its bound and one beyond" {
+    try expectLimit(.{ .source_bytes = 5 }, null, "1 + 1");
+    try expectLimit(.{ .source_bytes = 4 }, error.ExpressionTooLarge, "1 + 1");
+    try expectLimit(.{ .nodes = 3 }, null, "1 + 1");
+    try expectLimit(.{ .nodes = 2 }, error.ExpressionTooLarge, "1 + 1");
+    try expectLimit(.{ .nesting_depth = 3 }, null, "((1))");
+    try expectLimit(.{ .nesting_depth = 3 }, error.ExpressionNestingExceeded, "(((1)))");
+    try expectLimit(.{ .nesting_depth = 2 }, error.ExpressionNestingExceeded, "!!1");
+    const two_additions = 2 * cel.parse.parser.stackWeight(.arithmetic);
+    try expectLimit(.{ .stack_bytes = two_additions }, null, "1 + 1 + 1");
+    try expectLimit(.{ .stack_bytes = two_additions - 1 }, error.ExpressionNestingExceeded, "1 + 1 + 1");
+
+    // The defaults, and limits above them.
+    const parens = try repeated("(", "1", ")", 250);
+    defer gpa.free(parens);
+    try expectLimit(.{}, error.ExpressionNestingExceeded, parens);
+    try expectLimit(.{ .nesting_depth = 251 }, null, parens);
+    const chain = try repeated("1 + ", "1", "", 700);
+    defer gpa.free(chain);
+    try expectLimit(.{}, error.ExpressionNestingExceeded, chain);
+    try expectLimit(.{ .stack_bytes = 8 * 1024 * 1024 }, null, chain);
+}
+
+test "parse limits hold for a compile from source and pass to a child" {
+    var parent = try cel.Env.init(gpa, &.{cel.parseLimits(.{ .nodes = 3 })});
+    defer parent.deinit();
+    var child = try parent.extend(gpa);
+    defer child.deinit();
+
+    try expectCompileError(error.ExpressionTooLarge, &parent, "1 + 2 + 3");
+    try expectCompileError(error.ExpressionTooLarge, &child, "1 + 2 + 3");
+    try std.testing.expectError(error.ExpressionTooLarge, cel.compileUnchecked(gpa, &child, "1 + 2 + 3"));
+    // A finished tree was parsed under its own limits.
+    const tree = try cel.parseExpr(gpa, "1 + 2 + 3");
+    var program = try cel.compileParsed(gpa, &child, tree);
+    program.deinit();
+
+    child.setParseLimits(.{});
+    var wide = try cel.compile(gpa, &child, "1 + 2 + 3");
+    wide.deinit();
+    try expectCompileError(error.ExpressionTooLarge, &parent, "1 + 2 + 3");
+}
+
+// ---------------------------------------------------------------------------
+// Optional types off
+// ---------------------------------------------------------------------------
+
+test "without optional types their syntax is an error" {
+    var environment = try cel.Env.init(gpa, &.{
+        cel.variable("x", cel.DynType),
+        cel.message("M", &.{ cel.field("f", cel.IntType), cel.field("g", cel.IntType) }),
+    });
+    defer environment.deinit();
+    const sources = [_][]const u8{
+        "x.?a",
+        "x[?0]",
+        "{?'a': x}",
+        "{'a': 1, ?'b': x}",
+        "[?x]",
+        "[1, ?x]",
+        "M{?f: x}",
+        "M{f: 1, ?g: x}",
+    };
+    for (sources) |source| {
+        var program = try cel.compile(gpa, &environment, source);
+        program.deinit();
+    }
+    environment.setOptionalTypes(false);
+    for (sources) |source| try expectCompileError(error.UnexpectedToken, &environment, source);
+    var program = try cel.compile(gpa, &environment, "x ? [x] : [1]");
+    program.deinit();
+}
+
+test "without optional types no function that holds one is found" {
+    const gone = [_][]const u8{
+        "optional.of(1)",
+        "optional.none()",
+        "optional.ofNonZeroValue(1)",
+        "o.value()",
+        "o.hasValue()",
+        "o.orValue(1)",
+        "o.or(o)",
+        "o.optMap(o, o)",
+        "o.optFlatMap(o, o)",
+        "[1].first()",
+        "[1].last()",
+        "format.named('date')",
+    };
+    const stays = [_][]const u8{
+        "[1].size()",
+        "json.marshal([1])",
+        "'%d'.format([1])",
+        "[2, 1].sort()",
+        "'a'.upperAscii()",
+        "math.abs(-1)",
+    };
+    var parent = try cel.Env.init(gpa, &.{
+        cel.variable("o", comptime cel.OptionalType(cel.IntType)),
+        cel.withLibrary(cel.lists),
+        cel.withLibrary(cel.json),
+        cel.withLibrary(cel.strings),
+        cel.withLibrary(cel.math),
+        cel.withLibrary(cel.format),
+        cel.withLibrary(cel.sets),
+        cel.withLibrary(cel.maps),
+        cel.withLibrary(cel.hash),
+        cel.withLibrary(cel.network),
+        cel.withLibrary(cel.semver),
+        cel.withLibrary(cel.urls),
+        cel.withLibrary(cel.jsonpatch),
+        cel.withLibrary(cel.comprehensions),
+        cel.withLibrary(cel.protos),
+        cel.withLibrary(cel.regex),
+    });
+    defer parent.deinit();
+    // A child of a parent that has no standard library yet adds its own.
+    try cel.prepareEnvironment(&parent);
+    var child = try parent.extend(gpa);
+    defer child.deinit();
+
+    child.setOptionalTypes(false);
+    for (gone) |source| {
+        var program = cel.compile(gpa, &parent, source) catch |err| blk: {
+            // The macros bind a name, which these two do not give them.
+            try std.testing.expect(std.mem.indexOf(u8, source, "opt") != null and err == error.InvalidMacro);
+            break :blk null;
+        };
+        if (program) |*found| found.deinit();
+        // Without the function, `optional` is no declared name.
+        const missing = if (std.mem.startsWith(u8, source, "optional.") or std.mem.startsWith(u8, source, "format.")) error.UndefinedIdentifier else error.InvalidCall;
+        try expectCompileError(missing, &child, source);
+    }
+    for (stays) |source| {
+        var program = try cel.compile(gpa, &child, source);
+        program.deinit();
+    }
+
+    // Set in the parent, a child has it too, also for a library that it adds.
+    parent.setOptionalTypes(false);
+    var second = try parent.extend(gpa);
+    defer second.deinit();
+    try second.addLibrary(cel.regex);
+    try expectCompileError(error.UndefinedIdentifier, &second, "optional.of(1)");
+    try expectCompileError(error.InvalidCall, &second, "[1].first()");
+    var unchecked = try cel.compileUnchecked(gpa, &second, "optional.of(1)");
+    defer unchecked.deinit();
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try std.testing.expectError(error.UndefinedVariable, cel.evaluate(gpa, &unchecked, &activation, .{}));
+}
+
+// ---------------------------------------------------------------------------
+// Host macros
+// ---------------------------------------------------------------------------
+
+const arg0: Template = .{ .arg = 0 };
+const arg1: Template = .{ .arg = 1 };
+const target: Template = .target;
+const literal_one: Template = .{ .int = 1 };
+const zero: Template = .{ .int = 0 };
+const fresh0: Template = .{ .fresh = 0 };
+const doubled: Template = .{ .binary = .{ .op = .add, .left = &arg0, .right = &arg0 } };
+const two: Template = .{ .binary = .{ .op = .add, .left = &literal_one, .right = &literal_one } };
+const positive: Template = .{ .binary = .{ .op = .greater, .left = &fresh0, .right = &zero } };
+const all_positive: Template = .{ .receiver_call = .{ .target = &target, .name = "all", .args = &.{ &fresh0, &positive } } };
+const above: Template = .{ .binary = .{ .op = .greater, .left = &fresh0, .right = &arg0 } };
+const all_above: Template = .{ .receiver_call = .{ .target = &target, .name = "all", .args = &.{ &fresh0, &above } } };
+
+fn gives(comptime template: *const Template) @FieldType(cel.Macro, "expand") {
+    return struct {
+        fn expand(_: ?*anyopaque, _: std.mem.Allocator, _: CallSite) std.mem.Allocator.Error!?*const Template {
+            return template;
+        }
+    }.expand;
+}
+
+const twice: cel.Macro = .{ .name = "twice", .args = 1, .expand = gives(&doubled) };
+
+fn expectUnparsed(expected: []const u8, program: *const cel.Program) !void {
+    const text = try cel.unparseProgram(gpa, program);
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "a macro that uses its argument twice makes a tree" {
+    var environment = try cel.Env.init(gpa, &.{
+        cel.variable("l", comptime cel.ListType(cel.IntType)),
+        cel.macro(twice),
+        cel.macro(.{ .name = "two", .args = 0, .expand = gives(&two) }),
+    });
+    defer environment.deinit();
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+
+    var program = try cel.compile(gpa, &environment, "twice([1, 2].map(x, x)[1])");
+    defer program.deinit();
+    try expectUnparsed("[1, 2].map(x, x)[1] + [1, 2].map(x, x)[1]", &program);
+    // Every node has one parent: the tree has each node once.
+    var seen = try std.DynamicBitSetUnmanaged.initEmpty(gpa, program.ast.nodes.items.len);
+    defer seen.deinit(gpa);
+    try markTree(&program.ast, program.ast.root.?, &seen);
+    try std.testing.expectEqual(program.ast.nodes.items.len, seen.count());
+    var result = try cel.evaluate(gpa, &program, &activation, .{});
+    defer result.deinit(gpa);
+    try std.testing.expectEqual(4, result.int);
+
+    // One template node in two places is made twice.
+    var sum = try cel.compile(gpa, &environment, "two()");
+    defer sum.deinit();
+    try std.testing.expectEqual(3, sum.ast.nodes.items.len);
+    try expectUnparsed("1 + 1", &sum);
+}
+
+fn markTree(tree: *const cel.parse.ast.Ast, index: cel.parse.ast.Index, seen: *std.DynamicBitSetUnmanaged) !void {
+    try std.testing.expect(!seen.isSet(@backingInt(index)));
+    seen.set(@backingInt(index));
+    var children = tree.children(index);
+    while (children.next()) |child| try markTree(tree, child, seen);
+}
+
+test "what a macro makes counts against its limit" {
+    var environment = try cel.Env.init(gpa, &.{cel.macro(twice)});
+    defer environment.deinit();
+    // The addition and the copy of the argument.
+    environment.setParseLimits(.{ .macro_nodes = 2 });
+    var program = try cel.compile(gpa, &environment, "twice(1)");
+    program.deinit();
+    environment.setParseLimits(.{ .macro_nodes = 1 });
+    try expectCompileError(error.ExpressionTooLarge, &environment, "twice(1)");
+
+    environment.setParseLimits(.{});
+    const nested = try repeated("twice(", "1", ")", 40);
+    defer gpa.free(nested);
+    try expectCompileError(error.ExpressionTooLarge, &environment, nested);
+}
+
+test "a fresh name meets no name of the source" {
+    var environment = try cel.Env.init(gpa, &.{
+        cel.variable("l", comptime cel.ListType(cel.IntType)),
+        cel.variable("_m0", cel.IntType),
+        cel.macro(.{ .name = "allPositive", .receiver = true, .args = 0, .expand = gives(&all_positive) }),
+        cel.macro(.{ .name = "allAbove", .receiver = true, .args = 1, .expand = gives(&all_above) }),
+    });
+    defer environment.deinit();
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    var list: cel.Value = .{ .list = .empty };
+    defer list.deinit(gpa);
+    try list.list.append(gpa, .{ .int = 3 });
+    try activation.put("l", list);
+    try activation.put("_m0", .{ .int = 2 });
+
+    var program = try cel.compile(gpa, &environment, "l.allAbove(_m0)");
+    defer program.deinit();
+    try expectUnparsed("l.all(__m0, __m0 > _m0)", &program);
+    var result = try cel.evaluate(gpa, &program, &activation, .{});
+    defer result.deinit(gpa);
+    try std.testing.expect(result.bool);
+    var again = try cel.compile(gpa, &environment, "l.all(__m0, __m0 > _m0)");
+    again.deinit();
+
+    // 100 KB of underscores before an `m`, in a string.
+    const source = try repeated("_", "m", "", 100_000);
+    defer gpa.free(source);
+    const guarded = try std.mem.concat(gpa, u8, &.{ "l.allPositive() && '", source, "' != ''" });
+    defer gpa.free(guarded);
+    var long = try cel.compile(gpa, &environment, guarded);
+    defer long.deinit();
+    const text = try cel.unparseProgram(gpa, &long);
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "l.all(_"));
+    try std.testing.expectEqual(100_001, std.mem.indexOfScalar(u8, text, 'm').? - "l.all(".len);
+    try std.testing.expect(std.mem.startsWith(u8, text["l.all(".len + 100_001 ..], "m0, "));
+    var reparsed = try cel.compile(gpa, &environment, text);
+    reparsed.deinit();
+}
+
+test "an argument that a macro drops is not part of the program" {
+    var environment = try cel.Env.init(gpa, &.{
+        cel.macro(.{ .name = "first", .args = 2, .expand = gives(&arg0) }),
+        cel.validators(&.{ validate.timeLiteralValidator, validate.nodeLimit(1) }),
+    });
+    defer environment.deinit();
+    var program = try cel.compile(gpa, &environment, "first(1, duration('bogus'))");
+    program.deinit();
+    try expectCompileError(error.ValidationFailed, &environment, "duration('bogus')");
+}
+
+fn notMine(_: ?*anyopaque, _: std.mem.Allocator, _: CallSite) std.mem.Allocator.Error!?*const Template {
+    return null;
+}
+
+/// `pick(..)` with any number of arguments: the last one, when it is a literal.
+fn lastLiteral(context: ?*anyopaque, arena: std.mem.Allocator, call: CallSite) std.mem.Allocator.Error!?*const Template {
+    const calls: *u32 = @ptrCast(@alignCast(context.?));
+    calls.* += 1;
+    if (call.args.len == 0 or call.arg(call.args.len - 1).data != .literal_int) return null;
+    const template = try arena.create(Template);
+    template.* = .{ .arg = @intCast(call.args.len - 1) };
+    return template;
+}
+
+fn pickFunction(_: std.mem.Allocator, args: []const cel.Value) cel.env.EvalError!cel.Value {
+    return .{ .int = -args[0].int };
+}
+
+test "which macro takes a call" {
+    var calls: u32 = 0;
+    var parent = try cel.Env.init(gpa, &.{
+        cel.macro(.{ .name = "pick", .args = null, .context = &calls, .expand = lastLiteral }),
+        cel.macro(.{ .name = "pick", .args = 1, .expand = notMine }),
+        cel.variable("x", cel.IntType),
+    });
+    defer parent.deinit();
+    const int_type = parent.types.builtins.int_type;
+    _ = try parent.addFunction("pick", false, &.{int_type}, int_type, pickFunction);
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try activation.put("x", .{ .int = 5 });
+
+    // The exact count comes before any count, and null leaves the call.
+    try expectInt(-7, &parent, "pick(7)", &activation);
+    try std.testing.expectEqual(0, calls);
+    try expectInt(9, &parent, "pick(x, 9)", &activation);
+    try std.testing.expectEqual(1, calls);
+    // A leading dot names a function.
+    try expectCompileError(error.InvalidCall, &parent, ".pick(x, 9)");
+
+    // The child's macro comes first, whatever its count.
+    var child = try parent.extend(gpa);
+    defer child.deinit();
+    try child.addMacro(.{ .name = "pick", .args = null, .expand = gives(&two) });
+    try expectInt(2, &child, "pick(7)", &activation);
+    try expectInt(-7, &parent, "pick(7)", &activation);
+    try std.testing.expectError(error.MacroExists, child.addMacro(.{ .name = "pick", .args = null, .expand = notMine }));
+    try child.addMacro(.{ .name = "pick", .args = 1, .expand = notMine });
+    try child.addMacro(.{ .name = "pick", .receiver = true, .args = 1, .expand = notMine });
+
+    const standard = [_][]const u8{
+        "has",    "all",        "exists",        "exists_one",   "existsOne",         "filter", "map", "sortBy",
+        "optMap", "optFlatMap", "transformList", "transformMap", "transformMapEntry",
+    };
+    for (standard) |name| {
+        try std.testing.expectError(error.MacroExists, child.addMacro(.{ .name = name, .args = 7, .expand = notMine }));
+    }
+}
+
+test "what a template can and cannot say" {
+    const missing: Template = .{ .arg = 3 };
+    const again: Template = .{ .call = .{ .name = "again", .args = &.{&arg0} } };
+    const root_name: Template = .{ .ident = ".x" };
+    const deep = comptime blk: {
+        var chain: Template = .{ .boolean = true };
+        for (0..300) |_| {
+            const inner = chain;
+            chain = .{ .unary = .{ .op = .logical_not, .expr = &inner } };
+        }
+        break :blk chain;
+    };
+    const items: Template = .{ .list = &.{ &.{ .string = "a" }, &.{ .bytes = "b" }, &.null_value, &.{ .uint = 2 }, &.{ .double = 1.5 } } };
+    const table: Template = .{ .map = &.{.{ .key = &literal_one, .value = &items }} };
+    const pick: Template = .{ .index = .{ .target = &table, .index = &literal_one } };
+    const choose: Template = .{ .conditional = .{ .condition = &arg0, .then = &pick, .otherwise = &pick } };
+    const field: Template = .{ .select = .{ .target = &arg0, .field = "a" } };
+
+    var environment = try cel.Env.init(gpa, &.{
+        cel.container("ns"),
+        cel.variable("x", cel.IntType),
+        cel.variable("ns.x", cel.IntType),
+        cel.macro(.{ .name = "missing", .args = 1, .expand = gives(&missing) }),
+        cel.macro(.{ .name = "noTarget", .args = 0, .expand = gives(&target) }),
+        cel.macro(.{ .name = "again", .args = 1, .expand = gives(&again) }),
+        cel.macro(.{ .name = "rootX", .args = 0, .expand = gives(&root_name) }),
+        cel.macro(.{ .name = "deep", .args = 0, .expand = gives(&deep) }),
+        cel.macro(.{ .name = "choose", .args = 1, .expand = gives(&choose) }),
+        cel.macro(.{ .name = "field", .args = 1, .expand = gives(&field) }),
+        cel.macro(.{ .name = "bind", .receiver = true, .args = 3, .expand = gives(&literal_one) }),
+    });
+    defer environment.deinit();
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try activation.put("x", .{ .int = 1 });
+    try activation.put("ns.x", .{ .int = 2 });
+
+    try expectCompileError(error.InvalidMacro, &environment, "missing(1)");
+    try expectCompileError(error.InvalidMacro, &environment, "noTarget()");
+    try expectCompileError(error.ExpressionNestingExceeded, &environment, "deep()");
+    // A call of a template is not expanded again.
+    try expectCompileError(error.InvalidCall, &environment, "again(1)");
+    try expectInt(1, &environment, "rootX()", &activation);
+    var chosen = try cel.compile(gpa, &environment, "choose(true)");
+    defer chosen.deinit();
+    try expectUnparsed("true ? {1: [\"a\", b\"b\", null, 2u, 1.5]}[1] : {1: [\"a\", b\"b\", null, 2u, 1.5]}[1]", &chosen);
+    var selected = try cel.compile(gpa, &environment, "field({'a': 1})");
+    defer selected.deinit();
+    try expectUnparsed("{\"a\": 1}.a", &selected);
+    // `cel.bind` is the language's.
+    try expectInt(4, &environment, "cel.bind(v, 4, v)", &activation);
+    try expectInt(1, &environment, "x.bind(1, 2, 3)", &activation);
+}
+
+// ---------------------------------------------------------------------------
+// Allocation failures
+// ---------------------------------------------------------------------------
+
+const copies: Template = .{ .list = &.{ &arg0, &arg0, &fresh0 } };
+const bound: Template = .{ .receiver_call = .{ .target = &.{ .ident = "cel" }, .name = "bind", .args = &.{ &fresh0, &arg1, &copies } } };
+
+fn exerciseOptions(allocator: std.mem.Allocator) !void {
+    var environment = try cel.Env.init(allocator, &.{
+        cel.container("ns.sub"),
+        cel.abbreviation("acme.thing"),
+        cel.validators(&.{ validate.homogeneousLiterals, validate.nodeLimit(100), validate.comprehensionDepth(1), validate.timeLiteralValidator }),
+        cel.parseLimits(.{ .nodes = 100 }),
+        cel.optionalTypes(false),
+        cel.macro(.{ .name = "copies", .args = 2, .expand = gives(&bound) }),
+        cel.macro(.{ .name = "pick", .args = null, .expand = notMine }),
+        cel.variable("acme.thing", cel.IntType),
+    });
+    defer environment.deinit();
+    var child = try environment.extend(allocator);
+    defer child.deinit();
+    try child.addAbbreviation("acme.other");
+    try child.addMacro(.{ .name = "local", .args = 0, .expand = gives(&two) });
+    try child.addValidators(&.{fails});
+
+    const source = "copies([{thing: [1, 2]}, [thing].size()], local())";
+    var outcome = try cel.compileWithIssues(allocator, &environment, "copies([thing, 1], 2)");
+    outcome.deinit();
+    var rejected = try cel.compileWithIssues(allocator, &child,
+        \\[1, 'a'] + [duration('x')] + [[1].all(a, [1].all(b, true))]
+    );
+    rejected.deinit();
+    var unchecked = try cel.compileUnchecked(allocator, &child, source);
+    unchecked.deinit();
+}
+
+test "allocation failures in the options and in an expansion" {
+    try std.testing.checkAllAllocationFailures(gpa, exerciseOptions, .{});
 }

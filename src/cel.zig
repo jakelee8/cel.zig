@@ -22,6 +22,9 @@ pub const Options = @import("options.zig").Options;
 pub const Env = env.Env;
 pub const EnvOption = env.EnvOption;
 pub const Library = env.Library;
+pub const Macro = parse.Macro;
+pub const Template = parse.Template;
+pub const ParseLimits = parse.Limits;
 pub const CompileIssues = compiler.compile.CompileIssues;
 pub const TypeProvider = env.TypeProvider;
 pub const Activation = eval.Activation;
@@ -87,6 +90,19 @@ pub fn abbreviation(qualified: []const u8) EnvOption {
 /// Validators that every checked compile runs on its program.
 pub fn validators(list: []const checker.validate.Validator) EnvOption {
     return .{ .validators = list };
+}
+
+pub fn parseLimits(limits: ParseLimits) EnvOption {
+    return .{ .parse_limits = limits };
+}
+
+/// Whether the environment has the syntax and functions of optional types.
+pub fn optionalTypes(enabled: bool) EnvOption {
+    return .{ .optional_types = enabled };
+}
+
+pub fn macro(declared: Macro) EnvOption {
+    return .{ .macro = declared };
 }
 
 // ---------------------------------------------------------------------------

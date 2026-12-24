@@ -62,7 +62,7 @@ pub fn compile(
     environment: *env.Env,
     source: []const u8,
 ) Error!Program {
-    const tree = try parser.parse(allocator, source);
+    const tree = try parser.parseWithOptions(allocator, source, environment.parserOptions());
     return compileParsed(allocator, environment, tree);
 }
 
@@ -71,7 +71,7 @@ pub fn compileWithIssues(
     environment: *env.Env,
     source: []const u8,
 ) Error!CompileIssues {
-    const tree = try parser.parse(allocator, source);
+    const tree = try parser.parseWithOptions(allocator, source, environment.parserOptions());
     return validated(allocator, environment, tree);
 }
 
@@ -80,7 +80,7 @@ pub fn compileUnchecked(
     environment: *env.Env,
     source: []const u8,
 ) parser.Error!Program {
-    const tree = try parser.parse(allocator, source);
+    const tree = try parser.parseWithOptions(allocator, source, environment.parserOptions());
     return compileParsedMode(.unchecked, allocator, environment, tree);
 }
 
@@ -540,8 +540,10 @@ const UncheckedCompiler = struct {
         }
         if (args == 2) {
             if (eql(u8, name, "filter")) return .filter;
-            if (eql(u8, name, "optMap")) return .opt_map;
-            if (eql(u8, name, "optFlatMap")) return .opt_flat_map;
+            if (environment.optional_types) {
+                if (eql(u8, name, "optMap")) return .opt_map;
+                if (eql(u8, name, "optFlatMap")) return .opt_flat_map;
+            }
             if (eql(u8, name, "sortBy") and environment.hasLibrary("cel.lib.ext.lists")) return .sort_by;
         }
         if ((args == 3 or args == 4) and environment.hasLibrary("cel.lib.ext.comprev2")) {

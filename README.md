@@ -50,6 +50,7 @@ Beyond the CEL standard library:
 | **encoders** | base64 encode/decode |
 | **protos** | message construction, field presence, well-known types, proto2 extensions |
 | **comprehensions** | two-variable transform macros (transformList, transformMap, transformMapEntry) |
+| **optional types** (standard, [on by default](#optional-types)) | optional.of, optional.none, optional.ofNonZeroValue, hasValue, value, or, orValue, optMap, optFlatMap, `.?`, `[?`, `?` elements |
 
 ## Quick Start
 
@@ -142,6 +143,59 @@ A checked compile runs the validators of the parent environments and then its ow
 | `nodeLimit(n)`, `nodeLimitValidator` | more than `n` or 10,000 nodes |
 | `comprehensionDepth(n)`, `comprehensionDepthValidator` | macros nested more than `n` or 4 deep |
 | `regexValidator`, `timeLiteralValidator` | a pattern, duration or timestamp literal that does not parse |
+
+### Parse limits
+
+```zig
+var env = try cel.Env.init(allocator, &.{
+    cel.parseLimits(.{ .source_bytes = 4096, .nodes = 1000 }),
+});
+```
+
+| Field | Default | Above it |
+|-------|--------:|----------|
+| `source_bytes` | none | `ExpressionTooLarge` |
+| `nodes` | none | `ExpressionTooLarge` |
+| `macro_nodes`, the nodes that host macros make | 100,000 | `ExpressionTooLarge` |
+| `nesting_depth` | 250 | `ExpressionNestingExceeded` |
+| `stack_bytes`, see [Sizes](#sizes) | 6 MiB | `ExpressionNestingExceeded` |
+
+Raise `nesting_depth` or `stack_bytes` only when the threads that compile and evaluate have the stack. The limits hold for a compile from source: `cel.parseExpr` and `compileParsed` do not see them. `cel.parse.parseWithOptions` parses under limits without an environment.
+
+### Optional types
+
+```zig
+var env = try cel.Env.init(allocator, &.{cel.optionalTypes(false)});
+```
+
+Without them `.?`, `[?`, `{?` and `?` before a list item, map entry or message field are syntax errors, and no function whose parameters or result hold an optional type is found, in the standard library or any other. `optMap` and `optFlatMap` are then unknown functions.
+
+### Macros
+
+A macro replaces a call with another expression while the source is parsed. It returns a `cel.Template`, or null to leave the call as it is.
+
+```zig
+fn allPositive(_: ?*anyopaque, _: std.mem.Allocator, _: cel.parse.macro.CallSite) std.mem.Allocator.Error!?*const cel.Template {
+    // target.all(v, v > 0)
+    return &.{ .receiver_call = .{
+        .target = &.target,
+        .name = "all",
+        .args = &.{
+            &.{ .fresh = 0 },
+            &.{ .binary = .{ .op = .greater, .left = &.{ .fresh = 0 }, .right = &.{ .int = 0 } } },
+        },
+    } };
+}
+
+var env = try cel.Env.init(allocator, &.{
+    cel.macro(.{ .name = "allPositive", .receiver = true, .args = 0, .expand = allPositive }),
+});
+```
+
+- `.arg = i` and `.target` take the parsed expression, and copy it on each further use. A call in a template is not expanded again: write a loop or a binding as the receiver call of `all`, `map`, `cel.bind` and the like.
+- `.fresh = k` is a name that no name of the source can meet.
+- `.args = null` takes any count. The nearest environment's macro wins, and within one environment an exact count before any count. `error.MacroExists` rejects a second one for the same name, style and count, and the name of a macro of the language. Calls on `cel` are never given to a host macro.
+- Unparsed text holds the expansion, which can nest deeper than its source and then needs a higher `nesting_depth` to compile.
 
 ### Evaluation
 
@@ -270,8 +324,10 @@ A `wasm32-freestanding` build has no clock and no deadline. The budget, the cost
 
 | What | Limit | Above it |
 |------|-------|----------|
-| Nesting of an expression | 250 levels | `ExpressionNestingExceeded` |
-| Height of an expression tree | 6 MiB of Debug stack: about 680 terms of an arithmetic or comparison chain, or 250 chained macros. `&&` and `||` chains have no such limit | `ExpressionNestingExceeded` |
+| Nesting of an expression | 250 levels ([`nesting_depth`](#parse-limits)) | `ExpressionNestingExceeded` |
+| Height of an expression tree | 6 MiB of Debug stack ([`stack_bytes`](#parse-limits)): about 680 terms of an arithmetic or comparison chain, or 250 chained macros. `&&` and `||` chains have no such limit | `ExpressionNestingExceeded` |
+| Source bytes and nodes of an expression | none ([parse limits](#parse-limits)) | `ExpressionTooLarge` |
+| Nodes that host macros make | 100,000 | `ExpressionTooLarge` |
 | A type that the checker derives | 256 levels or 1024 types | it is `dyn` |
 | Nesting of a value that an evaluation reads | 256 lists, maps, messages and optionals | `Overflow` |
 | `json.marshal` and `json.unmarshal` | 250 levels | error |

@@ -1,6 +1,7 @@
 const std = @import("std");
 const ast = @import("ast.zig");
 const lexer = @import("lexer.zig");
+const macro_mod = @import("macro.zig");
 const span = @import("span.zig");
 const token = @import("token.zig");
 const strings = @import("string_table.zig");
@@ -18,24 +19,49 @@ pub const Error = std.mem.Allocator.Error ||
         ExpectedIdentifier,
         ReservedIdentifier,
         ExpressionNestingExceeded,
+        ExpressionTooLarge,
+        /// A template of a host macro names an argument or a receiver that
+        /// the call does not have.
+        InvalidMacro,
     };
 
-pub fn parse(allocator: std.mem.Allocator, source: []const u8) Error!ast.Ast {
-    var p = try Parser.init(allocator, source);
-    errdefer p.deinit();
+/// What one expression may cost to parse and to use.
+pub const Limits = struct {
+    source_bytes: usize = std.math.maxInt(usize),
+    nodes: u32 = std.math.maxInt(u32),
+    nesting_depth: u32 = max_nesting_depth,
+    /// The largest stack weight, see `stackWeight`.
+    stack_bytes: u32 = max_stack_weight,
+    /// The nodes that all host macros of one expression may make.
+    macro_nodes: u32 = 100_000,
+};
 
-    // A node takes at least one token of its own, so one weight per token is
-    // enough. A short expression needs no allocation for them.
-    var small_weights: [128]u32 = undefined;
-    const tokens = p.tokens.items.len;
-    p.weights = if (tokens <= small_weights.len) &small_weights else try allocator.alloc(u32, tokens);
-    defer if (tokens > small_weights.len) allocator.free(p.weights);
+pub const Options = struct {
+    limits: Limits = .{},
+    /// Whether `.?`, `[?`, `{?` and `?` before a list item, map entry or
+    /// message field are syntax.
+    optional_types: bool = true,
+    /// The first that takes a call expands it.
+    macros: []const macro_mod.Macro = &.{},
+};
+
+pub fn parse(allocator: std.mem.Allocator, source: []const u8) Error!ast.Ast {
+    return parseWithOptions(allocator, source, .{});
+}
+
+pub fn parseWithOptions(allocator: std.mem.Allocator, source: []const u8, options: Options) Error!ast.Ast {
+    if (source.len > options.limits.source_bytes) return Error.ExpressionTooLarge;
+    var p = try Parser.init(allocator, source, options);
+    defer p.deinit();
+
+    // A node of the source takes at least one token of its own, so only a
+    // macro makes this grow. A short expression needs no allocation.
+    try p.weights.ensureTotalCapacity(p.tokens.items.len);
 
     const root = try p.parseExpr();
     _ = try p.expectTag(.eof);
     p.ast.root = root;
 
-    p.tokens.deinit(allocator);
     return p.releaseAst();
 }
 
@@ -128,23 +154,38 @@ pub fn stackWeight(kind: StackKind) u32 {
 /// tree, so that its height and weight grow with the logarithm of its length.
 const max_left_deep_operands = 64;
 
+/// One expansion of a host macro.
+const Expansion = struct {
+    target: ?ast.Index,
+    args: []const ast.Index,
+    /// Which of the arguments, and then the receiver, the tree holds already.
+    used: []bool,
+    where: span.Span,
+};
+
 const Parser = struct {
     allocator: std.mem.Allocator,
     source: []const u8,
+    options: Options,
     tokens: std.ArrayListUnmanaged(token.Token),
     index: usize = 0,
     depth: u32 = 0,
     ast: ast.Ast,
     /// The stack weight of each node: the weight of its kind plus the largest
-    /// weight of a child. `parse` owns the memory.
-    weights: []u32 = &.{},
+    /// weight of a child.
+    weights: InlineList(u32, 128),
+    macro_nodes: u32 = 0,
+    /// The name of each `fresh` number that an expansion used.
+    fresh_names: std.AutoHashMapUnmanaged(u32, strings.StringTable.Id) = .empty,
 
-    fn init(allocator: std.mem.Allocator, source: []const u8) !Parser {
+    fn init(allocator: std.mem.Allocator, source: []const u8, options: Options) !Parser {
         var result = Parser{
             .allocator = allocator,
             .source = source,
+            .options = options,
             .tokens = .empty,
             .ast = ast.Ast.init(allocator),
+            .weights = .init(allocator),
         };
         errdefer result.ast.deinit();
 
@@ -154,6 +195,8 @@ const Parser = struct {
 
     fn deinit(self: *Parser) void {
         self.tokens.deinit(self.allocator);
+        self.weights.deinit();
+        self.fresh_names.deinit(self.allocator);
         self.ast.deinit();
     }
 
@@ -161,10 +204,10 @@ const Parser = struct {
     /// functions that recurse over it.
     fn addNode(self: *Parser, node: ast.Node) Error!ast.Index {
         const weight = stackWeight(self.stackKind(node.data)) + self.childWeight(node.data);
-        if (weight > max_stack_weight) return Error.ExpressionNestingExceeded;
-        const index = try self.ast.addNode(node);
-        self.weights[@backingInt(index)] = weight;
-        return index;
+        if (weight > self.options.limits.stack_bytes) return Error.ExpressionNestingExceeded;
+        if (self.ast.nodes.items.len >= self.options.limits.nodes) return Error.ExpressionTooLarge;
+        try self.weights.append(weight);
+        return self.ast.addNode(node);
     }
 
     fn childWeight(self: *const Parser, data: ast.Data) u32 {
@@ -192,7 +235,7 @@ const Parser = struct {
     }
 
     fn weightOf(self: *const Parser, index: ast.Index) u32 {
-        return self.weights[@backingInt(index)];
+        return self.weights.items()[@backingInt(index)];
     }
 
     fn maxWeight(self: *const Parser, range: ast.Range) u32 {
@@ -259,10 +302,7 @@ const Parser = struct {
         }
         // `cel.bind`, `cel.block`, `cel.index` and `cel.iterVar` are written
         // as receiver calls.
-        const target = self.ast.node(call.target).data;
-        if (target == .ident and target.ident.segments.len == 1 and
-            std.mem.eql(u8, self.ast.strings.get(self.ast.name_segments.items[target.ident.segments.start]), "cel"))
-        {
+        if (self.isCelNamespace(call.target)) {
             if (args == 3 and std.mem.eql(u8, name, "bind")) return .bind;
             if (args == 2 and std.mem.eql(u8, name, "block")) return .block;
         }
@@ -305,9 +345,21 @@ const Parser = struct {
         return self.advance();
     }
 
-    fn parseExpr(self: *Parser) Error!ast.Index {
-        if (self.depth >= max_nesting_depth) return Error.ExpressionNestingExceeded;
+    /// Goes one level deeper, which the caller leaves with `depth -= 1`.
+    fn descend(self: *Parser) Error!void {
+        if (self.depth >= self.options.limits.nesting_depth) return Error.ExpressionNestingExceeded;
         self.depth += 1;
+    }
+
+    /// Takes the `?` of an optional selection, element or field.
+    fn matchOptionalMarker(self: *Parser) Error!bool {
+        if (!self.matchTag(.question)) return false;
+        if (!self.options.optional_types) return Error.UnexpectedToken;
+        return true;
+    }
+
+    fn parseExpr(self: *Parser) Error!ast.Index {
+        try self.descend();
         defer self.depth -= 1;
         return self.parseConditional();
     }
@@ -438,8 +490,7 @@ const Parser = struct {
 
     fn parseUnary(self: *Parser) Error!ast.Index {
         if (self.matchTag(.bang)) {
-            if (self.depth >= max_nesting_depth) return Error.ExpressionNestingExceeded;
-            self.depth += 1;
+            try self.descend();
             defer self.depth -= 1;
             const expr = try self.parseUnary();
             const op_tok = self.previous();
@@ -452,8 +503,7 @@ const Parser = struct {
             });
         }
         if (self.matchTag(.minus)) {
-            if (self.depth >= max_nesting_depth) return Error.ExpressionNestingExceeded;
-            self.depth += 1;
+            try self.descend();
             defer self.depth -= 1;
             const op_tok = self.previous();
             const tok = self.current();
@@ -483,14 +533,15 @@ const Parser = struct {
             switch (self.current().tag) {
                 .dot => {
                     _ = self.advance();
-                    const optional = self.matchTag(.question);
+                    const optional = try self.matchOptionalMarker();
                     const field = try self.expectIdentifier(true);
                     if (self.matchTag(.l_paren)) {
                         if (optional) return Error.UnexpectedToken;
                         const args = try self.parseArgumentList();
                         const end_tok = self.previous();
-                        expr = try self.addNode(.{
-                            .where = mergeSpans(self.ast.node(expr).where, end_tok.where),
+                        const where = mergeSpans(self.ast.node(expr).where, end_tok.where);
+                        expr = try self.expandMacro(field, expr, args, where) orelse try self.addNode(.{
+                            .where = where,
                             .data = .{ .receiver_call = .{
                                 .target = expr,
                                 .name = field,
@@ -511,7 +562,7 @@ const Parser = struct {
                 },
                 .l_bracket => {
                     _ = self.advance();
-                    const optional = self.matchTag(.question);
+                    const optional = try self.matchOptionalMarker();
                     const index_expr = try self.parseExpr();
                     const end_tok = try self.expectTag(.r_bracket);
                     expr = try self.addNode(.{
@@ -620,8 +671,13 @@ const Parser = struct {
         if (self.matchTag(.l_paren)) {
             const args = try self.parseArgumentList();
             const end_tok = self.previous();
+            const where = mergeSpans(start_tok.where, end_tok.where);
+            // A name with a leading dot names a function of the environment.
+            if (!absolute) {
+                if (try self.expandMacro(name_id, null, args, where)) |expanded| return expanded;
+            }
             return self.addNode(.{
-                .where = mergeSpans(start_tok.where, end_tok.where),
+                .where = where,
                 .data = .{ .call = .{
                     .name = name_ref,
                     .args = args,
@@ -658,7 +714,7 @@ const Parser = struct {
 
         if (!self.matchTag(.r_bracket)) {
             while (true) {
-                const optional = self.matchTag(.question);
+                const optional = try self.matchOptionalMarker();
                 try items.append(self.allocator, .{
                     .optional = optional,
                     .value = try self.parseExpr(),
@@ -684,7 +740,7 @@ const Parser = struct {
 
         if (!self.matchTag(.r_brace)) {
             while (true) {
-                const optional = self.matchTag(.question);
+                const optional = try self.matchOptionalMarker();
                 const key = try self.parseExpr();
                 _ = try self.expectTag(.colon);
                 const value = try self.parseExpr();
@@ -730,7 +786,7 @@ const Parser = struct {
 
         if (!self.matchTag(.r_brace)) {
             while (true) {
-                const optional = self.matchTag(.question);
+                const optional = try self.matchOptionalMarker();
                 const field_name = try self.expectIdentifier(true);
                 _ = try self.expectTag(.colon);
                 const field_value = try self.parseExpr();
@@ -754,6 +810,251 @@ const Parser = struct {
                 .fields = range,
             } },
         });
+    }
+
+    /// What the call of `name` becomes when a host macro takes it.
+    fn expandMacro(
+        self: *Parser,
+        name: strings.StringTable.Id,
+        target: ?ast.Index,
+        args: ast.Range,
+        where: span.Span,
+    ) Error!?ast.Index {
+        if (self.options.macros.len == 0) return null;
+        // `cel.bind` and its relatives are the language's.
+        if (target) |receiver| {
+            if (self.isCelNamespace(receiver)) return null;
+        }
+        const text = self.ast.strings.get(name);
+        const macro = for (self.options.macros) |macro| {
+            if (macro.takes(text, target != null, args.len)) break macro;
+        } else return null;
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        // Making a node moves `expr_ranges`, so the arguments are copied.
+        const parsed = try scratch.dupe(ast.Index, self.ast.expr_ranges.items[args.start..][0..args.len]);
+        const template = try macro.expand(macro.context, scratch, .{
+            .tree = &self.ast,
+            .target = target,
+            .args = parsed,
+        }) orelse return null;
+
+        var expansion: Expansion = .{
+            .target = target,
+            .args = parsed,
+            .used = try scratch.alloc(bool, parsed.len + 1),
+            .where = where,
+        };
+        @memset(expansion.used, false);
+        return try self.build(scratch, &expansion, template);
+    }
+
+    /// Makes the nodes of `template`, whose nesting counts as nesting at the
+    /// place of the call.
+    fn build(
+        self: *Parser,
+        scratch: std.mem.Allocator,
+        expansion: *Expansion,
+        template: *const macro_mod.Template,
+    ) Error!ast.Index {
+        switch (template.*) {
+            .arg => |i| {
+                if (i >= expansion.args.len) return Error.InvalidMacro;
+                return self.takeParsed(scratch, expansion, i, expansion.args[i]);
+            },
+            .target => return self.takeParsed(scratch, expansion, expansion.args.len, expansion.target orelse return Error.InvalidMacro),
+            else => {},
+        }
+        try self.descend();
+        defer self.depth -= 1;
+
+        const data: ast.Data = switch (template.*) {
+            .arg, .target => unreachable,
+            .int => |v| .{ .literal_int = v },
+            .uint => |v| .{ .literal_uint = v },
+            .double => |v| .{ .literal_double = v },
+            .string => |text| .{ .literal_string = try self.intern(text) },
+            .bytes => |text| .{ .literal_bytes = try self.intern(text) },
+            .boolean => |v| .{ .literal_bool = v },
+            .null_value => .literal_null,
+            .ident => |name| .{ .ident = try self.templateName(name) },
+            .fresh => |number| .{ .ident = try self.ast.appendName(false, &.{try self.freshName(number)}) },
+            .unary => |unary| .{ .unary = .{ .op = unary.op, .expr = try self.build(scratch, expansion, unary.expr) } },
+            .binary => |binary| .{ .binary = .{
+                .op = binary.op,
+                .left = try self.build(scratch, expansion, binary.left),
+                .right = try self.build(scratch, expansion, binary.right),
+            } },
+            .conditional => |c| .{ .conditional = .{
+                .condition = try self.build(scratch, expansion, c.condition),
+                .then_expr = try self.build(scratch, expansion, c.then),
+                .else_expr = try self.build(scratch, expansion, c.otherwise),
+            } },
+            .list => |templates| blk: {
+                const items = try scratch.alloc(ast.ListItem, templates.len);
+                for (items, templates) |*item, t| item.* = .{ .optional = false, .value = try self.build(scratch, expansion, t) };
+                break :blk .{ .list = try self.ast.appendListItems(items) };
+            },
+            .map => |templates| blk: {
+                const entries = try scratch.alloc(ast.MapEntry, templates.len);
+                for (entries, templates) |*entry, t| entry.* = .{
+                    .optional = false,
+                    .key = try self.build(scratch, expansion, t.key),
+                    .value = try self.build(scratch, expansion, t.value),
+                };
+                break :blk .{ .map = try self.ast.appendMapEntries(entries) };
+            },
+            .select => |select| .{ .select = .{
+                .target = try self.build(scratch, expansion, select.target),
+                .field = try self.intern(select.field),
+                .optional = false,
+            } },
+            .index => |access| .{ .index = .{
+                .target = try self.build(scratch, expansion, access.target),
+                .index = try self.build(scratch, expansion, access.index),
+                .optional = false,
+            } },
+            .call => |call| .{ .call = .{
+                .name = try self.templateName(call.name),
+                .args = try self.buildArgs(scratch, expansion, call.args),
+            } },
+            .receiver_call => |call| .{ .receiver_call = .{
+                .target = try self.build(scratch, expansion, call.target),
+                .name = try self.intern(call.name),
+                .args = try self.buildArgs(scratch, expansion, call.args),
+            } },
+        };
+        return self.addMacroNode(.{ .where = expansion.where, .data = data });
+    }
+
+    fn buildArgs(
+        self: *Parser,
+        scratch: std.mem.Allocator,
+        expansion: *Expansion,
+        templates: []const *const macro_mod.Template,
+    ) Error!ast.Range {
+        const args = try scratch.alloc(ast.Index, templates.len);
+        for (args, templates) |*arg, template| arg.* = try self.build(scratch, expansion, template);
+        return self.ast.appendExprRange(args);
+    }
+
+    /// The parsed node on its first use, a copy of it on each later one.
+    fn takeParsed(
+        self: *Parser,
+        scratch: std.mem.Allocator,
+        expansion: *Expansion,
+        slot: usize,
+        parsed: ast.Index,
+    ) Error!ast.Index {
+        if (expansion.used[slot]) return self.copy(scratch, parsed);
+        expansion.used[slot] = true;
+        return parsed;
+    }
+
+    /// A copy of the tree at `index`, so that no node has two parents. Names
+    /// and strings, which no one changes, are shared.
+    fn copy(self: *Parser, scratch: std.mem.Allocator, index: ast.Index) Error!ast.Index {
+        const node = self.ast.node(index);
+        var data = node.data;
+        switch (data) {
+            .ident, .literal_int, .literal_uint, .literal_double, .literal_string, .literal_bytes, .literal_bool, .literal_null => {},
+            .unary => |*unary| unary.expr = try self.copy(scratch, unary.expr),
+            .binary => |*binary| {
+                binary.left = try self.copy(scratch, binary.left);
+                binary.right = try self.copy(scratch, binary.right);
+            },
+            .conditional => |*c| {
+                c.condition = try self.copy(scratch, c.condition);
+                c.then_expr = try self.copy(scratch, c.then_expr);
+                c.else_expr = try self.copy(scratch, c.else_expr);
+            },
+            .list => |*range| {
+                const items = try scratch.dupe(ast.ListItem, self.ast.list_items.items[range.start..][0..range.len]);
+                for (items) |*item| item.value = try self.copy(scratch, item.value);
+                range.* = try self.ast.appendListItems(items);
+            },
+            .map => |*range| {
+                const entries = try scratch.dupe(ast.MapEntry, self.ast.map_entries.items[range.start..][0..range.len]);
+                for (entries) |*entry| {
+                    entry.key = try self.copy(scratch, entry.key);
+                    entry.value = try self.copy(scratch, entry.value);
+                }
+                range.* = try self.ast.appendMapEntries(entries);
+            },
+            .message => |*msg| {
+                const fields = try scratch.dupe(ast.FieldInit, self.ast.field_inits.items[msg.fields.start..][0..msg.fields.len]);
+                for (fields) |*field| field.value = try self.copy(scratch, field.value);
+                msg.fields = try self.ast.appendFieldInits(fields);
+            },
+            .call => |*call| call.args = try self.copyArgs(scratch, call.args),
+            .receiver_call => |*call| {
+                call.target = try self.copy(scratch, call.target);
+                call.args = try self.copyArgs(scratch, call.args);
+            },
+            .select => |*select| select.target = try self.copy(scratch, select.target),
+            .index => |*access| {
+                access.target = try self.copy(scratch, access.target);
+                access.index = try self.copy(scratch, access.index);
+            },
+        }
+        return self.addMacroNode(.{ .where = node.where, .data = data });
+    }
+
+    fn copyArgs(self: *Parser, scratch: std.mem.Allocator, range: ast.Range) Error!ast.Range {
+        const args = try scratch.dupe(ast.Index, self.ast.expr_ranges.items[range.start..][0..range.len]);
+        for (args) |*arg| arg.* = try self.copy(scratch, arg.*);
+        return self.ast.appendExprRange(args);
+    }
+
+    fn addMacroNode(self: *Parser, node: ast.Node) Error!ast.Index {
+        if (self.macro_nodes >= self.options.limits.macro_nodes) return Error.ExpressionTooLarge;
+        self.macro_nodes += 1;
+        return self.addNode(node);
+    }
+
+    fn intern(self: *Parser, text: []const u8) Error!strings.StringTable.Id {
+        return self.ast.strings.intern(self.allocator, text);
+    }
+
+    fn templateName(self: *Parser, name: []const u8) Error!ast.NameRef {
+        const absolute = std.mem.startsWith(u8, name, ".");
+        return self.ast.appendName(absolute, &.{try self.intern(name[@intFromBool(absolute)..])});
+    }
+
+    /// Underscores, `m` and the number. It has one underscore more than the
+    /// longest run of them before an `m` in the source, so no name of the
+    /// source can be it.
+    fn freshName(self: *Parser, number: u32) Error!strings.StringTable.Id {
+        const entry = try self.fresh_names.getOrPut(self.allocator, number);
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = self.fresh_names.remove(number);
+
+        var longest: usize = 0;
+        var run: usize = 0;
+        for (self.source) |byte| {
+            if (byte == '_') {
+                run += 1;
+                continue;
+            }
+            if (byte == 'm') longest = @max(longest, run);
+            run = 0;
+        }
+        var digits: [11]u8 = undefined;
+        const suffix = std.fmt.bufPrint(&digits, "m{d}", .{number}) catch unreachable;
+        const name = try self.allocator.alloc(u8, longest + 1 + suffix.len);
+        defer self.allocator.free(name);
+        @memset(name[0 .. longest + 1], '_');
+        @memcpy(name[longest + 1 ..], suffix);
+        entry.value_ptr.* = try self.intern(name);
+        return entry.value_ptr.*;
+    }
+
+    fn isCelNamespace(self: *const Parser, index: ast.Index) bool {
+        const data = self.ast.node(index).data;
+        return data == .ident and data.ident.segments.len == 1 and
+            std.mem.eql(u8, self.ast.strings.get(self.ast.name_segments.items[data.ident.segments.start]), "cel");
     }
 
     fn beginsMessageLiteral(self: *const Parser) bool {

@@ -29,6 +29,7 @@ pub fn resolveStaticOverloadIn(comptime ErrorType: type, self: anytype, scope: *
         if (overload.receiver_style != receiver_style) continue;
         if (!std.mem.eql(u8, overload.name, name)) continue;
         if (overload.params.len != params.len) continue;
+        if (!self.env.admits(overload.params, overload.result)) continue;
 
         var instantiations = InlineList(@TypeOf(self.*).TypeMapping, 8).init(self.allocator);
         defer instantiations.deinit();

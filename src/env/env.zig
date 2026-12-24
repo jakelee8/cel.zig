@@ -1,6 +1,8 @@
 const std = @import("std");
 const ast = @import("../parse/ast.zig");
 const checker = @import("../checker/check.zig");
+const macro_mod = @import("../parse/macro.zig");
+const parser = @import("../parse/parser.zig");
 const validate = @import("../checker/validate.zig");
 const schema = @import("schema.zig");
 const types = @import("types.zig");
@@ -134,6 +136,9 @@ pub const EnvOption = union(enum) {
     /// A qualified name whose last segment then stands for it.
     abbreviation: []const u8,
     validators: []const validate.Validator,
+    parse_limits: parser.Limits,
+    optional_types: bool,
+    macro: macro_mod.Macro,
 };
 
 /// The prefixes to try for a name, most qualified first. The empty one stands
@@ -197,6 +202,12 @@ pub const Env = struct {
     abbreviations: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Run by a checked compile after those of the parents.
     validators: std.ArrayListUnmanaged(validate.Validator) = .empty,
+    parse_limits: parser.Limits = .{},
+    optional_types: bool = true,
+    /// The first that takes a call expands it: this environment's own, the
+    /// first `own_macros`, and then those of its parent.
+    macros: std.ArrayListUnmanaged(macro_mod.Macro) = .empty,
+    own_macros: usize = 0,
 
     pub fn initDefault(allocator: std.mem.Allocator) !Env {
         return init(allocator, &.{});
@@ -243,6 +254,9 @@ pub const Env = struct {
                 .custom_types => {},
                 .abbreviation => |qualified| try environment.addAbbreviation(qualified),
                 .validators => |validators| try environment.addValidators(validators),
+                .parse_limits => |limits| environment.setParseLimits(limits),
+                .optional_types => |enabled| environment.setOptionalTypes(enabled),
+                .macro => |declared| try environment.addMacro(declared),
             }
         }
 
@@ -267,6 +281,9 @@ pub const Env = struct {
     pub fn extend(self: *const Env, allocator: std.mem.Allocator) !Env {
         const container = if (self.container) |name| try allocator.dupe(u8, name) else null;
         errdefer if (container) |name| allocator.free(name);
+        // The names stay the parent's.
+        var macros = try self.macros.clone(allocator);
+        errdefer macros.deinit(allocator);
         const child_types = try allocator.create(types.TypeProvider);
         child_types.* = self.types.extend(allocator);
 
@@ -277,6 +294,9 @@ pub const Env = struct {
             .parent = self,
             .enum_mode = self.enum_mode,
             .container = container,
+            .parse_limits = self.parse_limits,
+            .optional_types = self.optional_types,
+            .macros = macros,
         };
     }
 
@@ -314,6 +334,8 @@ pub const Env = struct {
         while (abbreviations_it.next()) |qualified| self.allocator.free(qualified.*);
         self.abbreviations.deinit(self.allocator);
         self.validators.deinit(self.allocator);
+        for (self.macros.items[0..self.own_macros]) |declared| self.allocator.free(declared.name);
+        self.macros.deinit(self.allocator);
         if (self.owns_types) {
             self.types.deinit();
             self.allocator.destroy(self.types);
@@ -404,6 +426,44 @@ pub const Env = struct {
 
     pub fn addValidators(self: *Env, validators: []const validate.Validator) !void {
         try self.validators.appendSlice(self.allocator, validators);
+    }
+
+    pub fn setParseLimits(self: *Env, limits: parser.Limits) void {
+        self.parse_limits = limits;
+    }
+
+    pub fn setOptionalTypes(self: *Env, enabled: bool) void {
+        self.optional_types = enabled;
+    }
+
+    /// Declares a macro. It comes before those of the parents, and one for an
+    /// exact argument count before one for any count.
+    pub fn addMacro(self: *Env, declared: macro_mod.Macro) !void {
+        if (macro_mod.isStandardName(declared.name)) return error.MacroExists;
+        for (self.macros.items[0..self.own_macros]) |existing| {
+            if (existing.receiver == declared.receiver and existing.args == declared.args and
+                std.mem.eql(u8, existing.name, declared.name)) return error.MacroExists;
+        }
+        var owned = declared;
+        owned.name = try self.allocator.dupe(u8, declared.name);
+        errdefer self.allocator.free(owned.name);
+        try self.macros.insert(self.allocator, if (declared.args == null) self.own_macros else 0, owned);
+        self.own_macros += 1;
+    }
+
+    /// The options of a compile from source.
+    pub fn parserOptions(self: *const Env) parser.Options {
+        return .{ .limits = self.parse_limits, .optional_types = self.optional_types, .macros = self.macros.items };
+    }
+
+    /// Whether a lookup that starts here may find a function with these types.
+    /// Without optional types none that holds one is found.
+    pub fn admits(self: *const Env, params: []const types.TypeRef, result: types.TypeRef) bool {
+        if (self.optional_types) return true;
+        for (params) |param| {
+            if (holdsOptional(self.types, param)) return false;
+        }
+        return !holdsOptional(self.types, result);
     }
 
     pub fn addHostType(self: *Env, name: []const u8) !types.TypeRef {
@@ -642,23 +702,29 @@ pub const Env = struct {
         receiver_style: bool,
         params: []const types.TypeRef,
     ) ?ResolutionRef {
+        return self.findOverloadIn(self, 0, name, receiver_style, params);
+    }
+
+    fn findOverloadIn(
+        self: *const Env,
+        query_env: *const Env,
+        depth: u32,
+        name: []const u8,
+        receiver_style: bool,
+        params: []const types.TypeRef,
+    ) ?ResolutionRef {
         for (self.overloads.items, 0..) |overload, i| {
             if (overload.receiver_style != receiver_style) continue;
             if (!std.mem.eql(u8, overload.name, name)) continue;
             if (!std.mem.eql(types.TypeRef, overload.params, params)) continue;
+            if (!query_env.admits(overload.params, overload.result)) continue;
             return .{
-                .depth = 0,
+                .depth = depth,
                 .index = @intCast(i),
             };
         }
-        if (self.parent) |parent| {
-            const resolved = parent.findOverload(name, receiver_style, params) orelse return null;
-            return .{
-                .depth = resolved.depth + 1,
-                .index = resolved.index,
-            };
-        }
-        return null;
+        const parent = self.parent orelse return null;
+        return parent.findOverloadIn(query_env, depth + 1, name, receiver_style, params);
     }
 
     pub fn findDynamicFunction(
@@ -687,6 +753,7 @@ pub const Env = struct {
             if (fn_decl.receiver_style != receiver_style) continue;
             if (!std.mem.eql(u8, fn_decl.name, name)) continue;
             const result = fn_decl.match(query_env, params) orelse continue;
+            if (!query_env.admits(params, result)) continue;
             return .{
                 .ref = .{
                     .depth = depth,
@@ -850,6 +917,19 @@ pub fn binaryOperatorName(op: ast.BinaryOp) []const u8 {
 
 fn firstSegment(name: []const u8) []const u8 {
     return name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+}
+
+fn holdsOptional(provider: *const types.TypeProvider, ref: types.TypeRef) bool {
+    return switch (provider.spec(ref)) {
+        .list => |elem| holdsOptional(provider, elem),
+        .map => |pair| holdsOptional(provider, pair.key) or holdsOptional(provider, pair.value),
+        .wrapper => |inner| holdsOptional(provider, inner),
+        .abstract => |abstract_ty| std.mem.eql(u8, abstract_ty.name, "optional_type") or
+            for (abstract_ty.params) |param| {
+                if (holdsOptional(provider, param)) break true;
+            } else false,
+        else => false,
+    };
 }
 
 fn registerWellKnownTypes(environment: *Env) !void {
