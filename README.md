@@ -2,7 +2,7 @@
 
 A Zig implementation of the [Common Expression Language](https://cel.dev/) (CEL).
 
-**2,454/2,454 conformance tests passing · Full cel-go parity · 5-21x faster · Zero hidden allocations**
+**2,454/2,454 conformance tests passing · cel-go parity, except for [regular expressions, IPv4-mapped addresses and size limits](#limits) · 5-21x faster · Zero hidden allocations**
 
 ![Zig 0.17](https://img.shields.io/badge/zig-0.17-f7a41d?logo=zig)
 ![Conformance](https://img.shields.io/badge/conformance-2%2C454%2F2%2C454-brightgreen)
@@ -115,7 +115,7 @@ var activation = cel.Activation.init(allocator);
 try activation.put("x", .{ .int = 10 });
 var result = try program.evaluate(allocator, &activation, .{});
 
-// With cost budget / deadline
+// With cost budget / deadline, see "Limits"
 var result = try program.evaluate(allocator, &activation, .{
     .budget = 1000,
     .deadline_ns = 5_000_000_000,
@@ -135,6 +135,10 @@ defer result.deinit(allocator);
 
 // Zero-copy variant (result valid until next eval call)
 const borrowed = try cel.evaluateBorrowedWithScratch(&scratch, &program, &activation);
+
+// Each entry point has a variant that takes EvalOptions
+var limited = try cel.evaluateWithScratchOptions(&scratch, &program, &activation, .{ .budget = 1000 });
+defer limited.deinit(allocator);
 ```
 
 ### Custom Type Provider
@@ -168,6 +172,8 @@ defer partial.deinit();
 // partial.residual is the simplified CEL string: "x > 0 && x < 100"
 ```
 
+A residual can name a known variable, such as one that holds an empty list, so evaluate it with the known variables too. It can hold `dyn(...)` and names written from the root (`.int`). `evaluateTracked` holds no value for a node in a comprehension body.
+
 ### Expression Unparsing
 
 ```zig
@@ -188,6 +194,52 @@ const partial = cel.eval.partial; // partial evaluation primitives
 const protobuf = cel.library.protobuf;
 const TypeRef = cel.types.TypeRef;
 ```
+
+## Limits
+
+### Budget and deadline
+
+`EvalOptions.budget` is a number of units, and `deadline_ns` a time from the start of the evaluation. `compileOptimized` folds constants under a budget of its own, and leaves what does not fit in it as it is.
+
+| Work | Units |
+|------|------:|
+| One evaluated node | 1 |
+| 1 KiB allocated or compared | 1 |
+| 16 element comparisons or regular expression search steps | 1 |
+| A call that names a time zone | 100 |
+
+So a budget of 1000 also allows about 1 MiB of allocation. `estimateCost` counts nodes only: the size of the data is not in the estimate.
+
+Out of memory, budget and deadline errors are returned even where `||`, `&&` or a macro would absorb an error.
+
+Every registered function, of a host too, gets an allocator that charges the limits and is valid only during the call. A function that keeps an allocator in state of its own must use one that it was given at setup. Work that grows faster than the size of the arguments is charged with `cel.eval.limits.charge(allocator, steps)`, on the allocator that the function got: an allocator that wraps it hides the meter.
+
+A deadline can be passed by one linear function over its arguments. With only a deadline, memory is bounded by time alone: pass a limited allocator for a hard cap. Two things are not charged by their size: a host value whose `clone` copies only a handle, and a value that a `before_eval` hook returns. A host value that `evaluateTracked` keeps counts as its handle.
+
+A `wasm32-freestanding` build has no clock and enforces the budget only.
+
+### Sizes
+
+| What | Limit | Above it |
+|------|-------|----------|
+| Nesting of an expression | 250 levels | `ExpressionNestingExceeded` |
+| Height of an expression tree | 6 MiB of Debug stack: about 680 terms of an arithmetic or comparison chain, or 250 chained macros. `&&` and `||` chains have no such limit | `ExpressionNestingExceeded` |
+| A type that the checker derives | 256 levels or 1024 types | it is `dyn` |
+| Nesting of a value that an evaluation reads | 256 lists, maps, messages and optionals | `Overflow` |
+| `json.marshal` and `json.unmarshal` | 250 levels | error |
+| Protobuf decoding | 100 levels | error |
+| Precision in `format` | 1000 | error |
+| Regular expression | groups nest to 250, a repeat count to 1000, 10,000 instructions | `TypeMismatch` |
+
+### Regular expressions
+
+Regular expressions use RE2 syntax: anchors, word boundaries, classes, Perl and POSIX classes, groups, counted repeats and the flags `i`, `m`, `s` and `U`. `matches` finds a match anywhere in the text. `find`, `findAll`, `extract` and `replace` return the longest match at the leftmost start, reject lazy quantifiers, and keep an empty match that directly follows a match.
+
+Differences from RE2: `\pL`-style classes and octal escapes are rejected; `a{` and `a{}` are invalid; `a{01}` is a count; under `(?i)` only ASCII folds (plus U+017F and U+212A), and most other non-ASCII characters are rejected.
+
+### Addresses
+
+`ip` and `cidr` reject IPv4-mapped addresses, in each spelling.
 
 ## Protobuf
 
@@ -218,7 +270,7 @@ zig build perf    # run benchmarks locally
 
 ## Building
 
-Requires Zig 0.17. A native build links libc. A `wasm32-freestanding` build needs no libc: it has no clock, so `deadline_ns` is not enforced, and it rejects a named timezone.
+Requires Zig 0.17. A native build links libc. A `wasm32-freestanding` build needs no libc unless it installs `cel.strings`, whose `format` calls `snprintf`: it has no clock, so `deadline_ns` is not enforced, and it rejects a named timezone.
 
 ```sh
 zig build              # build library and perf binary
@@ -246,7 +298,7 @@ src/
   checker.zig    # checker/  index (type checker, macro expansion)
   compiler.zig   # compiler/ index (compilation, optimization)
   env.zig        # env/      index (environment, types, values)
-  eval.zig       # eval/     index (evaluator, activation, cost, residual)
+  eval.zig       # eval/     index (evaluator, activation, limits, cost, residual)
   library.zig    # library/  index (stdlib + all extensions)
   types.zig      # type system re-exports (TypeRef, Value, TypeProvider)
   util.zig       # util/     index (diagnostics, formatting)

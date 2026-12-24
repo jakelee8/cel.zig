@@ -52,7 +52,18 @@ pub fn partialEvaluate(
     program: *const compiler_program.Program,
     activation: *const eval.Activation,
 ) env.EvalError!PartialEvaluation {
-    var tracked = try eval.evalTracked(allocator, program, activation);
+    return partialEvaluateWithOptions(allocator, program, activation, .{});
+}
+
+/// `partialEvaluate` within the limits of `options`, which apply to the
+/// evaluation: the residual is linear in the program and the captured values.
+pub fn partialEvaluateWithOptions(
+    allocator: std.mem.Allocator,
+    program: *const compiler_program.Program,
+    activation: *const eval.Activation,
+    options: eval.EvalOptions,
+) env.EvalError!PartialEvaluation {
+    var tracked = try eval.evalTrackedWithOptions(allocator, program, activation, options);
     errdefer tracked.deinit();
 
     return .{

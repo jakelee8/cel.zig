@@ -288,6 +288,9 @@ const CostCase = struct {
     source: []const u8,
     iterations: usize = 50_000,
     needs_vars: bool = false,
+    /// Leaves the result in the scratch arena, so that the time is not that of
+    /// a page allocation for its copy.
+    borrowed: bool = false,
 };
 
 const cost_cases = [_]CostCase{
@@ -300,6 +303,15 @@ const cost_cases = [_]CostCase{
     .{ .name = "fn_call", .source = "size('hello')" },
     .{ .name = "regex_match", .source = "'hello'.matches('h.*o')" },
     .{ .name = "comprehension_100", .source = "[1,2,3,4,5,6,7,8,9,10].map(x, x * x)", .iterations = 10_000 },
+    // The work that `src/eval/limits.zig` charges, to compare with the time of
+    // one node. `s` is 64 KiB of `a`, and `l` is 1,000 integers.
+    .{ .name = "copy_128KiB_and_join_128KiB", .source = "size(s + s)", .iterations = 2_000, .needs_vars = true, .borrowed = true },
+    .{ .name = "compare_64KiB_after_copy_128KiB", .source = "s == s", .iterations = 2_000, .needs_vars = true, .borrowed = true },
+    .{ .name = "copy_l", .source = "size(l)", .iterations = 5_000, .needs_vars = true, .borrowed = true },
+    .{ .name = "copy_l_and_compare_1000", .source = "-1 in l", .iterations = 5_000, .needs_vars = true, .borrowed = true },
+    .{ .name = "regex_64KiB", .source = "s.matches('(a|b)c')", .iterations = 50, .needs_vars = true, .borrowed = true },
+    .{ .name = "offset_time_zone", .source = "t.getHours('+01:00')", .needs_vars = true, .borrowed = true },
+    .{ .name = "named_time_zone", .source = "t.getHours('Europe/London')", .needs_vars = true, .borrowed = true },
 };
 
 fn runCostCalibration(writer: anytype) !void {
@@ -321,6 +333,14 @@ fn runCostCalibrationCases(writer: anytype, cases: []const CostCase) !void {
     defer activation.deinit();
     try activation.put("x", .{ .int = 10 });
     try activation.put("y", .{ .int = 20 });
+    try environment.addVarTyped("s", b.string_type);
+    try environment.addVarTyped("t", b.timestamp_type);
+    try environment.addVarTyped("l", try environment.types.listOf(b.int_type));
+    const text: [64 << 10]u8 = @splat('a');
+    try activation.putString("s", &text);
+    try activation.put("t", .{ .timestamp = .{ .seconds = 1_700_000_000, .nanos = 0 } });
+    var numbers: [1000]cel.Value = @splat(.{ .int = 1 });
+    try activation.put("l", .{ .list = .fromOwnedSlice(&numbers) });
 
     // First, measure baseline (literal) to compute ratios
     var baseline_ns: u64 = 1; // fallback
@@ -338,6 +358,10 @@ fn runCostCalibrationCases(writer: anytype, cases: []const CostCase) !void {
             const timer = NsTimer.start();
             var i: usize = 0;
             while (i < case.iterations) : (i += 1) {
+                if (case.borrowed) {
+                    std.mem.doNotOptimizeAway(try cel.evaluateBorrowedWithScratch(&scratch, &program, &activation));
+                    continue;
+                }
                 var result = try cel.evaluateWithScratch(&scratch, &program, &activation);
                 std.mem.doNotOptimizeAway(result);
                 result.deinit(eval_counter.allocator());

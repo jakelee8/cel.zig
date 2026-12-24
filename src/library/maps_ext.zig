@@ -2,6 +2,7 @@ const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
+const limits = @import("../eval/limits.zig");
 const compile_mod = @import("../compiler/compile.zig");
 const eval_impl = @import("../eval/eval.zig");
 const Activation = @import("../eval/activation.zig").Activation;
@@ -53,7 +54,7 @@ fn evalMapMerge(allocator: std.mem.Allocator, args: []const value.Value) cel_env
     for (args[1].map.items) |entry| {
         var replaced = false;
         for (out.items) |*existing| {
-            if (valuesEqual(existing.key, entry.key)) {
+            if (try sameKey(allocator, existing.key, entry.key)) {
                 const next = try entry.value.clone(allocator);
                 existing.value.deinit(allocator);
                 existing.value = next;
@@ -78,52 +79,11 @@ fn appendEntry(
     out.appendAssumeCapacity(.{ .key = key, .value = try entry.value.clone(allocator) });
 }
 
-fn valuesEqual(lhs: value.Value, rhs: value.Value) bool {
-    if (isNumericValue(lhs) and isNumericValue(rhs)) return numericValuesEqual(lhs, rhs);
-    return lhs.eql(rhs);
-}
-
-fn isNumericValue(v: value.Value) bool {
-    return switch (v) {
-        .int, .uint, .double => true,
-        else => false,
-    };
-}
-
-fn numericValuesEqual(lhs: value.Value, rhs: value.Value) bool {
-    return switch (lhs) {
-        .int => |left| switch (rhs) {
-            .int => left == rhs.int,
-            .uint => left >= 0 and @as(u64, @intCast(left)) == rhs.uint,
-            .double => equalIntAndDouble(left, rhs.double),
-            else => false,
-        },
-        .uint => |left| switch (rhs) {
-            .int => rhs.int >= 0 and left == @as(u64, @intCast(rhs.int)),
-            .uint => left == rhs.uint,
-            .double => equalUintAndDouble(left, rhs.double),
-            else => false,
-        },
-        .double => |left| switch (rhs) {
-            .int => equalIntAndDouble(rhs.int, left),
-            .uint => equalUintAndDouble(rhs.uint, left),
-            .double => if (std.math.isNan(left) and std.math.isNan(rhs.double)) true else left == rhs.double,
-            else => false,
-        },
-        else => false,
-    };
-}
-
-fn equalIntAndDouble(lhs: i64, rhs: f64) bool {
-    if (!std.math.isFinite(rhs)) return false;
-    if (@round(rhs) != rhs) return false;
-    return rhs == @as(f64, @floatFromInt(lhs));
-}
-
-fn equalUintAndDouble(lhs: u64, rhs: f64) bool {
-    if (!std.math.isFinite(rhs)) return false;
-    if (@round(rhs) != rhs) return false;
-    return rhs == @as(f64, @floatFromInt(lhs));
+/// `==` that rounds an integer to compare it with a double, and takes NaN as
+/// one key.
+fn sameKey(allocator: std.mem.Allocator, lhs: value.Value, rhs: value.Value) limits.Error!bool {
+    if (lhs == .double and rhs == .double and std.math.isNan(lhs.double) and std.math.isNan(rhs.double)) return true;
+    return value.Value.equal(.rounded, allocator, lhs, rhs);
 }
 
 test "maps merge library works" {
@@ -165,13 +125,14 @@ test "maps merge treats numeric keys with CEL equality" {
     try std.testing.expectEqualStrings("uno", merged.map.items[0].value.string);
 }
 
-test "maps numeric equality helpers cover mixed numeric types" {
-    try std.testing.expect(valuesEqual(.{ .int = 1 }, .{ .uint = 1 }));
-    try std.testing.expect(valuesEqual(.{ .int = 1 }, .{ .double = 1.0 }));
-    try std.testing.expect(!valuesEqual(.{ .int = 1 }, .{ .double = 1.5 }));
-    try std.testing.expect(!valuesEqual(.{ .uint = 1 }, .{ .double = std.math.inf(f64) }));
-    try std.testing.expect(numericValuesEqual(.{ .double = std.math.nan(f64) }, .{ .double = std.math.nan(f64) }));
-    try std.testing.expectError(value.RuntimeError.TypeMismatch, evalMapMerge(std.testing.allocator, &.{ .{ .int = 1 }, .{ .map = .empty } }));
+test "maps merge takes numerically equal keys as one" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(try sameKey(allocator, .{ .int = 1 }, .{ .uint = 1 }));
+    try std.testing.expect(try sameKey(allocator, .{ .int = 1 }, .{ .double = 1.0 }));
+    try std.testing.expect(!try sameKey(allocator, .{ .int = 1 }, .{ .double = 1.5 }));
+    try std.testing.expect(!try sameKey(allocator, .{ .uint = 1 }, .{ .double = std.math.inf(f64) }));
+    try std.testing.expect(try sameKey(allocator, .{ .double = std.math.nan(f64) }, .{ .double = std.math.nan(f64) }));
+    try std.testing.expectError(value.RuntimeError.TypeMismatch, evalMapMerge(allocator, &.{ .{ .int = 1 }, .{ .map = .empty } }));
 }
 
 fn mergeAndFree(allocator: std.mem.Allocator, lhs: value.Value, rhs: value.Value) !void {

@@ -3,6 +3,8 @@ const cel_time = @import("cel_time.zig");
 const cel_env = @import("../env/env.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
+const limits = @import("../eval/limits.zig");
+const mergeSort = @import("../util/sort.zig").mergeSort;
 const optionalClone = @import("stdlib.zig").optionalClone;
 
 pub const list_library = cel_env.Library{
@@ -190,49 +192,12 @@ fn evalSort(allocator: std.mem.Allocator, args: []const value.Value) cel_env.Eva
         out.appendAssumeCapacity(try item.clone(allocator));
     }
 
-    try validateSortableValues(out.items);
-    std.mem.sortUnstable(value.Value, out.items, {}, sortableValueLessThan);
+    for (out.items) |item| {
+        if (!item.sortsWith(out.items[0])) return value.RuntimeError.TypeMismatch;
+    }
+    try mergeSort(value.Value, limits.Error, allocator, out.items, allocator, value.Value.sortsBefore);
 
     return .{ .list = out };
-}
-
-fn validateSortableValues(items: []const value.Value) cel_env.EvalError!void {
-    if (items.len == 0) return;
-    const first_tag = std.meta.activeTag(items[0]);
-    if (!isSortableValue(items[0])) return value.RuntimeError.TypeMismatch;
-    if (items[0] == .double and std.math.isNan(items[0].double)) return value.RuntimeError.TypeMismatch;
-    for (items[1..]) |item| {
-        if (std.meta.activeTag(item) != first_tag) return value.RuntimeError.TypeMismatch;
-        if (!isSortableValue(item)) return value.RuntimeError.TypeMismatch;
-        if (item == .double and std.math.isNan(item.double)) return value.RuntimeError.TypeMismatch;
-    }
-}
-
-fn isSortableValue(v: value.Value) bool {
-    return switch (v) {
-        .int, .uint, .double, .bool, .string, .bytes, .timestamp, .duration => true,
-        else => false,
-    };
-}
-
-fn sortableValueLessThan(_: void, lhs: value.Value, rhs: value.Value) bool {
-    return switch (lhs) {
-        .int => lhs.int < rhs.int,
-        .uint => lhs.uint < rhs.uint,
-        .double => lhs.double < rhs.double,
-        .bool => @intFromBool(lhs.bool) < @intFromBool(rhs.bool),
-        .string => std.mem.order(u8, lhs.string, rhs.string) == .lt,
-        .bytes => std.mem.order(u8, lhs.bytes, rhs.bytes) == .lt,
-        .timestamp => if (lhs.timestamp.seconds == rhs.timestamp.seconds)
-            lhs.timestamp.nanos < rhs.timestamp.nanos
-        else
-            lhs.timestamp.seconds < rhs.timestamp.seconds,
-        .duration => if (lhs.duration.seconds == rhs.duration.seconds)
-            lhs.duration.nanos < rhs.duration.nanos
-        else
-            lhs.duration.seconds < rhs.duration.seconds,
-        else => false,
-    };
 }
 
 // ---------------------------------------------------------------------------
@@ -319,14 +284,7 @@ fn evalDistinct(allocator: std.mem.Allocator, args: []const value.Value) cel_env
     }
 
     for (src) |item| {
-        var found = false;
-        for (out.items) |existing| {
-            if (item.eql(existing)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) try appendClone(allocator, &out, item);
+        if (try value.indexOfEqual(allocator, out.items, item) == null) try appendClone(allocator, &out, item);
     }
 
     return .{ .list = out };
@@ -433,21 +391,17 @@ fn evalListMax(allocator: std.mem.Allocator, args: []const value.Value) cel_env.
 }
 
 fn evalListIndexOf(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
     if (args.len != 2 or args[0] != .list) return value.RuntimeError.TypeMismatch;
-    for (args[0].list.items, 0..) |item, i| {
-        if (valuesEqual(item, args[1])) return .{ .int = @intCast(i) };
-    }
-    return .{ .int = -1 };
+    const found = try value.indexOfEqual(allocator, args[0].list.items, args[1]);
+    return .{ .int = if (found) |i| @intCast(i) else -1 };
 }
 
 fn evalListLastIndexOf(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
     if (args.len != 2 or args[0] != .list) return value.RuntimeError.TypeMismatch;
     var i = args[0].list.items.len;
     while (i > 0) {
         i -= 1;
-        if (valuesEqual(args[0].list.items[i], args[1])) return .{ .int = @intCast(i) };
+        if (try value.Value.equal(.rounded, allocator, args[0].list.items[i], args[1])) return .{ .int = @intCast(i) };
     }
     return .{ .int = -1 };
 }
@@ -544,10 +498,6 @@ fn addSummableValues(lhs: value.Value, rhs: value.Value) value.RuntimeError!valu
         .duration => .{ .duration = cel_time.addDurations(lhs.duration, rhs.duration) catch return value.RuntimeError.Overflow },
         else => value.RuntimeError.TypeMismatch,
     };
-}
-
-fn valuesEqual(lhs: value.Value, rhs: value.Value) bool {
-    return lhs.eql(rhs);
 }
 
 fn isNumericValue(v: value.Value) bool {

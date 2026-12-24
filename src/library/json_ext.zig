@@ -30,19 +30,132 @@ fn matchMarshalJson(environment: *const cel_env.Env, params: []const types.TypeR
 
 fn evalJsonUnmarshal(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1 or args[0] != .string) return value.RuntimeError.TypeMismatch;
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, args[0].string, .{
-        .duplicate_field_behavior = .use_last,
-        .ignore_unknown_fields = true,
-        .parse_numbers = true,
-    }) catch |err| switch (err) {
+    return parseJson(allocator, args[0].string) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.CostBudgetExceeded => return error.CostBudgetExceeded,
+        error.DeadlineExceeded => return error.DeadlineExceeded,
         else => return value.RuntimeError.TypeMismatch,
     };
-    defer parsed.deinit();
-    return jsonToValue(allocator, parsed.value, 0) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return value.RuntimeError.TypeMismatch,
-    };
+}
+
+/// Builds the value from the tokens. `std.json.Value` keeps an object in a
+/// hash map with a fixed seed, so data can make each key collide.
+fn parseJson(allocator: std.mem.Allocator, text: []const u8) !value.Value {
+    var scanner = std.json.Scanner.initCompleteInput(allocator, text);
+    defer scanner.deinit();
+    var reader: JsonReader = .{ .allocator = allocator, .scanner = &scanner, .max_len = text.len };
+    var out = try reader.read(try reader.next(), 0);
+    errdefer out.deinit(allocator);
+    if (try reader.next() != .end_of_document) return error.SyntaxError;
+    return out;
+}
+
+const JsonReader = struct {
+    allocator: std.mem.Allocator,
+    scanner: *std.json.Scanner,
+    /// No string or number is longer than the text.
+    max_len: usize,
+
+    fn next(self: JsonReader) !std.json.Token {
+        return self.scanner.nextAllocMax(self.allocator, .alloc_if_needed, self.max_len);
+    }
+
+    /// The value that starts with `token`. `depth` counts the arrays and
+    /// objects around it.
+    fn read(self: JsonReader, token: std.json.Token, depth: u32) !value.Value {
+        switch (token) {
+            .null => return .null,
+            .true => return .{ .bool = true },
+            .false => return .{ .bool = false },
+            .number => |digits| return numberValue(digits),
+            .allocated_number => |digits| {
+                defer self.allocator.free(digits);
+                return numberValue(digits);
+            },
+            .string => |chars| return value.string(self.allocator, chars),
+            .allocated_string => |chars| return .{ .string = chars },
+            .array_begin => {
+                if (depth >= max_json_depth) return error.TooDeep;
+                return self.readArray(depth + 1);
+            },
+            .object_begin => {
+                if (depth >= max_json_depth) return error.TooDeep;
+                return self.readObject(depth + 1);
+            },
+            else => return error.SyntaxError,
+        }
+    }
+
+    fn readArray(self: JsonReader, depth: u32) anyerror!value.Value {
+        var out: value.Value = .{ .list = .empty };
+        errdefer out.deinit(self.allocator);
+        while (true) {
+            // Before the token is read: it can own a string that only `read`
+            // takes.
+            try out.list.ensureUnusedCapacity(self.allocator, 1);
+            const token = try self.next();
+            if (token == .array_end) return out;
+            out.list.appendAssumeCapacity(try self.read(token, depth));
+        }
+    }
+
+    fn readObject(self: JsonReader, depth: u32) anyerror!value.Value {
+        var out: value.Value = .{ .map = .empty };
+        errdefer out.deinit(self.allocator);
+        while (true) {
+            // Before the token is read, as for an array.
+            try out.map.ensureUnusedCapacity(self.allocator, 1);
+            const token = try self.next();
+            if (token == .object_end) break;
+            var key = try self.read(token, depth);
+            errdefer key.deinit(self.allocator);
+            out.map.appendAssumeCapacity(.{ .key = key, .value = try self.read(try self.next(), depth) });
+        }
+        try self.keepLastOfEachKey(&out.map);
+        return out;
+    }
+
+    /// A repeated key stays where it first appeared, with its last value.
+    fn keepLastOfEachKey(self: JsonReader, entries: *std.ArrayListUnmanaged(value.MapEntry)) !void {
+        const group = try value.firstOfEachKey(value.MapEntry, self.allocator, entries.items, entryKey);
+        defer self.allocator.free(group);
+        // The first entry of a key comes before the others. Its `group` then
+        // holds the place where it was kept.
+        var kept: u32 = 0;
+        for (entries.items, 0..) |entry, i| {
+            if (group[i] == i) {
+                group[i] = kept;
+                entries.items[kept] = entry;
+                kept += 1;
+                continue;
+            }
+            const first = &entries.items[group[group[i]]];
+            first.value.deinit(self.allocator);
+            first.value = entry.value;
+            var repeated = entry.key;
+            repeated.deinit(self.allocator);
+        }
+        entries.shrinkRetainingCapacity(kept);
+    }
+
+    fn entryKey(entry: value.MapEntry) []const u8 {
+        return entry.key.string;
+    }
+};
+
+/// The value of a JSON number, as `std.json.Value` reads it.
+fn numberValue(digits: []const u8) !value.Value {
+    switch (std.json.Value.parseFromNumberSlice(digits)) {
+        .integer => |i| return .{ .int = i },
+        .float => |f| return .{ .double = f },
+        // Outside `i64`, or not finite as a double.
+        .number_string => |text| {
+            if (std.fmt.parseInt(i64, text, 10)) |i| return .{ .int = i } else |_| {}
+            if (std.fmt.parseInt(u64, text, 10)) |u| return .{ .uint = u } else |_| {}
+            return .{ .double = try std.fmt.parseFloat(f64, text) };
+        },
+        else => unreachable,
+    }
 }
 
 fn evalJsonMarshal(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -62,57 +175,6 @@ fn evalJsonMarshal(allocator: std.mem.Allocator, args: []const value.Value) cel_
     };
 
     return .{ .string = try writer.toOwnedSlice() };
-}
-
-/// `depth` counts the arrays and objects around `json`.
-fn jsonToValue(allocator: std.mem.Allocator, json: std.json.Value, depth: u32) !value.Value {
-    if (depth >= max_json_depth and (json == .array or json == .object)) return error.TypeMismatch;
-    return switch (json) {
-        .null => .null,
-        .bool => |b| .{ .bool = b },
-        .integer => |i| .{ .int = i },
-        .float => |f| .{ .double = f },
-        .number_string => |text| blk: {
-            if (std.fmt.parseInt(i64, text, 10)) |i| break :blk .{ .int = i } else |_| {}
-            if (std.fmt.parseInt(u64, text, 10)) |u| break :blk .{ .uint = u } else |_| {}
-            if (std.fmt.parseFloat(f64, text)) |f| break :blk .{ .double = f } else |_| {}
-            return error.TypeMismatch;
-        },
-        .string => |text| try value.string(allocator, text),
-        .array => |arr| blk: {
-            var out: std.ArrayListUnmanaged(value.Value) = .empty;
-            errdefer {
-                for (out.items) |*item| item.deinit(allocator);
-                out.deinit(allocator);
-            }
-            try out.ensureTotalCapacity(allocator, arr.items.len);
-            for (arr.items) |item| {
-                out.appendAssumeCapacity(try jsonToValue(allocator, item, depth + 1));
-            }
-            break :blk .{ .list = out };
-        },
-        .object => |obj| blk: {
-            var out: std.ArrayListUnmanaged(value.MapEntry) = .empty;
-            errdefer {
-                for (out.items) |*entry| {
-                    entry.key.deinit(allocator);
-                    entry.value.deinit(allocator);
-                }
-                out.deinit(allocator);
-            }
-            try out.ensureTotalCapacity(allocator, obj.count());
-            var it = obj.iterator();
-            while (it.next()) |entry| {
-                var key = try value.string(allocator, entry.key_ptr.*);
-                errdefer key.deinit(allocator);
-                out.appendAssumeCapacity(.{
-                    .key = key,
-                    .value = try jsonToValue(allocator, entry.value_ptr.*, depth + 1),
-                });
-            }
-            break :blk .{ .map = out };
-        },
-    };
 }
 
 const JsonStringifyError = error{ UnsupportedJsonValue, WriteFailed } || std.mem.Allocator.Error;
@@ -209,37 +271,20 @@ test "json library marshals and unmarshals" {
     }
 }
 
-test "json helpers convert duplicate fields and numeric strings" {
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"a\":1,\"a\":2}", .{
-        .duplicate_field_behavior = .use_last,
-        .ignore_unknown_fields = true,
-        .parse_numbers = true,
-    });
-    defer parsed.deinit();
-
-    var converted = try jsonToValue(std.testing.allocator, parsed.value, 0);
-    defer converted.deinit(std.testing.allocator);
-    try std.testing.expect(converted == .map);
-
-    var saw_last_value = false;
-    for (converted.map.items) |entry| {
-        if (entry.key == .string and std.mem.eql(u8, entry.key.string, "a")) {
-            try std.testing.expect(entry.value == .int);
-            try std.testing.expectEqual(@as(i64, 2), entry.value.int);
-            saw_last_value = true;
-        }
+test "a repeated field keeps its place and its last value, and numbers keep their type" {
+    var text = "{\"a\":1,\"b\":2,\"a\":[3],\"b\":18446744073709551615,\"c\":1.25e2,\"d\":-0,\"e\":1e999}".*;
+    var parsed = try evalJsonUnmarshal(std.testing.allocator, &.{.{ .string = &text }});
+    defer parsed.deinit(std.testing.allocator);
+    const entries = parsed.map.items;
+    try std.testing.expectEqual(5, entries.len);
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }, entries) |key, entry| {
+        try std.testing.expectEqualStrings(key, entry.key.string);
     }
-    try std.testing.expect(saw_last_value);
-
-    var uint_value = try jsonToValue(std.testing.allocator, .{ .number_string = "18446744073709551615" }, 0);
-    defer uint_value.deinit(std.testing.allocator);
-    try std.testing.expect(uint_value == .uint);
-    try std.testing.expectEqual(std.math.maxInt(u64), uint_value.uint);
-
-    var double_value = try jsonToValue(std.testing.allocator, .{ .number_string = "1.25e2" }, 0);
-    defer double_value.deinit(std.testing.allocator);
-    try std.testing.expect(double_value == .double);
-    try std.testing.expectApproxEqAbs(@as(f64, 125.0), double_value.double, 0.000_001);
+    try std.testing.expectEqual(3, entries[0].value.list.items[0].int);
+    try std.testing.expectEqual(std.math.maxInt(u64), entries[1].value.uint);
+    try std.testing.expectEqual(125.0, entries[2].value.double);
+    try std.testing.expect(std.math.signbit(entries[3].value.double));
+    try std.testing.expect(std.math.isPositiveInf(entries[4].value.double));
 }
 
 test "json marshal covers bytes and optionals and rejects unsupported values" {
@@ -301,8 +346,14 @@ test "json-marshal-depth-panic: a value nested above 250 is an error" {
 }
 
 test "allocation-failure-double-free: json reports OutOfMemory without leaks" {
-    var text = "{\"a\":[\"b\",{\"c\":\"d\"}],\"e\":\"f\"}".*;
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ evalJsonUnmarshal, @as([]const value.Value, &.{.{ .string = &text }}) });
+    // A string with an escape is one that the scanner allocates.
+    for ([_][]const u8{
+        "{\"a\":[\"b\",{\"c\":\"d\"}],\"e\":\"f\"}",
+        "[\"a\\nb\"]",
+        "{\"a\\nb\":\"c\\nd\",\"a\\nb\":1}",
+    }) |text| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ evalJsonUnmarshal, @as([]const value.Value, &.{.{ .string = @constCast(text) }}) });
+    }
 }
 
 const callAndFree = @import("../util/alloc_check.zig").callAndFree;

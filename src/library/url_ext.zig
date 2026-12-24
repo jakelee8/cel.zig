@@ -1,6 +1,7 @@
 const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const value = @import("../env/value.zig");
+const limits = @import("../eval/limits.zig");
 const compile_mod = @import("../compiler/compile.zig");
 const eval_impl = @import("../eval/eval.zig");
 const Activation = @import("../eval/activation.zig").Activation;
@@ -136,31 +137,56 @@ fn evalUrlGetQuery(allocator: std.mem.Allocator, args: []const value.Value) cel_
 
     // Split the encoded text, then decode each part: an escaped `&` or `=` is
     // part of a key or a value.
+    var pairs: std.ArrayListUnmanaged(QueryPair) = .empty;
+    defer {
+        for (pairs.items) |pair| {
+            if (pair.key) |key| allocator.free(key);
+            if (pair.text) |text| allocator.free(text);
+        }
+        pairs.deinit(allocator);
+    }
     var it = std.mem.splitScalar(u8, encodedText(query_component), '&');
     while (it.next()) |segment| {
         if (segment.len == 0) continue;
         const eq_idx = std.mem.indexOfScalar(u8, segment, '=') orelse segment.len;
         const raw_value = if (eq_idx < segment.len) segment[eq_idx + 1 ..] else "";
+        try pairs.ensureUnusedCapacity(allocator, 1);
+        const pair = pairs.addOneAssumeCapacity();
+        pair.* = .{ .key = null, .text = null };
+        pair.key = try decodeQueryText(allocator, segment[0..eq_idx]);
+        pair.text = try decodeQueryText(allocator, raw_value);
+    }
 
-        const index = blk: {
-            const key = try decodeQueryText(allocator, segment[0..eq_idx]);
-            for (out.items, 0..) |entry, i| {
-                if (std.mem.eql(u8, entry.key.string, key)) {
-                    allocator.free(key);
-                    break :blk i;
-                }
-            }
-            errdefer allocator.free(key);
-            try out.append(allocator, .{ .key = .{ .string = key }, .value = .{ .list = .empty } });
-            break :blk out.items.len - 1;
-        };
-        const text = try decodeQueryText(allocator, raw_value);
-        errdefer allocator.free(text);
-        try out.items[index].value.list.append(allocator, .{ .string = text });
+    const group = try value.firstOfEachKey(QueryPair, allocator, pairs.items, QueryPair.keyText);
+    defer allocator.free(group);
+
+    // In the order of the pairs, so the first pair of a key comes before the
+    // others. Its `group` then holds the place of the key in `out`.
+    for (pairs.items, 0..) |*pair, i| {
+        if (group[i] == i) {
+            try out.ensureUnusedCapacity(allocator, 1);
+            group[i] = @intCast(out.items.len);
+            out.appendAssumeCapacity(.{ .key = .{ .string = pair.key.? }, .value = .{ .list = .empty } });
+            pair.key = null;
+        }
+        const entry = if (pair.key == null) group[i] else group[group[i]];
+        try out.items[entry].value.list.append(allocator, .{ .string = pair.text.? });
+        pair.text = null;
     }
 
     return .{ .map = out };
 }
+
+/// One `key=value` of a query, decoded. A part that moved to the result is
+/// null.
+const QueryPair = struct {
+    key: ?[]u8,
+    text: ?[]u8,
+
+    fn keyText(self: QueryPair) []const u8 {
+        return self.key.?;
+    }
+};
 
 pub fn parseUrlText(allocator: std.mem.Allocator, text: []const u8) cel_env.EvalError!UrlValue {
     if (text.len == 0) return value.RuntimeError.TypeMismatch;

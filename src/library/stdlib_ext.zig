@@ -1,4 +1,7 @@
 const std = @import("std");
+const limits = @import("../eval/limits.zig");
+const mergeSort = @import("../util/sort.zig").mergeSort;
+const search = @import("../util/search.zig");
 const appendFormat = @import("../util/fmt.zig").appendFormat;
 const cel_env = @import("../env/env.zig");
 const cel_time = @import("cel_time.zig");
@@ -687,11 +690,13 @@ fn replaceString(
     errdefer out.deinit(allocator);
     var cursor: usize = 0;
     var replaced: usize = 0;
+    var finder = search.Finder.init(haystack, needle);
     while (cursor < haystack.len) {
         if (limit) |max_replacements| {
             if (replaced >= max_replacements) break;
         }
-        const next = std.mem.indexOfPos(u8, haystack, cursor, needle) orelse break;
+        finder.seek(cursor);
+        const next = finder.next() orelse break;
         try out.appendSlice(allocator, haystack[cursor..next]);
         try out.appendSlice(allocator, replacement);
         cursor = next + needle.len;
@@ -749,11 +754,13 @@ fn splitString(
 
     var cursor: usize = 0;
     var pieces: usize = 0;
+    var finder = search.Finder.init(text, sep);
     while (true) {
         if (limit) |n| {
             if (n > 0 and pieces + 1 >= @as(usize, @intCast(n))) break;
         }
-        const next = std.mem.indexOfPos(u8, text, cursor, sep) orelse break;
+        finder.seek(cursor);
+        const next = finder.next() orelse break;
         try appendString(allocator, &out, text[cursor..next]);
         cursor = next + sep.len;
         pieces += 1;
@@ -934,7 +941,7 @@ fn appendStringifiedValue(
                     .value_ptr = &entry.value,
                 });
             }
-            insertionSortMapKeys(rendered.items);
+            try mergeSort(RenderedMapEntry, limits.Error, allocator, rendered.items, allocator, renderedKeyBefore);
             try out.appendSlice(allocator, "{");
             for (rendered.items, 0..) |entry, i| {
                 if (i != 0) try out.appendSlice(allocator, ", ");
@@ -1083,16 +1090,8 @@ fn appendFloatValue(
     try out.appendSlice(allocator, heap_buffer[0..needed_len]);
 }
 
-fn insertionSortMapKeys(items: []RenderedMapEntry) void {
-    var i: usize = 1;
-    while (i < items.len) : (i += 1) {
-        const current = items[i];
-        var j = i;
-        while (j > 0 and std.mem.order(u8, items[j - 1].key, current.key) == .gt) : (j -= 1) {
-            items[j] = items[j - 1];
-        }
-        items[j] = current;
-    }
+fn renderedKeyBefore(allocator: std.mem.Allocator, a: RenderedMapEntry, b: RenderedMapEntry) limits.Error!bool {
+    return try value.orderBytes(allocator, a.key, b.key) == .lt;
 }
 
 fn normalizeCodepointIndex(raw_index: i64, total: usize, allow_end: bool) cel_env.EvalError!usize {
@@ -1127,15 +1126,15 @@ fn byteOffsetForCodepointIndex(text: []const u8, target: usize) cel_env.EvalErro
 fn indexOfCodepoints(text: []const u8, needle: []const u8, start_index: usize) cel_env.EvalError!i64 {
     if (needle.len == 0) return @intCast(start_index);
     const start_byte = try byteOffsetForCodepointIndex(text, start_index);
-    var codepoint_index = start_index;
-    var cursor = start_byte;
-    while (cursor < text.len) {
-        if (std.mem.startsWith(u8, text[cursor..], needle)) return @intCast(codepoint_index);
-        const len = std.unicode.utf8ByteSequenceLength(text[cursor]) catch return value.RuntimeError.TypeMismatch;
-        cursor += len;
-        codepoint_index += 1;
-    }
-    return -1;
+    if (startsInsideCodepoint(needle)) return -1;
+    const at = search.find(text[start_byte..], needle) orelse return -1;
+    return @intCast(start_index + try codepointCount(text[start_byte..][0..at]));
+}
+
+/// A needle that starts with a continuation byte begins at no code point of a
+/// valid text. Any other needle matches only where a code point starts.
+fn startsInsideCodepoint(needle: []const u8) bool {
+    return needle[0] & 0b1100_0000 == 0b1000_0000;
 }
 
 fn lastIndexOfCodepoints(text: []const u8, needle: []const u8, from_index: ?usize) cel_env.EvalError!i64 {
@@ -1144,16 +1143,12 @@ fn lastIndexOfCodepoints(text: []const u8, needle: []const u8, from_index: ?usiz
     if (last_allowed > total) return value.RuntimeError.InvalidIndex;
     if (needle.len == 0) return @intCast(last_allowed);
 
+    if (startsInsideCodepoint(needle)) return -1;
+    const last_start = try byteOffsetForCodepointIndex(text, last_allowed);
+    var finder = search.Finder.init(text[0..@min(text.len, last_start +| needle.len)], needle);
     var best: ?usize = null;
-    var cursor: usize = 0;
-    var index: usize = 0;
-    while (cursor < text.len and index <= last_allowed) {
-        if (std.mem.startsWith(u8, text[cursor..], needle)) best = index;
-        const len = std.unicode.utf8ByteSequenceLength(text[cursor]) catch return value.RuntimeError.TypeMismatch;
-        cursor += len;
-        index += 1;
-    }
-    return if (best) |found| @intCast(found) else -1;
+    while (finder.next()) |at| best = at;
+    return if (best) |at| @intCast(try codepointCount(text[0..at])) else -1;
 }
 
 fn isTrimSpace(cp: u21) bool {

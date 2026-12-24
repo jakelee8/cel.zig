@@ -1,5 +1,7 @@
 const std = @import("std");
 const cel_time = @import("../library/cel_time.zig");
+const mergeSort = @import("../util/sort.zig").mergeSort;
+const limits = @import("../eval/limits.zig");
 const partial = @import("../eval/partial.zig");
 
 pub const RuntimeError = error{
@@ -268,47 +270,69 @@ pub const Value = union(enum) {
     ///   - NaN never equals anything (IEEE-754)
     ///   - maps and messages compared by content, order-independent
     ///   - lists compared positionally
+    ///
+    /// Compares an integer with a double by rounding it. It charges no limit:
+    /// a function of a host that compares large values calls `equal`.
     pub fn eql(a: Value, b: Value) bool {
-        if (isNumeric(a) and isNumeric(b)) return numericEql(a, b);
+        // Only a meter can fail.
+        return a.equalMetered(.rounded, null, b) catch unreachable;
+    }
+
+    /// How an integer compares with a double: `exact` as `==` does, `rounded`
+    /// by the double that is next to the integer.
+    pub const NumericRule = enum { exact, rounded };
+
+    /// The one comparison of two values. It charges the meter of `allocator`
+    /// for each value and each byte that it compares.
+    pub fn equal(
+        comptime rule: NumericRule,
+        allocator: std.mem.Allocator,
+        a: Value,
+        b: Value,
+    ) limits.Error!bool {
+        return a.equalMetered(rule, limits.Meter.of(allocator), b);
+    }
+
+    fn equalMetered(a: Value, comptime rule: NumericRule, meter: ?*limits.Meter, b: Value) limits.Error!bool {
+        if (meter) |m| try m.spend(limits.step);
+        if (isNumeric(a) and isNumeric(b)) return numericEql(rule, a, b);
 
         const tag_a = std.meta.activeTag(a);
         const tag_b = std.meta.activeTag(b);
         if (tag_a != tag_b) return false;
 
         return switch (a) {
-            .int => |v| v == b.int,
-            .uint => |v| v == b.uint,
-            .double => |v| !std.math.isNan(v) and !std.math.isNan(b.double) and v == b.double,
+            .int, .uint, .double => unreachable,
             .bool => |v| v == b.bool,
-            .string => |v| std.mem.eql(u8, v, b.string),
-            .bytes => |v| std.mem.eql(u8, v, b.bytes),
+            .string => |v| bytesEql(meter, v, b.string),
+            .bytes => |v| bytesEql(meter, v, b.bytes),
             .timestamp => |v| v.seconds == b.timestamp.seconds and v.nanos == b.timestamp.nanos,
             .duration => |v| v.seconds == b.duration.seconds and v.nanos == b.duration.nanos,
             .enum_value => |enum_value| enum_value.value == b.enum_value.value and
-                std.mem.eql(u8, enum_value.type_name, b.enum_value.type_name),
+                try bytesEql(meter, enum_value.type_name, b.enum_value.type_name),
             .host => |host| host.vtable == b.host.vtable and host.vtable.eql(host.ptr, b.host.ptr),
             .null => true,
             .unknown => |unknown| unknown.eql(&b.unknown),
             .optional => |opt| blk: {
                 if (opt.value == null) break :blk b.optional.value == null;
                 if (b.optional.value == null) break :blk false;
-                break :blk opt.value.?.*.eql(b.optional.value.?.*);
+                break :blk opt.value.?.*.equalMetered(rule, meter, b.optional.value.?.*);
             },
-            .type_name => |v| std.mem.eql(u8, v, b.type_name),
-            .list => |items| {
-                if (items.items.len != b.list.items.len) return false;
+            .type_name => |v| bytesEql(meter, v, b.type_name),
+            .list => |items| blk: {
+                if (items.items.len != b.list.items.len) break :blk false;
                 for (items.items, b.list.items) |lhs, rhs| {
-                    if (!lhs.eql(rhs)) return false;
+                    if (!try lhs.equalMetered(rule, meter, rhs)) break :blk false;
                 }
-                return true;
+                break :blk true;
             },
             .map => |entries| blk: {
                 if (entries.items.len != b.map.items.len) break :blk false;
                 for (entries.items) |left_entry| {
                     var found = false;
                     for (b.map.items) |right_entry| {
-                        if (!left_entry.key.eql(right_entry.key)) continue;
-                        if (!left_entry.value.eql(right_entry.value)) break :blk false;
+                        if (!try left_entry.key.equalMetered(rule, meter, right_entry.key)) continue;
+                        if (!try left_entry.value.equalMetered(rule, meter, right_entry.value)) break :blk false;
                         found = true;
                         break;
                     }
@@ -317,13 +341,13 @@ pub const Value = union(enum) {
                 break :blk true;
             },
             .message => |msg| blk: {
-                if (!std.mem.eql(u8, msg.name, b.message.name)) break :blk false;
+                if (!try bytesEql(meter, msg.name, b.message.name)) break :blk false;
                 if (msg.fields.items.len != b.message.fields.items.len) break :blk false;
                 for (msg.fields.items) |left_field| {
                     var found = false;
                     for (b.message.fields.items) |right_field| {
-                        if (!std.mem.eql(u8, left_field.name, right_field.name)) continue;
-                        if (!left_field.value.eql(right_field.value)) break :blk false;
+                        if (!try bytesEql(meter, left_field.name, right_field.name)) continue;
+                        if (!try left_field.value.equalMetered(rule, meter, right_field.value)) break :blk false;
                         found = true;
                         break;
                     }
@@ -332,6 +356,12 @@ pub const Value = union(enum) {
                 break :blk true;
             },
         };
+    }
+
+    fn bytesEql(meter: ?*limits.Meter, a: []const u8, b: []const u8) limits.Error!bool {
+        if (a.len != b.len) return false;
+        if (meter) |m| try m.spend(a.len);
+        return std.mem.eql(u8, a, b);
     }
 
     fn isNumeric(v: Value) bool {
@@ -341,30 +371,98 @@ pub const Value = union(enum) {
         };
     }
 
-    fn numericEql(a: Value, b: Value) bool {
+    fn numericEql(comptime rule: NumericRule, a: Value, b: Value) bool {
         return switch (a) {
             .int => |lhs| switch (b) {
                 .int => lhs == b.int,
                 .uint => lhs >= 0 and @as(u64, @intCast(lhs)) == b.uint,
-                .double => !std.math.isNan(b.double) and @as(f64, @floatFromInt(lhs)) == b.double,
+                .double => intEqlDouble(rule, i64, lhs, b.double),
                 else => unreachable,
             },
             .uint => |lhs| switch (b) {
                 .int => b.int >= 0 and lhs == @as(u64, @intCast(b.int)),
                 .uint => lhs == b.uint,
-                .double => !std.math.isNan(b.double) and @as(f64, @floatFromInt(lhs)) == b.double,
+                .double => intEqlDouble(rule, u64, lhs, b.double),
                 else => unreachable,
             },
-            .double => |lhs| {
-                if (std.math.isNan(lhs)) return false;
-                return switch (b) {
-                    .int => lhs == @as(f64, @floatFromInt(b.int)),
-                    .uint => lhs == @as(f64, @floatFromInt(b.uint)),
-                    .double => !std.math.isNan(b.double) and lhs == b.double,
-                    else => unreachable,
-                };
+            .double => |lhs| switch (b) {
+                .int => intEqlDouble(rule, i64, b.int, lhs),
+                .uint => intEqlDouble(rule, u64, b.uint, lhs),
+                .double => lhs == b.double,
+                else => unreachable,
             },
             else => unreachable,
+        };
+    }
+
+    fn intEqlDouble(comptime rule: NumericRule, comptime Int: type, int: Int, double: f64) bool {
+        if (rule == .rounded) return @as(f64, @floatFromInt(int)) == double;
+        // The double has no fraction and is in the range of the integer type.
+        // NaN fails each comparison.
+        const low: f64 = @floatFromInt(std.math.minInt(Int));
+        const high: f64 = if (Int == i64) 0x1p63 else 0x1p64;
+        if (!(double >= low and double < high) or @trunc(double) != double) return false;
+        return int == @as(Int, @intFromFloat(double));
+    }
+
+    /// Whether `sortsBefore` orders this value against `first`: both are of one
+    /// type that has an order, and neither is NaN.
+    pub fn sortsWith(self: Value, first: Value) bool {
+        if (std.meta.activeTag(self) != std.meta.activeTag(first)) return false;
+        return switch (self) {
+            .int, .uint, .bool, .string, .bytes, .timestamp, .duration => true,
+            .double => |v| !std.math.isNan(v),
+            else => false,
+        };
+    }
+
+    /// The order of two values for which `sortsWith` holds. It charges the
+    /// meter of `allocator` as `equal` does.
+    pub fn sortsBefore(allocator: std.mem.Allocator, a: Value, b: Value) limits.Error!bool {
+        if (a == .string) return try orderBytes(allocator, a.string, b.string) == .lt;
+        if (a == .bytes) return try orderBytes(allocator, a.bytes, b.bytes) == .lt;
+        try limits.charge(allocator, 1);
+        return switch (a) {
+            .int => |v| v < b.int,
+            .uint => |v| v < b.uint,
+            .double => |v| v < b.double,
+            .bool => |v| @intFromBool(v) < @intFromBool(b.bool),
+            .timestamp => |v| if (v.seconds == b.timestamp.seconds)
+                v.nanos < b.timestamp.nanos
+            else
+                v.seconds < b.timestamp.seconds,
+            .duration => |v| if (v.seconds == b.duration.seconds)
+                v.nanos < b.duration.nanos
+            else
+                v.seconds < b.duration.seconds,
+            else => unreachable,
+        };
+    }
+
+    /// The bytes that a clone of this value holds. A host value counts as its
+    /// handle, because its vtable gives no size.
+    pub fn heapSize(self: Value) u64 {
+        return switch (self) {
+            .int, .uint, .double, .bool, .timestamp, .duration, .null, .unknown => 0,
+            .string, .bytes, .type_name => |text| text.len,
+            .enum_value => |enum_value| enum_value.type_name.len,
+            .host => @sizeOf(HostValue),
+            .optional => |opt| if (opt.value) |inner| @sizeOf(Value) + inner.heapSize() else 0,
+            .list => |items| blk: {
+                var size: u64 = items.items.len * @sizeOf(Value);
+                for (items.items) |item| size +|= item.heapSize();
+                break :blk size;
+            },
+            .map => |entries| blk: {
+                var size: u64 = entries.items.len * @sizeOf(MapEntry);
+                for (entries.items) |entry| size +|= entry.key.heapSize() +| entry.value.heapSize();
+                break :blk size;
+            },
+            .message => |msg| blk: {
+                var size: u64 = msg.name.len + msg.fields.items.len * @sizeOf(MessageField);
+                for (msg.fields.items) |field| size +|= field.name.len +| field.value.heapSize();
+                break :blk size;
+            },
         };
     }
 
@@ -426,6 +524,67 @@ pub fn optionalSome(allocator: std.mem.Allocator, inner: Value) !Value {
     errdefer allocator.destroy(ptr);
     ptr.* = inner;
     return .{ .optional = .{ .value = ptr } };
+}
+
+/// `optionalSome` that also frees `owned` when it fails.
+pub fn optionalSomeOwned(allocator: std.mem.Allocator, owned: Value) std.mem.Allocator.Error!Value {
+    var inner = owned;
+    errdefer inner.deinit(allocator);
+    return optionalSome(allocator, inner);
+}
+
+/// The first of `items` that equals `needle`, with the numeric rule of
+/// `Value.eql`.
+pub fn indexOfEqual(allocator: std.mem.Allocator, items: []const Value, needle: Value) limits.Error!?usize {
+    for (items, 0..) |item, i| {
+        if (try Value.equal(.rounded, allocator, item, needle)) return i;
+    }
+    return null;
+}
+
+/// The order of two byte strings, charged as `Value.equal` charges.
+pub fn orderBytes(allocator: std.mem.Allocator, a: []const u8, b: []const u8) limits.Error!std.math.Order {
+    if (limits.Meter.of(allocator)) |meter| try meter.spend(limits.step +| @min(a.len, b.len));
+    return std.mem.order(u8, a, b);
+}
+
+/// For each item, the index of the first item with the same key. A sort finds
+/// them: a hash map with a fixed seed lets data choose keys that all collide.
+/// The caller frees the result.
+pub fn firstOfEachKey(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    items: []const T,
+    comptime keyOf: fn (T) []const u8,
+) (std.mem.Allocator.Error || limits.Error)![]u32 {
+    const Keys = struct {
+        items: []const T,
+        allocator: std.mem.Allocator,
+
+        fn order(self: @This(), a: u32, b: u32) limits.Error!std.math.Order {
+            return orderBytes(self.allocator, keyOf(self.items[a]), keyOf(self.items[b]));
+        }
+
+        fn before(self: @This(), a: u32, b: u32) limits.Error!bool {
+            return try self.order(a, b) == .lt;
+        }
+    };
+    const keys: Keys = .{ .items = items, .allocator = allocator };
+    const sorted = try allocator.alloc(u32, items.len);
+    defer allocator.free(sorted);
+    for (sorted, 0..) |*index, i| index.* = @intCast(i);
+    try mergeSort(u32, limits.Error, allocator, sorted, keys, Keys.before);
+
+    // The sort is stable, so the items of one key are next to each other with
+    // the first one in front.
+    const result = try allocator.alloc(u32, items.len);
+    errdefer allocator.free(result);
+    var first: u32 = 0;
+    for (sorted, 0..) |index, i| {
+        if (i == 0 or try keys.order(first, index) != .eq) first = index;
+        result[index] = first;
+    }
+    return result;
 }
 
 fn valuesAreSelfContained(items: []const Value) bool {

@@ -110,7 +110,7 @@ pub fn findAll(allocator: std.mem.Allocator, text: []const u8, pattern_text: []c
     errdefer results.deinit(allocator);
     var from: usize = 0;
     while (from <= text.len) {
-        const match = searcher.find(from) orelse break;
+        const match = try searcher.find(from) orelse break;
         try results.append(allocator, match);
         from = match.end;
         // Step over one character after an empty match.
