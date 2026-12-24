@@ -84,7 +84,7 @@ fn replaceWithLiteral(program: *Program, index: ast.Index, data: ast.Data) void 
 /// Puts the descendant at `source` in place of the node at `index`, with
 /// everything that the program keeps per node. The caller checks that the two
 /// have one type.
-fn replaceWithNode(program: *Program, bindings: *static_bool.Bindings, index: ast.Index, source: ast.Index) void {
+fn replaceWithNode(program: *Program, index: ast.Index, source: ast.Index) void {
     const i = @backingInt(index);
     const from = @backingInt(source);
     program.ast.nodes.items[i].data = program.ast.nodes.items[from].data;
@@ -98,7 +98,6 @@ fn replaceWithNode(program: *Program, bindings: *static_bool.Bindings, index: as
         program.prepared.items[i] = program.prepared.items[from];
         program.prepared.items[from] = null;
     }
-    bindings.copy(index, source);
 }
 
 fn destroyPrepared(program: *Program, i: usize) void {
@@ -115,7 +114,8 @@ fn destroyPrepared(program: *Program, i: usize) void {
 /// the resulting literal.
 ///
 /// The evaluations of one pass share one budget. When it is spent, the
-/// remaining sub-expressions stay as they are.
+/// remaining sub-expressions stay as they are. A subtree that calls a function
+/// or operator that is not declared pure is not evaluated.
 ///
 /// Also handles:
 /// - Logical short-circuit: `true || x` -> `true`, `false && x` -> `false`
@@ -130,11 +130,12 @@ pub fn constantFolding(
     _: *const Env,
 ) anyerror!void {
     const root = program.ast.root orelse return;
-    var bindings = try static_bool.Bindings.init(allocator, program, true);
-    defer bindings.deinit(allocator);
     var meter = limits.Meter.init(allocator, .{ .budget = folding_budget }).?;
     var iterations: u32 = 0;
     while (iterations < 100) : (iterations += 1) {
+        // Of the tree as this pass finds it: a rewrite can close a subtree.
+        var bindings = try static_bool.Bindings.init(allocator, program, true);
+        defer bindings.deinit(allocator);
         var changed = false;
         _ = try foldNode(&meter, program, &bindings, root, .other, &changed);
         if (!changed) break;
@@ -151,7 +152,7 @@ const Place = enum { target, other };
 fn foldNode(
     meter: *limits.Meter,
     program: *Program,
-    bindings: *static_bool.Bindings,
+    bindings: *const static_bool.Bindings,
     index: ast.Index,
     place: Place,
     changed: *bool,
@@ -187,7 +188,7 @@ fn foldNode(
         .unary => |u| {
             const child_is_lit = try foldNode(meter, program, bindings, u.expr, .other, changed);
             if (child_is_lit) {
-                return tryEvalAndReplace(meter, program, index, changed);
+                return tryEvalAndReplace(meter, program, bindings, index, changed);
             }
             return false;
         },
@@ -198,7 +199,7 @@ fn foldNode(
 
             // Both literal: evaluate whole expression.
             if (left_is_lit and right_is_lit) {
-                return tryEvalAndReplace(meter, program, index, changed);
+                return tryEvalAndReplace(meter, program, bindings, index, changed);
             }
 
             // `x in []` is false for every x, so only an x that can fail
@@ -213,7 +214,7 @@ fn foldNode(
 
             // Partial folding for logical operators.
             if (b.op == .logical_and or b.op == .logical_or) {
-                return tryFoldLogical(program, bindings, index, b, place, changed);
+                return tryFoldLogical(program, index, b, place, changed);
             }
 
             return false;
@@ -234,7 +235,7 @@ fn foldNode(
                         !program.free_branches.contains(kept) and
                         !(place == .target and static_bool.isName(&program.ast, kept)))
                     {
-                        replaceWithNode(program, bindings, index, kept);
+                        replaceWithNode(program, index, kept);
                         changed.* = true;
                         return isLiteral(program.ast.node(index).tag());
                     }
@@ -263,7 +264,7 @@ fn foldNode(
                 if (!is_lit) all_lit = false;
             }
             if (all_lit) {
-                return tryEvalAndReplace(meter, program, index, changed);
+                return tryEvalAndReplace(meter, program, bindings, index, changed);
             }
             return false;
         },
@@ -279,16 +280,16 @@ fn foldNode(
                 if (!is_lit) all_lit = false;
             }
             if (all_lit) {
-                return tryEvalAndReplace(meter, program, index, changed);
+                return tryEvalAndReplace(meter, program, bindings, index, changed);
             }
             // Comprehension macros (.all, .exists, .map, .filter, etc.)
             // bind their loop variable internally during evaluation, so
             // we can fold them when the target iterable is all-literal
             // even though the predicate references the loop variable.
-            // A predicate that also reads a variable, or a name that an outer
-            // macro binds, cannot be evaluated on its own.
-            if (target_is_lit and static_bool.macroOf(program, index) != null and bindings.isClosed(index)) {
-                return tryEvalAndReplace(meter, program, index, changed);
+            // `tryEvalAndReplace` refuses a predicate that also reads a
+            // variable, or a name that an outer macro binds.
+            if (target_is_lit and static_bool.macroOf(program, index) != null) {
+                return tryEvalAndReplace(meter, program, bindings, index, changed);
             }
             return false;
         },
@@ -300,7 +301,7 @@ fn foldNode(
             }
             const target_is_lit = try foldNode(meter, program, bindings, sel.target, .target, changed);
             if (target_is_lit) {
-                return tryEvalAndReplace(meter, program, index, changed);
+                return tryEvalAndReplace(meter, program, bindings, index, changed);
             }
             return false;
         },
@@ -309,7 +310,7 @@ fn foldNode(
             const target_is_lit = try foldNode(meter, program, bindings, acc.target, .other, changed);
             const idx_is_lit = try foldNode(meter, program, bindings, acc.index, .other, changed);
             if (target_is_lit and idx_is_lit) {
-                return tryEvalAndReplace(meter, program, index, changed);
+                return tryEvalAndReplace(meter, program, bindings, index, changed);
             }
             return false;
         },
@@ -477,10 +478,12 @@ fn isEmptyAggregate(program: *const Program, index: ast.Index) bool {
 fn tryEvalAndReplace(
     meter: *limits.Meter,
     program: *Program,
+    bindings: *const static_bool.Bindings,
     index: ast.Index,
     changed: *bool,
 ) !bool {
     if (meter.err != null or program.type_arguments.contains(index)) return false;
+    if (!bindings.isClosed(index)) return false;
     const allocator = meter.child;
     const original_root = program.ast.root;
     program.ast.root = index;
@@ -520,7 +523,6 @@ fn tryEvalAndReplace(
 /// `x` that is statically bool.
 fn tryFoldLogical(
     program: *Program,
-    bindings: *static_bool.Bindings,
     index: ast.Index,
     b: ast.Binary,
     place: Place,
@@ -541,7 +543,7 @@ fn tryFoldLogical(
             !(place == .target and static_bool.isName(&program.ast, side[1])) and
             static_bool.isStaticBool(program, side[1]))
         {
-            replaceWithNode(program, bindings, index, side[1]);
+            replaceWithNode(program, index, side[1]);
             changed.* = true;
             return isLiteral(program.ast.node(index).tag());
         }
@@ -562,6 +564,7 @@ fn literalBool(program: *const Program, index: ast.Index) ?bool {
 
 const testing = std.testing;
 const compile_mod = @import("compile.zig");
+const types = @import("../env/types.zig");
 
 fn expectFolded(
     env_ptr: *Env,
@@ -891,6 +894,60 @@ test "variable inlining replaces env constants" {
 
     // String constant inlines.
     try expectFolded(&environment, "size(PREFIX)", 4, null, null, null, null);
+}
+
+/// Host functions whose calls a test counts.
+const Effects = struct {
+    var calls: u32 = 0;
+
+    fn now(_: std.mem.Allocator, _: []const value_mod.Value) env_mod.EvalError!value_mod.Value {
+        calls += 1;
+        return .{ .int = 5 };
+    }
+    fn matchNow(environment: *const Env, params: []const types.TypeRef) ?types.TypeRef {
+        return if (params.len <= 1) environment.types.builtins.int_type else null;
+    }
+    fn installPure(environment: *Env) anyerror!void {
+        const int = environment.types.builtins.int_type;
+        _ = try environment.addFunction("twice", false, &.{int}, int, now);
+    }
+};
+
+test "folding runs a host function or operator only when its library is pure" {
+    var environment = try Env.initDefault(testing.allocator);
+    defer environment.deinit();
+    const int = environment.types.builtins.int_type;
+    const bool_type = environment.types.builtins.bool_type;
+    _ = try environment.addFunction("now", false, &.{}, int, Effects.now);
+    _ = try environment.addDynamicFunction("tick", false, Effects.matchNow, Effects.now);
+    _ = try environment.addBinaryOperator(.add, bool_type, int, int, Effects.now);
+    // Two static overloads are candidates for `dyn`, and one is not pure.
+    _ = try environment.addFunction("twice", false, &.{environment.types.builtins.string_type}, int, Effects.now);
+    try environment.addLibrary(.{ .name = "test.pure", .install = Effects.installPure, .pure = true });
+
+    for ([_]struct { source: []const u8, calls: u32 }{
+        .{ .source = "now() < 10", .calls = 0 },
+        .{ .source = "tick(1) + 1", .calls = 0 },
+        .{ .source = "true + 1", .calls = 0 },
+        .{ .source = "[1, 2].all(x, tick(x) > 0)", .calls = 0 },
+        .{ .source = "[now()].size()", .calls = 0 },
+        .{ .source = "twice(dyn(1))", .calls = 0 },
+        .{ .source = "twice(1)", .calls = 1 },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case.source});
+        Effects.calls = 0;
+        var program = try compile_mod.compile(testing.allocator, &environment, case.source);
+        defer program.deinit();
+        try optimize(testing.allocator, &program, &environment, &.{constantFolding});
+        try testing.expectEqual(case.calls, Effects.calls);
+    }
+
+    // A rewrite closes a subtree, so a later pass folds it.
+    try environment.addVarTyped("x", bool_type);
+    var program = try compile_mod.compile(testing.allocator, &environment, "!(x && false)");
+    defer program.deinit();
+    try optimize(testing.allocator, &program, &environment, &.{constantFolding});
+    try testing.expect(program.ast.node(program.ast.root.?).data.literal_bool);
 }
 
 test "precompileArguments caches regex matches() patterns" {

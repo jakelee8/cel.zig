@@ -5,6 +5,7 @@ const network_ext = @import("network_ext.zig");
 
 pub const urls_library = cel_env.Library{
     .name = "cel.lib.ext.urls",
+    .pure = true,
     .install = installUrlsLibrary,
 };
 

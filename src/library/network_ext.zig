@@ -6,6 +6,7 @@ const go_number = @import("../util/go_number.zig");
 
 pub const library = cel_env.Library{
     .name = "cel.lib.ext.network",
+    .pure = true,
     .install = installNetworkLibrary,
 };
 

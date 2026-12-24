@@ -10,6 +10,7 @@ const go_number = @import("../util/go_number.zig");
 
 pub const standard_library = cel_env.Library{
     .name = "cel.lib.std",
+    .pure = true,
     .install = installStandardLibrary,
 };
 

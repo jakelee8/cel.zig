@@ -10,6 +10,7 @@ const optionalClone = @import("stdlib.zig").optionalClone;
 
 pub const list_library = cel_env.Library{
     .name = "cel.lib.ext.lists",
+    .pure = true,
     .install = &struct {
         fn install(environment: *cel_env.Env) !void {
             try installListLibrary(environment, evalRange(std.math.maxInt(i64)));
@@ -27,6 +28,7 @@ pub const Options = struct {
 pub fn listLibraryWith(comptime options: Options) cel_env.Library {
     return .{
         .name = list_library.name,
+        .pure = true,
         .install = &struct {
             fn install(environment: *cel_env.Env) !void {
                 try installListLibrary(environment, evalRange(options.max_range));

@@ -87,6 +87,7 @@ pub const matches_precompile = cel_env.Precompile{
 
 pub const re2_library = cel_env.Library{
     .name = "cel.lib.ext.re2",
+    .pure = true,
     .install = installRe2Library,
 };
 
@@ -152,6 +153,7 @@ fn destroyRe2(allocator: std.mem.Allocator, ctx: *anyopaque) void {
 
 pub const regex_library = cel_env.Library{
     .name = "cel.lib.ext.regex",
+    .pure = true,
     .install = installRegexLibrary,
 };
 

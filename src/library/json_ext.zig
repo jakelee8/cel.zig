@@ -13,6 +13,7 @@ const Activation = @import("../eval/activation.zig").Activation;
 
 pub const json_library = cel_env.Library{
     .name = "cel.lib.ext.json",
+    .pure = true,
     .install = installJsonLibrary,
 };
 

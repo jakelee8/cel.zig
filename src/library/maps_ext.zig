@@ -9,6 +9,7 @@ const Activation = @import("../eval/activation.zig").Activation;
 
 pub const maps_library = cel_env.Library{
     .name = "cel.lib.ext.maps",
+    .pure = true,
     .install = installMapsLibrary,
 };
 

@@ -10,6 +10,7 @@ const Activation = @import("../eval/activation.zig").Activation;
 
 pub const format_library = cel_env.Library{
     .name = "cel.lib.ext.format",
+    .pure = true,
     .install = installFormatLibrary,
 };
 

@@ -6,6 +6,7 @@ const limits = @import("../eval/limits.zig");
 
 pub const set_library = cel_env.Library{
     .name = "cel.lib.ext.sets",
+    .pure = true,
     .install = installSetLibrary,
 };
 

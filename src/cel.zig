@@ -469,6 +469,19 @@ test {
     _ = @import("type_value_test.zig");
 }
 
+test "each library of cel.zig says that its functions are pure" {
+    for ([_]Library{
+        strings, math, protos,  lists,  listsWith(.{ .max_range = 1 }), sets,      regex,          re2,                             json, maps,
+        format,  hash, network, semver, urls,                           jsonpatch, comprehensions, library.stdlib.standard_library,
+    }) |shipped| {
+        errdefer std.debug.print("library: {s}\n", .{shipped.name});
+        var environment = try Env.init(std.testing.allocator, &.{.{ .library = shipped }});
+        defer environment.deinit();
+        for (environment.overloads.items) |added| try std.testing.expectEqual(@as(?bool, true), added.pure);
+        for (environment.dynamic_functions.items) |added| try std.testing.expectEqual(@as(?bool, true), added.pure);
+    }
+}
+
 test "Type resolves builtins correctly" {
     var provider = try env.types.TypeProvider.init(std.testing.allocator);
     defer provider.deinit();

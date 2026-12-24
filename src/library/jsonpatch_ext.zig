@@ -7,6 +7,7 @@ const Activation = @import("../eval/activation.zig").Activation;
 
 pub const jsonpatch_library = cel_env.Library{
     .name = "cel.lib.ext.jsonpatch",
+    .pure = true,
     .install = installJsonPatchLibrary,
 };
 

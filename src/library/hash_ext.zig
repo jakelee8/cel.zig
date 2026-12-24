@@ -7,6 +7,7 @@ const Activation = @import("../eval/activation.zig").Activation;
 
 pub const hash_library = cel_env.Library{
     .name = "cel.lib.ext.hash",
+    .pure = true,
     .install = installHashLibrary,
 };
 

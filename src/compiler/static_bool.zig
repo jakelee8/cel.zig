@@ -19,19 +19,20 @@ pub const Bindings = struct {
     /// Identifiers that a comprehension binds: it gives them values only,
     /// where `cel.bind` can give an error.
     values: std.DynamicBitSetUnmanaged = .{},
-    /// Nodes that read a name from outside their own subtree: a binding of
-    /// an enclosing macro or, with `variables`, a declared variable.
+    /// Nodes that cannot be evaluated on their own: the subtree reads a
+    /// binding of an enclosing macro or, with `folding`, reads a declared
+    /// variable or calls a function or operator that is not declared pure.
     open: std.DynamicBitSetUnmanaged = .{},
 
-    /// `variables` also marks the reads of variables in `open`, which costs a
-    /// lookup per name.
-    pub fn init(allocator: std.mem.Allocator, program: *const Program, variables: bool) std.mem.Allocator.Error!Bindings {
+    /// `folding` marks in `open` what a compile cannot evaluate, which costs a
+    /// lookup per name and per call.
+    pub fn init(allocator: std.mem.Allocator, program: *const Program, folding: bool) std.mem.Allocator.Error!Bindings {
         var self: Bindings = .{};
         errdefer self.deinit(allocator);
         self.bound = try .initEmpty(allocator, program.ast.nodes.items.len);
         self.open = try .initEmpty(allocator, program.ast.nodes.items.len);
         self.values = try .initEmpty(allocator, program.ast.nodes.items.len);
-        var walk: Walk = .{ .allocator = allocator, .program = program, .out = &self, .variables = variables };
+        var walk: Walk = .{ .allocator = allocator, .program = program, .out = &self, .folding = folding };
         defer walk.scope.deinit(allocator);
         if (program.ast.root) |root| _ = try walk.node(root);
         return self;
@@ -51,25 +52,19 @@ pub const Bindings = struct {
     pub fn isClosed(self: *const Bindings, index: ast.Index) bool {
         return !self.open.isSet(@backingInt(index));
     }
-
-    /// Records that the node at `source` now also stands at `index`.
-    pub fn copy(self: *Bindings, index: ast.Index, source: ast.Index) void {
-        self.bound.setValue(@backingInt(index), self.binds(source));
-        self.open.setValue(@backingInt(index), !self.isClosed(source));
-        self.values.setValue(@backingInt(index), self.values.isSet(@backingInt(source)));
-    }
 };
 
-/// The lowest scope position that a subtree reads: 0 for a variable, i + 1
-/// for the binding at position i, `none` for neither. The position of a name or
-/// of a block is the number of both that were open when it was added.
+/// The lowest scope position that a subtree reads: 0 for a variable or for what
+/// a function that is not pure may read, i + 1 for the binding at position i,
+/// `none` for neither. The position of a name or of a block is the number of
+/// both that were open when it was added.
 const none = std.math.maxInt(usize);
 
 const Walk = struct {
     allocator: std.mem.Allocator,
     program: *const Program,
     out: *Bindings,
-    variables: bool,
+    folding: bool,
     /// Each binding.
     scope: scope_mod.Scope(Binding) = .{},
 
@@ -82,7 +77,7 @@ const Walk = struct {
     fn node(self: *Walk, index: ast.Index) std.mem.Allocator.Error!usize {
         const tree = &self.program.ast;
         const depth = self.position();
-        const lowest: usize = switch (tree.node(index).data) {
+        var lowest: usize = switch (tree.node(index).data) {
             .literal_int,
             .literal_uint,
             .literal_double,
@@ -122,6 +117,7 @@ const Walk = struct {
             .select => |select| @min(self.variable(index), try self.node(select.target)),
             .index => |access| @min(try self.node(access.target), try self.node(access.index)),
         };
+        if (self.folding and !isPure(self.program, index)) lowest = 0;
         if (lowest <= depth) self.out.open.set(@backingInt(index));
         return lowest;
     }
@@ -141,7 +137,7 @@ const Walk = struct {
 
     /// 0 when the node reads a declared variable, such as `a.b`.
     fn variable(self: *const Walk, index: ast.Index) usize {
-        if (!self.variables) return none;
+        if (!self.folding) return none;
         const name = self.program.nameAt(index) orelse return none;
         return if (name.found == .variable) 0 else none;
     }
@@ -207,6 +203,24 @@ const Walk = struct {
         return @min(low, try self.node(args[1]));
     }
 };
+
+/// Whether each function and operator that the node itself can run is declared
+/// pure.
+fn isPure(program: *const Program, index: ast.Index) bool {
+    const environment = program.env;
+    if (program.operator_resolution.items[@backingInt(index)]) |ref| {
+        return environment.overloadAt(ref).pure orelse false;
+    }
+    return switch (program.call_resolution.items[@backingInt(index)]) {
+        .custom => |resolved| environment.overloadAt(resolved.ref).pure orelse false,
+        .dynamic => |resolved| environment.dynamicFunctionAt(resolved.ref).pure orelse false,
+        .several => |several| for (program.candidates.items[several.start..][0..several.len]) |ref| {
+            if (!(environment.overloadAt(ref).pure orelse false)) break false;
+        } else if (several.dynamic) |ref| environment.dynamicFunctionAt(ref).pure orelse false else true,
+        // The language's own, and what is no call.
+        .none, .macro, .optional_or, .iter_var, .block_index, .enum_ctor => true,
+    };
+}
 
 /// Whether the expression at `index` is a name or a chain of selects from one.
 /// A select or a receiver call around such text reads as one dotted name, which

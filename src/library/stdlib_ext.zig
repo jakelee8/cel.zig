@@ -16,16 +16,19 @@ const max_format_precision = 100;
 
 pub const string_library = cel_env.Library{
     .name = "cel.lib.ext.strings",
+    .pure = true,
     .install = installStringLibrary,
 };
 
 pub const math_library = cel_env.Library{
     .name = "cel.lib.ext.math",
+    .pure = true,
     .install = installMathLibrary,
 };
 
 pub const proto_library = cel_env.Library{
     .name = "cel.lib.ext.proto",
+    .pure = true,
     .install = installProtoLibrary,
 };
 
