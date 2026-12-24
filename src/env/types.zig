@@ -1022,6 +1022,11 @@ test "displayName returns human-readable names" {
     defer arena.deinit();
     const b = arena.builtins;
 
+    // A type's name stands for it without a declaration, except for these.
+    try std.testing.expect(isBuiltinTypeDenotation("int"));
+    try std.testing.expect(!isBuiltinTypeDenotation("dyn"));
+    try std.testing.expect(!isBuiltinTypeDenotation("timestamp"));
+
     for ([_]struct { TypeRef, []const u8 }{
         .{ b.dyn_type, "dyn" },
         .{ b.null_type, "null_type" },
