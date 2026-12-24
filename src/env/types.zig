@@ -835,7 +835,7 @@ pub const TypeProvider = struct {
 
     // ---- helpers -----------------------------------------------------------
 
-    fn defaultFieldEncoding(self: *const TypeProvider, ty: TypeRef) !schema.FieldEncoding {
+    fn defaultFieldEncoding(self: *const TypeProvider, ty: TypeRef) error{UnsupportedSchemaType}!schema.FieldEncoding {
         return switch (self.spec(ty)) {
             .bool => .{ .singular = .{ .scalar = .bool } },
             .int => .{ .singular = .{ .scalar = .int64 } },
@@ -844,7 +844,27 @@ pub const TypeProvider = struct {
             .string => .{ .singular = .{ .scalar = .string } },
             .bytes => .{ .singular = .{ .scalar = .bytes } },
             .message => |name_str| .{ .singular = .{ .message = name_str } },
+            .list => |elem| .{ .repeated = .{ .element = try self.defaultElementEncoding(elem) } },
+            .map => |pair| .{ .map = .{
+                .key = switch (self.spec(pair.key)) {
+                    .bool => .bool,
+                    .int => .int64,
+                    .uint => .uint64,
+                    .string => .string,
+                    else => return error.UnsupportedSchemaType,
+                },
+                .value = try self.defaultElementEncoding(pair.value),
+            } },
             else => error.UnsupportedSchemaType,
+        };
+    }
+
+    /// The encoding of an element of a list or map field, which is no list or
+    /// map itself.
+    fn defaultElementEncoding(self: *const TypeProvider, ty: TypeRef) error{UnsupportedSchemaType}!schema.ProtoValueType {
+        return switch (self.spec(ty)) {
+            .list, .map => error.UnsupportedSchemaType,
+            else => (try self.defaultFieldEncoding(ty)).singular,
         };
     }
 };

@@ -544,6 +544,26 @@ test "message registers object with fields" {
     try std.testing.expect(environment.lookupVar("p") != null);
 }
 
+test "a field of cel.message can be a list or a map" {
+    var environment = try Env.init(std.testing.allocator, &.{
+        message("t.M", &.{
+            field("xs", ListType(IntType)),
+            field("m", MapType(StringType, UintType)),
+            field("ms", ListType(ObjectType("t.M"))),
+        }),
+    });
+    defer environment.deinit();
+    var activation = Activation.init(std.testing.allocator);
+    defer activation.deinit();
+    var program = try compile(std.testing.allocator, &environment,
+        \\t.M{xs: [1], m: {'a': 2u}, ms: [t.M{}]}.ms == [t.M{xs: [], m: {}}] &&
+        \\t.M{xs: [1]}.xs == [1] && t.M{m: {'a': 2u}}.m['a'] == 2u && !has(t.M{xs: []}.xs)
+    );
+    defer program.deinit();
+    const result = try program.evaluate(std.testing.allocator, &activation, .{});
+    try std.testing.expect(result.bool);
+}
+
 test "customTypes with external TypeProvider" {
     var provider = try std.testing.allocator.create(env.types.TypeProvider);
     provider.* = try env.types.TypeProvider.init(std.testing.allocator);
