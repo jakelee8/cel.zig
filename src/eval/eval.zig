@@ -942,16 +942,27 @@ const Evaluator = struct {
             return try mergeUnknownValues(self.allocator, args.items());
         }
 
+        return self.runCall(node_index, resolution, args.items());
+    }
+
+    /// Runs the function of a call over its argument values. A function of its
+    /// own, so that its frame is not part of the recursion over the arguments.
+    noinline fn runCall(
+        self: *Evaluator,
+        node_index: ast.Index,
+        resolution: compiler_program.CallResolution,
+        args: []const value.Value,
+    ) env.EvalError!value.Value {
         return switch (resolution) {
             .none => value.RuntimeError.NoMatchingOverload,
-            .enum_ctor => |enum_name| try self.evalEnumConstructor(enum_name, args.items()),
-            .custom => |resolved| try self.runOverload(resolved.ref, args.items()) orelse value.RuntimeError.NoMatchingOverload,
+            .enum_ctor => |enum_name| try self.evalEnumConstructor(enum_name, args),
+            .custom => |resolved| try self.runOverload(resolved.ref, args) orelse value.RuntimeError.NoMatchingOverload,
             .several => |several| blk: {
                 for (self.program.candidates.items[several.start..][0..several.len]) |ref| {
-                    if (try self.runOverload(ref, args.items())) |result| break :blk result;
+                    if (try self.runOverload(ref, args)) |result| break :blk result;
                 }
                 const ref = several.dynamic orelse return value.RuntimeError.NoMatchingOverload;
-                break :blk self.program.env.dynamicFunctionAt(ref).implementation(self.allocator, args.items());
+                break :blk self.program.env.dynamicFunctionAt(ref).implementation(self.allocator, args);
             },
             .dynamic => |resolved| blk: {
                 const func = self.program.env.dynamicFunctionAt(resolved.ref);
@@ -959,11 +970,11 @@ const Evaluator = struct {
                     const idx = @backingInt(node_index);
                     if (idx < self.program.prepared.items.len) {
                         if (self.program.prepared.items[idx]) |ctx| {
-                            break :blk pc.eval(self.allocator, ctx.ptr, args.items());
+                            break :blk pc.eval(self.allocator, ctx.ptr, args);
                         }
                     }
                 }
-                break :blk func.implementation(self.allocator, args.items());
+                break :blk func.implementation(self.allocator, args);
             },
             .macro => unreachable,
             .optional_or => unreachable,
@@ -1007,7 +1018,7 @@ const Evaluator = struct {
     /// Runs the static overload at `ref` when its parameters fit the values,
     /// else null. A static type can be wrong at run time, so no host function
     /// gets a value that it did not declare.
-    noinline fn runOverload(self: *Evaluator, ref: env.ResolutionRef, args: []const value.Value) env.EvalError!?value.Value {
+    fn runOverload(self: *Evaluator, ref: env.ResolutionRef, args: []const value.Value) env.EvalError!?value.Value {
         const found = self.program.env.declaredOverload(ref);
         for (found.decl.params, args) |param, arg| {
             if (!accepts(self.program.env, found.types, param, arg)) return null;
