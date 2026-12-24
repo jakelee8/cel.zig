@@ -124,6 +124,7 @@ pub fn constantFolding(
     _: *const Env,
 ) anyerror!void {
     const root = program.ast.root orelse return;
+    if (program.fixes_binding_type) return;
     var meter = limits.Meter.init(allocator, .{ .budget = folding_budget }).?;
     var iterations: u32 = 0;
     while (iterations < 100) : (iterations += 1) {

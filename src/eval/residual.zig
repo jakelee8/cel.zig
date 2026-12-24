@@ -48,7 +48,9 @@ pub fn residualize(
     var writer = unparse_mod.Writer{
         .allocator = allocator,
         .tree = &program.ast,
-        .override = overrideNode,
+        // Where a rewrite could drop what gives a binding its type, the text
+        // is the program as it stands.
+        .override = if (program.fixes_binding_type) null else overrideNode,
         .override_ctx = @ptrCast(&ctx),
     };
     errdefer writer.buffer.deinit(allocator);
@@ -2201,6 +2203,42 @@ test "no written value or wrapper nests deeper than the parse limit" {
     // `dyn(` around the branch would be one level too many.
     try expectWritten(&environment, &.{.{ "n", .{ .int = 1 } }}, "[[[true ? size(q) : 's']]]", "[[[true ? size(q) : \"s\"]]]");
     try expectWritten(&environment, &.{.{ "n", .{ .int = 1 } }}, "[[true ? size(q) : 's']]", "[[.dyn(size(q))]]");
+}
+
+test "no rewrite is made where a later part gives a binding its type" {
+    const allocator = std.testing.allocator;
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    _ = try environment.addFunction("kind", false, &.{try environment.types.listOf(b.string_type)}, b.bool_type, Pick.ofString);
+    _ = try environment.addFunction("kind", false, &.{try environment.types.listOf(b.int_type)}, b.bool_type, Pick.ofInt);
+    try environment.addVarTyped("u", b.bool_type);
+    var full = eval.Activation.init(allocator);
+    defer full.deinit();
+    try full.put("u", .{ .bool = false });
+    var partly = eval.Activation.init(allocator);
+    defer partly.deinit();
+    try partly.addUnknownVariable("u");
+
+    // Without the part that adds `[1]`, `kind(x)` takes the first overload.
+    for ([_][]const u8{
+        "cel.bind(x, [], (false && size(x + [1]) > 0) || kind(x))",
+        "cel.bind(x, [], (true ? 1 : size(x + [1])) == 1 && kind(x))",
+        "cel.block([[]], (false && size(cel.index(0) + [1]) > 0) || kind(cel.index(0)))",
+        "[[]].all(x, (false && size(x + [1]) > 0) || kind(x))",
+    }) |source| {
+        errdefer std.debug.print("expression: {s}\n", .{source});
+        var program = try checker.compile(allocator, &environment, source);
+        defer program.deinit();
+        try std.testing.expect(program.fixes_binding_type);
+        try expectDecides(&environment, source, &program, &full, &partly);
+    }
+    // A type that nothing fixes is `dyn` in every text, so the rewrites stay.
+    for ([_][]const u8{ "cel.bind(x, [], size(x))", "[].all(x, true)", "true ? [] : []" }) |source| {
+        var program = try checker.compile(allocator, &environment, source);
+        defer program.deinit();
+        try std.testing.expect(!program.fixes_binding_type and program.free_branches.count() == 0);
+    }
 }
 
 test "bindings that read the one before twice are residualized in linear time" {

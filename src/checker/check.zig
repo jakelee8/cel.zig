@@ -168,6 +168,7 @@ fn compileParsedMode(
 
     var free_branches: std.AutoHashMapUnmanaged(ast.Index, void) = .empty;
     errdefer free_branches.deinit(analysis_allocator);
+    var fixes_binding_type = false;
 
     // The static type of each node, `dyn` for one that is no expression of
     // its own, such as the name that a macro binds.
@@ -200,8 +201,10 @@ fn compileParsedMode(
                 typed_checker.scope.deinit(analysis_allocator);
                 typed_checker.type_mappings.deinit(analysis_allocator);
                 typed_checker.call_denotes.deinit(analysis_allocator);
+                typed_checker.open_types.deinit(analysis_allocator);
             }
             const raw_result = try typed_checker.check(tree.root.?);
+            fixes_binding_type = try typed_checker.judgeOpenTypes();
             try typed_checker.substituteNodeTypes();
             if (try typed_checker.denotes(tree.root.?)) |known| {
                 result_denotes = .{ .type = try typed_checker.substituteType(known.type, true), .depth = known.depth };
@@ -261,6 +264,7 @@ fn compileParsedMode(
         .result_denotes = result_denotes,
         .type_arguments = type_arguments,
         .free_branches = free_branches,
+        .fixes_binding_type = fixes_binding_type,
         .node_types = node_types,
         .type_overlay = if (keeps_overlay) overlay else null,
         .candidates = candidates,
@@ -644,6 +648,8 @@ const Checker = struct {
     /// The arguments that a call matched with a `type(T)` parameter.
     type_arguments: *std.AutoHashMapUnmanaged(ast.Index, void),
     free_branches: *std.AutoHashMapUnmanaged(ast.Index, void),
+    /// The types that held a free type parameter where they were read.
+    open_types: std.ArrayListUnmanaged(OpenType) = .empty,
     /// What the type value that a call returns denotes, when its declaration
     /// says it.
     call_denotes: std.AutoHashMapUnmanaged(ast.Index, types.Denoted) = .empty,
@@ -654,6 +660,41 @@ const Checker = struct {
     candidates: *std.ArrayListUnmanaged(env.ResolutionRef),
 
     pub const TypeMapping = typing.TypeMapping;
+
+    const OpenType = struct {
+        type: types.TypeRef,
+        /// What the text of the part alone would give it: `dyn` for each free
+        /// parameter.
+        alone: types.TypeRef,
+        /// The branch of a conditional, null for the value of a binding.
+        branch: ?ast.Index,
+    };
+
+    /// Notes the type of a branch or of the value of a binding when a type
+    /// parameter is free in it, which the rest of the expression can fix.
+    pub fn noteOpen(self: *Checker, ty: types.TypeRef, branch: ?ast.Index) Error!void {
+        if (!self.env.types.holdsTypeParam(try self.substituteType(ty, false))) return;
+        try self.open_types.append(self.allocator, .{ .type = ty, .alone = try self.substituteType(ty, true), .branch = branch });
+    }
+
+    /// `scope.pushName`, for the name that a macro binds.
+    pub fn bindName(self: *Checker, ref: BindingRef, ty: types.TypeRef) Error!void {
+        try self.noteOpen(ty, null);
+        try self.scope.pushName(self.allocator, ref, ty);
+    }
+
+    /// Records, of the noted types, each branch whose parameter the whole
+    /// expression fixed, and returns whether it fixed that of a binding.
+    fn judgeOpenTypes(self: *Checker) Error!bool {
+        var binding = false;
+        for (self.open_types.items) |open| {
+            if (try self.substituteType(open.type, true) == open.alone) continue;
+            if (open.branch) |branch| {
+                try self.free_branches.put(self.allocator, branch, {});
+            } else binding = true;
+        }
+        return binding;
+    }
 
     const StaticResolution = check_overload.StaticResolution();
 
@@ -953,13 +994,9 @@ const Checker = struct {
         return try self.joinTypes(then_ty, else_ty);
     }
 
-    /// Records a branch in whose own type a type parameter is free, which the
-    /// other branch can bind.
     fn checkBranch(self: *Checker, branch: ast.Index) Error!types.TypeRef {
         const ty = try self.check(branch);
-        if (self.env.types.holdsTypeParam(try self.substituteType(ty, false))) {
-            try self.free_branches.put(self.allocator, branch, {});
-        }
+        try self.noteOpen(ty, branch);
         return ty;
     }
 

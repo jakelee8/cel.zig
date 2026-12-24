@@ -47,7 +47,7 @@ pub fn checkBindMacro(comptime ErrorType: type, self: anytype, index: ast.Index,
     if (call.args.len != 3) return ErrorType.InvalidMacro;
     const binding_name = scope_mod.simpleIdent(self.ast, self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
     const binding_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
-    try self.scope.pushName(self.allocator, .{ .ident = binding_name }, binding_ty);
+    try self.bindName(.{ .ident = binding_name }, binding_ty);
     defer _ = self.scope.popName();
 
     const body_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 2]);
@@ -69,7 +69,9 @@ pub fn checkBlockMacro(comptime ErrorType: type, self: anytype, index: ast.Index
 
     for (0..bindings_range.len) |i| {
         const item = self.ast.list_items.items[bindings_range.start + i];
-        try self.scope.appendSlot(self.allocator, try self.check(item.value));
+        const slot_ty = try self.check(item.value);
+        try self.noteOpen(slot_ty, null);
+        try self.scope.appendSlot(self.allocator, slot_ty);
     }
 
     const body_ty = try self.check(body_index);
@@ -131,7 +133,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.scope.pushName(self.allocator, binding_name, binding_ty);
+        try self.bindName(binding_name, binding_ty);
         defer _ = self.scope.popName();
 
         const body_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
@@ -157,7 +159,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.scope.pushName(self.allocator, iter_name, element_ty);
+        try self.bindName(iter_name, element_ty);
         defer _ = self.scope.popName();
 
         const key_ty = try self.type_mappings.resolve(self.allocator, try self.check(self.ast.expr_ranges.items[call.args.start + 1]));
@@ -184,7 +186,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
                 else => return ErrorType.InvalidMacro,
             };
 
-            try self.scope.pushName(self.allocator, iter_name, element_ty);
+            try self.bindName(iter_name, element_ty);
             defer _ = self.scope.popName();
 
             const pred_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
@@ -218,9 +220,9 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.scope.pushName(self.allocator, first_name, bindings.first);
+        try self.bindName(first_name, bindings.first);
         defer _ = self.scope.popName();
-        try self.scope.pushName(self.allocator, second_name, bindings.second);
+        try self.bindName(second_name, bindings.second);
         defer _ = self.scope.popName();
 
         const pred_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 2]);
@@ -245,7 +247,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.scope.pushName(self.allocator, iter_name, element_ty);
+        try self.bindName(iter_name, element_ty);
         defer _ = self.scope.popName();
 
         const pred_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
@@ -270,7 +272,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.scope.pushName(self.allocator, iter_name, element_ty);
+        try self.bindName(iter_name, element_ty);
         defer _ = self.scope.popName();
 
         const result_ty = if (call.args.len == 2) blk: {
@@ -310,9 +312,9 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.scope.pushName(self.allocator, first_name, bindings.first);
+        try self.bindName(first_name, bindings.first);
         defer _ = self.scope.popName();
-        try self.scope.pushName(self.allocator, second_name, bindings.second);
+        try self.bindName(second_name, bindings.second);
         defer _ = self.scope.popName();
 
         const transform_index: ast.Index = if (call.args.len == 3)

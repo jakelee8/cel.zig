@@ -142,10 +142,13 @@ pub const Program = struct {
     /// rewrite replaces one: a name in its place could denote another type
     /// than the expression did.
     type_arguments: std.AutoHashMapUnmanaged(ast.Index, void) = .empty,
-    /// The branches of conditionals in whose own type a type parameter was
-    /// free, such as `[]` beside `[1]`. The text of one alone does not have the
-    /// type of its conditional, so no rewrite puts it there.
+    /// The branches of conditionals whose type the rest of the expression
+    /// fixed, such as `[]` beside `[1]`. The text of one alone does not have
+    /// the type of its conditional, so no rewrite puts it there.
     free_branches: std.AutoHashMapUnmanaged(ast.Index, void) = .empty,
+    /// Whether a later part fixed the type of a binding, as `x + [1]` does for
+    /// `cel.bind(x, [], ...)`. A rewrite could drop that part, so none is made.
+    fixes_binding_type: bool = false,
     /// The static type of each node, read through `nodeType`. A rewrite of a
     /// node moves or keeps it with the node.
     node_types: []types.TypeRef = &.{},
