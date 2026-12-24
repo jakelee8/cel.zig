@@ -417,45 +417,36 @@ const TestEnv = struct {
     }
 };
 
-test "isBoolish" {
+test "the predicates of single types" {
     var te = try TestEnv.init(std.testing.allocator);
     defer te.deinit();
     var ctx = TestContext.init(std.testing.allocator, &te);
     defer ctx.deinit();
     const b = te.types.builtins;
     const wrapped_bool = try te.types.wrapperOf(b.bool_type);
+    const wrapped_int = try te.types.wrapperOf(b.int_type);
 
-    const true_cases = [_]types.TypeRef{ b.bool_type, b.dyn_type, wrapped_bool };
-    for (true_cases) |ty| try std.testing.expect(isBoolish(&ctx, ty));
+    for ([_]types.TypeRef{ b.bool_type, b.dyn_type, wrapped_bool }) |ty| try std.testing.expect(isBoolish(&ctx, ty));
+    for ([_]types.TypeRef{ b.int_type, b.string_type, b.double_type, b.uint_type, b.bytes_type, b.null_type }) |ty| {
+        try std.testing.expect(!isBoolish(&ctx, ty));
+    }
+    for ([_]types.TypeRef{ b.int_type, b.uint_type, b.bool_type, b.string_type, b.dyn_type }) |ty| {
+        try std.testing.expect(isValidMapKey(&ctx, ty));
+    }
+    for ([_]types.TypeRef{ b.double_type, b.bytes_type, b.null_type }) |ty| try std.testing.expect(!isValidMapKey(&ctx, ty));
+    for ([_]types.TypeRef{ b.dyn_type, b.null_type, b.timestamp_type, b.duration_type, wrapped_int }) |ty| {
+        try std.testing.expect(isNullableType(&ctx, ty));
+    }
+    for ([_]types.TypeRef{ b.int_type, b.string_type, b.bool_type, b.uint_type, b.double_type }) |ty| {
+        try std.testing.expect(!isNullableType(&ctx, ty));
+    }
 
-    const false_cases = [_]types.TypeRef{ b.int_type, b.string_type, b.double_type, b.uint_type, b.bytes_type, b.null_type };
-    for (false_cases) |ty| try std.testing.expect(!isBoolish(&ctx, ty));
-}
-
-test "unwrapWrapperType" {
-    var te = try TestEnv.init(std.testing.allocator);
-    defer te.deinit();
-    var ctx = TestContext.init(std.testing.allocator, &te);
-    defer ctx.deinit();
-    const b = te.types.builtins;
-
-    const wrapped = try te.types.wrapperOf(b.int_type);
-    try std.testing.expectEqual(b.int_type, unwrapWrapperType(&ctx, wrapped).?);
-    try std.testing.expectEqual(@as(?types.TypeRef, null), unwrapWrapperType(&ctx, b.int_type));
-    try std.testing.expectEqual(@as(?types.TypeRef, null), unwrapWrapperType(&ctx, b.string_type));
-}
-
-test "optionalInnerType" {
-    var te = try TestEnv.init(std.testing.allocator);
-    defer te.deinit();
-    var ctx = TestContext.init(std.testing.allocator, &te);
-    defer ctx.deinit();
-    const b = te.types.builtins;
-
-    const opt = try te.types.optionalOf(b.string_type);
-    try std.testing.expectEqual(b.string_type, optionalInnerType(&ctx, opt).?);
-    try std.testing.expectEqual(@as(?types.TypeRef, null), optionalInnerType(&ctx, b.int_type));
-    try std.testing.expectEqual(@as(?types.TypeRef, null), optionalInnerType(&ctx, b.string_type));
+    try std.testing.expectEqual(b.int_type, unwrapWrapperType(&ctx, wrapped_int).?);
+    try std.testing.expectEqual(null, unwrapWrapperType(&ctx, b.int_type));
+    try std.testing.expectEqual(null, unwrapWrapperType(&ctx, b.string_type));
+    try std.testing.expectEqual(b.string_type, optionalInnerType(&ctx, try te.types.optionalOf(b.string_type)).?);
+    try std.testing.expectEqual(null, optionalInnerType(&ctx, b.int_type));
+    try std.testing.expectEqual(null, optionalInnerType(&ctx, b.string_type));
 }
 
 test "joinTypes" {
@@ -515,35 +506,6 @@ test "isAssignableType" {
         ctx.type_mappings.rollback(0);
         try std.testing.expect(!try isAssignableType(anyerror, &ctx, case.expected, case.actual));
     }
-}
-
-test "isValidMapKey" {
-    var te = try TestEnv.init(std.testing.allocator);
-    defer te.deinit();
-    var ctx = TestContext.init(std.testing.allocator, &te);
-    defer ctx.deinit();
-    const b = te.types.builtins;
-
-    const valid = [_]types.TypeRef{ b.int_type, b.uint_type, b.bool_type, b.string_type, b.dyn_type };
-    for (valid) |ty| try std.testing.expect(isValidMapKey(&ctx, ty));
-
-    const invalid = [_]types.TypeRef{ b.double_type, b.bytes_type, b.null_type };
-    for (invalid) |ty| try std.testing.expect(!isValidMapKey(&ctx, ty));
-}
-
-test "isNullableType" {
-    var te = try TestEnv.init(std.testing.allocator);
-    defer te.deinit();
-    var ctx = TestContext.init(std.testing.allocator, &te);
-    defer ctx.deinit();
-    const b = te.types.builtins;
-    const wrapped = try te.types.wrapperOf(b.int_type);
-
-    const nullable = [_]types.TypeRef{ b.dyn_type, b.null_type, b.timestamp_type, b.duration_type, wrapped };
-    for (nullable) |ty| try std.testing.expect(isNullableType(&ctx, ty));
-
-    const non_nullable = [_]types.TypeRef{ b.int_type, b.string_type, b.bool_type, b.uint_type, b.double_type };
-    for (non_nullable) |ty| try std.testing.expect(!isNullableType(&ctx, ty));
 }
 
 test "isEqualOrLessSpecific" {

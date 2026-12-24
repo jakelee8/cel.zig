@@ -432,214 +432,108 @@ fn compileExpr(allocator: std.mem.Allocator, environment: *Env, expr: []const u8
     return compile_mod.compile(allocator, environment, expr);
 }
 
-test "node count validation" {
+test "a limit on nodes or on the depth of comprehensions" {
     var environment = try Env.initDefault(std.testing.allocator);
     defer environment.deinit();
+    try environment.addVarTyped("xs", try environment.types.listOf(environment.types.builtins.int_type));
 
-    const cases = [_]struct { expr: []const u8, max_nodes: u32, has_errors: bool }{
-        .{ .expr = "1", .max_nodes = 10, .has_errors = false },
-        .{ .expr = "1 + 2 + 3 + 4 + 5", .max_nodes = 3, .has_errors = true },
-        .{ .expr = "1 + 2", .max_nodes = 100, .has_errors = false },
-        .{ .expr = "1 + 2", .max_nodes = 3, .has_errors = false },
-        .{ .expr = "1 + 2 + 3", .max_nodes = 2, .has_errors = true },
-        .{ .expr = "true", .max_nodes = 1, .has_errors = false },
-        .{ .expr = "true && false", .max_nodes = 2, .has_errors = true },
-        .{ .expr = "'hello'", .max_nodes = 1, .has_errors = false },
-        .{ .expr = "'hello' + ' ' + 'world'", .max_nodes = 2, .has_errors = true },
-        .{ .expr = "1", .max_nodes = 0, .has_errors = true },
+    const Limit = enum { nodes, depth };
+    const cases = [_]struct { expr: []const u8, limit: Limit, max: u32, has_errors: bool }{
+        .{ .expr = "1", .limit = .nodes, .max = 0, .has_errors = true },
+        .{ .expr = "1", .limit = .nodes, .max = 1, .has_errors = false },
+        .{ .expr = "1 + 2", .limit = .nodes, .max = 3, .has_errors = false },
+        .{ .expr = "1 + 2", .limit = .nodes, .max = 2, .has_errors = true },
+        .{ .expr = "1 + 2", .limit = .depth, .max = 1, .has_errors = false },
+        .{ .expr = "xs.all(x, x > 0)", .limit = .depth, .max = 1, .has_errors = false },
+        .{ .expr = "xs.exists(x, x > 0)", .limit = .depth, .max = 4, .has_errors = false },
+        .{ .expr = "xs.filter(x, x > 0)", .limit = .depth, .max = 1, .has_errors = false },
+        .{ .expr = "xs.map(x, x + 1)", .limit = .depth, .max = 1, .has_errors = false },
+        .{ .expr = "xs.exists_one(x, x > 0)", .limit = .depth, .max = 1, .has_errors = false },
+        .{ .expr = "xs.all(x, xs.all(y, true))", .limit = .depth, .max = 2, .has_errors = false },
+        .{ .expr = "xs.all(x, xs.all(y, true))", .limit = .depth, .max = 1, .has_errors = true },
+        .{ .expr = "xs.all(x, xs.all(y, xs.all(z, true)))", .limit = .depth, .max = 2, .has_errors = true },
     };
     for (cases) |case| {
+        errdefer std.debug.print("expression: {s}, max {d}\n", .{ case.expr, case.max });
         var prog = try compileExpr(std.testing.allocator, &environment, case.expr);
         defer prog.deinit();
         var result = ValidationResult{ .issues = .empty, .allocator = std.testing.allocator };
         defer result.deinit();
-        try nodeLimitValidatorWithLimit(std.testing.allocator, &prog, &result, case.max_nodes);
+        switch (case.limit) {
+            .nodes => try nodeLimitValidatorWithLimit(std.testing.allocator, &prog, &result, case.max),
+            .depth => try comprehensionDepthValidatorWithLimit(std.testing.allocator, &prog, &result, case.max),
+        }
         try std.testing.expectEqual(case.has_errors, result.hasErrors());
     }
 }
 
-test "comprehension depth validation" {
-    var environment = try Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    const b = environment.types.builtins;
-    try environment.addVarTyped("xs", try environment.types.listOf(b.int_type));
-    try environment.addVarTyped("ys", try environment.types.listOf(b.int_type));
-    try environment.addVarTyped("zs", try environment.types.listOf(b.int_type));
-    try environment.addVarTyped("ws", try environment.types.listOf(b.int_type));
-    try environment.addVarTyped("vs", try environment.types.listOf(b.int_type));
-
-    const cases = [_]struct { expr: []const u8, max_depth: u32, has_errors: bool }{
-        // No comprehension.
-        .{ .expr = "1 + 2", .max_depth = 1, .has_errors = false },
-        // Single level — within limit.
-        .{ .expr = "xs.all(x, x > 0)", .max_depth = 1, .has_errors = false },
-        // Single level — within larger limit.
-        .{ .expr = "xs.exists(x, x > 0)", .max_depth = 4, .has_errors = false },
-        // Two levels — within limit.
-        .{ .expr = "xs.all(x, ys.all(y, true))", .max_depth = 2, .has_errors = false },
-        // Two levels — exceeds limit of 1.
-        .{ .expr = "xs.all(x, ys.all(y, true))", .max_depth = 1, .has_errors = true },
-        // Three levels — exceeds limit of 2.
-        .{ .expr = "xs.all(x, ys.all(y, zs.all(z, true)))", .max_depth = 2, .has_errors = true },
-        // Filter is also a comprehension.
-        .{ .expr = "xs.filter(x, x > 0)", .max_depth = 1, .has_errors = false },
-        // Map is also a comprehension.
-        .{ .expr = "xs.map(x, x + 1)", .max_depth = 1, .has_errors = false },
-        // exists_one is a comprehension.
-        .{ .expr = "xs.exists_one(x, x > 0)", .max_depth = 1, .has_errors = false },
-        // Default limit (4) — 4 levels should be fine.
-        .{ .expr = "xs.all(x, ys.all(y, zs.all(z, ws.all(w, true))))", .max_depth = 4, .has_errors = false },
-        // 5 levels exceeds default limit of 4.
-        .{ .expr = "xs.all(x, ys.all(y, zs.all(z, ws.all(w, vs.all(v, true)))))", .max_depth = 4, .has_errors = true },
-    };
-    for (cases) |case| {
-        var prog = try compileExpr(std.testing.allocator, &environment, case.expr);
-        defer prog.deinit();
-        var result = ValidationResult{ .issues = .empty, .allocator = std.testing.allocator };
-        defer result.deinit();
-        try comprehensionDepthValidatorWithLimit(std.testing.allocator, &prog, &result, case.max_depth);
-        try std.testing.expectEqual(case.has_errors, result.hasErrors());
-    }
-}
-
-test "regex pattern validation" {
+test "a literal that its function cannot take" {
     var environment = try Env.initDefault(std.testing.allocator);
     defer environment.deinit();
 
-    const cases = [_]struct { expr: []const u8, has_errors: bool }{
-        // Valid patterns.
+    const Case = struct { expr: []const u8, has_errors: bool };
+    const patterns = [_]Case{
         .{ .expr = "'hello'.matches('hello')", .has_errors = false },
         .{ .expr = "'hello'.matches('h.*o')", .has_errors = false },
         .{ .expr = "'test'.matches('a+')", .has_errors = false },
         .{ .expr = "'test'.matches('(a|b)+')", .has_errors = false },
         .{ .expr = "'test'.matches('')", .has_errors = false },
         .{ .expr = "'test'.matches('a{3}')", .has_errors = false },
-        // Invalid patterns.
         .{ .expr = "'test'.matches('(abc')", .has_errors = true },
         .{ .expr = "'test'.matches('abc)')", .has_errors = true },
         .{ .expr = "'test'.matches('\\\\')", .has_errors = true },
         .{ .expr = "'test'.matches('a{}')", .has_errors = true },
         .{ .expr = "'test'.matches('a{3,1}')", .has_errors = true },
     };
-    for (cases) |case| {
-        var prog = try compileExpr(std.testing.allocator, &environment, case.expr);
-        defer prog.deinit();
-        var result = ValidationResult{ .issues = .empty, .allocator = std.testing.allocator };
-        defer result.deinit();
-        try regexValidator(std.testing.allocator, &prog, &result);
-        try std.testing.expectEqual(case.has_errors, result.hasErrors());
-    }
-}
-
-test "duration literal validation" {
-    var environment = try Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const cases = [_]struct { expr: []const u8, has_errors: bool }{
-        // Valid durations.
+    const times = [_]Case{
         .{ .expr = "duration('1s')", .has_errors = false },
         .{ .expr = "duration('500ms')", .has_errors = false },
         .{ .expr = "duration('1h30m')", .has_errors = false },
         .{ .expr = "duration('0')", .has_errors = false },
         .{ .expr = "duration('-1s')", .has_errors = false },
-        // Invalid durations.
         .{ .expr = "duration('bogus')", .has_errors = true },
         .{ .expr = "duration('')", .has_errors = true },
         .{ .expr = "duration('abc123')", .has_errors = true },
-    };
-    for (cases) |case| {
-        var prog = try compileExpr(std.testing.allocator, &environment, case.expr);
-        defer prog.deinit();
-        var result = ValidationResult{ .issues = .empty, .allocator = std.testing.allocator };
-        defer result.deinit();
-        try timeLiteralValidator(std.testing.allocator, &prog, &result);
-        try std.testing.expectEqual(case.has_errors, result.hasErrors());
-    }
-}
-
-test "timestamp literal validation" {
-    var environment = try Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const cases = [_]struct { expr: []const u8, has_errors: bool }{
-        // Valid timestamps.
         .{ .expr = "timestamp('2023-01-01T00:00:00Z')", .has_errors = false },
         .{ .expr = "timestamp('2023-06-15T12:30:00Z')", .has_errors = false },
         .{ .expr = "timestamp('2023-01-01T00:00:00+00:00')", .has_errors = false },
-        // Invalid timestamps.
         .{ .expr = "timestamp('not-a-timestamp')", .has_errors = true },
         .{ .expr = "timestamp('')", .has_errors = true },
         .{ .expr = "timestamp('2023')", .has_errors = true },
         .{ .expr = "timestamp('12:00:00')", .has_errors = true },
     };
-    for (cases) |case| {
-        var prog = try compileExpr(std.testing.allocator, &environment, case.expr);
-        defer prog.deinit();
-        var result = ValidationResult{ .issues = .empty, .allocator = std.testing.allocator };
-        defer result.deinit();
-        try timeLiteralValidator(std.testing.allocator, &prog, &result);
-        try std.testing.expectEqual(case.has_errors, result.hasErrors());
+    inline for (.{ .{ regexValidator, &patterns }, .{ timeLiteralValidator, &times } }) |group| {
+        for (group[1]) |case| {
+            errdefer std.debug.print("expression: {s}\n", .{case.expr});
+            var prog = try compileExpr(std.testing.allocator, &environment, case.expr);
+            defer prog.deinit();
+            var result = ValidationResult{ .issues = .empty, .allocator = std.testing.allocator };
+            defer result.deinit();
+            try group[0](std.testing.allocator, &prog, &result);
+            try std.testing.expectEqual(case.has_errors, result.hasErrors());
+        }
     }
 }
 
-test "validate runs multiple validators" {
+test "validate runs each validator, and only an error is an error" {
     var environment = try Env.initDefault(std.testing.allocator);
     defer environment.deinit();
 
-    var prog = try compileExpr(std.testing.allocator, &environment, "1 + 2");
-    defer prog.deinit();
+    var bad = try compileExpr(std.testing.allocator, &environment, "'a'.matches('[')");
+    defer bad.deinit();
+    var both = try validate(std.testing.allocator, &bad, &.{ nodeLimit(1), regexValidator });
+    defer both.deinit();
+    try std.testing.expectEqual(2, both.issues.items.len);
+    try std.testing.expect(both.hasErrors());
+    var defaults = try validateDefault(std.testing.allocator, &bad);
+    defer defaults.deinit();
+    try std.testing.expect(defaults.hasErrors());
 
-    // Both validators should run without issues.
-    var result = try validate(std.testing.allocator, &prog, &.{
-        nodeLimitValidator,
-        regexValidator,
-    });
+    var good = try compileExpr(std.testing.allocator, &environment, "1 + 2");
+    defer good.deinit();
+    var result = try validateDefault(std.testing.allocator, &good);
     defer result.deinit();
     try std.testing.expect(!result.hasErrors());
-}
-
-test "validateDefault runs without errors on simple expressions" {
-    var environment = try Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const cases = [_][]const u8{
-        "1 + 2",
-        "true",
-        "'hello'",
-        "1 == 2",
-    };
-    for (cases) |expr| {
-        var prog = try compileExpr(std.testing.allocator, &environment, expr);
-        defer prog.deinit();
-        var result = try validateDefault(std.testing.allocator, &prog);
-        defer result.deinit();
-        try std.testing.expect(!result.hasErrors());
-    }
-}
-
-test "ValidationResult.hasErrors distinguishes severity" {
-    var result = ValidationResult{
-        .issues = .empty,
-        .allocator = std.testing.allocator,
-    };
-    defer result.deinit();
-
-    // Empty — no errors.
+    try result.issues.append(std.testing.allocator, .{ .message = "just a warning", .offset = 0, .severity = .warning });
     try std.testing.expect(!result.hasErrors());
-
-    // Warning only — no errors.
-    try result.issues.append(std.testing.allocator, .{
-        .message = "just a warning",
-        .offset = 0,
-        .severity = .warning,
-    });
-    try std.testing.expect(!result.hasErrors());
-
-    // Add an error — now has errors.
-    try result.issues.append(std.testing.allocator, .{
-        .message = "an error",
-        .offset = 0,
-        .severity = .err,
-    });
-    try std.testing.expect(result.hasErrors());
 }

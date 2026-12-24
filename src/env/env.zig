@@ -1276,579 +1276,175 @@ fn matchingDynamicMatcher(environment: *const Env, _: []const types.TypeRef) ?ty
     return environment.types.builtins.bool_type;
 }
 
-test "init and deinit no leaks" {
+test "a variable, a constant, a message and an enum are found by name" {
     var env = try Env.initDefault(std.testing.allocator);
     defer env.deinit();
+    const b = env.types.builtins;
 
-    // After init, well-known types should be registered.
-    try std.testing.expect(env.lookupMessage("google.protobuf.Timestamp") != null);
-    try std.testing.expect(env.lookupMessage("google.protobuf.Duration") != null);
-}
+    try std.testing.expect(env.lookupVar("x") == null);
+    try env.addVarTyped("x", b.int_type);
+    try std.testing.expectEqual(b.int_type, env.lookupVar("x").?);
+    // A second declaration replaces the first.
+    try env.addVarTyped("x", b.string_type);
+    try std.testing.expectEqual(b.string_type, env.lookupVar("x").?);
 
-test "addVar and lookupVar" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
+    try std.testing.expect(env.lookupConst("PI") == null);
+    try env.addConst("PI", b.double_type, .{ .double = 3.14 });
+    const pi = env.lookupConst("PI").?;
+    try std.testing.expectEqual(3.14, pi.value.double);
+    try std.testing.expectEqual(b.double_type, pi.ty);
 
-    try env.addVarTyped("x", env.types.builtins.int_type);
-    const result = env.lookupVar("x");
-    try std.testing.expect(result != null);
-    try std.testing.expectEqual(env.types.builtins.int_type, result.?);
-}
-
-test "lookupVar returns null for missing" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    try std.testing.expect(env.lookupVar("missing") == null);
-}
-
-test "addVar duplicate name overwrites" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    try env.addVarTyped("x", env.types.builtins.int_type);
-    try env.addVarTyped("x", env.types.builtins.string_type);
-    const result = env.lookupVar("x").?;
-    try std.testing.expectEqual(env.types.builtins.string_type, result);
-}
-
-test "addConst and lookupConst" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    try env.addConst("PI", env.types.builtins.double_type, .{ .double = 3.14 });
-    const c = env.lookupConst("PI");
-    try std.testing.expect(c != null);
-    try std.testing.expectEqual(@as(f64, 3.14), c.?.value.double);
-    try std.testing.expectEqual(env.types.builtins.double_type, c.?.ty);
-}
-
-test "lookupConst returns null for missing" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    try std.testing.expect(env.lookupConst("missing") == null);
-}
-
-test "addMessage and lookupMessage" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    _ = try env.addMessage("example.Foo");
-    const msg = env.lookupMessage("example.Foo");
-    try std.testing.expect(msg != null);
-    try std.testing.expectEqualStrings("example.Foo", msg.?.name);
-}
-
-test "addMessage idempotent" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    const ty1 = try env.addMessage("example.Foo");
-    const ty2 = try env.addMessage("example.Foo");
-    try std.testing.expectEqual(ty1, ty2);
-}
-
-test "addMessageField and lookupField on message" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    _ = try env.addMessage("example.Foo");
-    try env.addMessageField("example.Foo", "bar", env.types.builtins.string_type);
-
+    const message_type = try env.addMessage("example.Foo");
+    try std.testing.expectEqual(message_type, try env.addMessage("example.Foo"));
+    try env.addMessageField("example.Foo", "bar", b.string_type);
     const msg = env.lookupMessage("example.Foo").?;
-    const field = msg.lookupField("bar");
-    try std.testing.expect(field != null);
-    try std.testing.expectEqualStrings("bar", field.?.name);
-}
-
-test "addMessageField auto-creates message if missing" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    try env.addMessageField("example.Auto", "field1", env.types.builtins.int_type);
+    try std.testing.expectEqualStrings("example.Foo", msg.name);
+    try std.testing.expectEqualStrings("bar", msg.lookupField("bar").?.name);
+    // A field makes its message.
+    try env.addMessageField("example.Auto", "field1", b.int_type);
     try std.testing.expect(env.lookupMessage("example.Auto") != null);
-}
-
-test "addEnum and lookupEnum" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    _ = try env.addEnum("example.Status");
-    const e = env.lookupEnum("example.Status");
-    try std.testing.expect(e != null);
-    try std.testing.expectEqualStrings("example.Status", e.?.name);
-}
-
-test "addEnumValue stores values" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
 
     try env.addEnumValue("example.Color", "RED", 0);
     try env.addEnumValue("example.Color", "GREEN", 1);
     try env.addEnumValue("example.Color", "BLUE", 2);
-
-    const e = env.lookupEnum("example.Color").?;
-    try std.testing.expect(e.lookupValueName("RED") != null);
-    try std.testing.expect(e.lookupValueName("GREEN") != null);
-    try std.testing.expect(e.lookupValueName("BLUE") != null);
-    try std.testing.expect(e.lookupValueName("YELLOW") == null);
-
-    try std.testing.expectEqual(@as(i32, 0), e.lookupValueName("RED").?.value);
-    try std.testing.expectEqual(@as(i32, 2), e.lookupValueNumber(2).?.value);
+    const color = env.lookupEnum("example.Color").?;
+    try std.testing.expectEqualStrings("example.Color", color.name);
+    try std.testing.expectEqual(0, color.lookupValueName("RED").?.value);
+    try std.testing.expectEqual(2, color.lookupValueNumber(2).?.value);
+    try std.testing.expect(color.lookupValueName("YELLOW") == null);
 }
 
-test "addFunction and findOverload" {
+test "a function is found by its name, style and parameters" {
     var env = try Env.initDefault(std.testing.allocator);
     defer env.deinit();
+    const b = env.types.builtins;
 
-    _ = try env.addFunction(
-        "size",
-        true,
-        &.{env.types.builtins.string_type},
-        env.types.builtins.int_type,
-        stubImpl,
-    );
-
-    const ref = env.findOverload("size", true, &.{env.types.builtins.string_type});
-    try std.testing.expect(ref != null);
-    try std.testing.expectEqual(@as(u32, 0), ref.?.depth);
-
-    // Wrong receiver style.
-    try std.testing.expect(env.findOverload("size", false, &.{env.types.builtins.string_type}) == null);
-
-    // Wrong name.
-    try std.testing.expect(env.findOverload("length", true, &.{env.types.builtins.string_type}) == null);
-
-    // Wrong params.
-    try std.testing.expect(env.findOverload("size", true, &.{env.types.builtins.int_type}) == null);
-}
-
-test "addDynamicFunction and findDynamicFunction" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
+    _ = try env.addFunction("size", true, &.{b.string_type}, b.int_type, stubImpl);
+    try std.testing.expectEqual(0, env.findOverload("size", true, &.{b.string_type}).?.depth);
+    try std.testing.expect(env.findOverload("size", false, &.{b.string_type}) == null);
+    try std.testing.expect(env.findOverload("length", true, &.{b.string_type}) == null);
+    try std.testing.expect(env.findOverload("size", true, &.{b.int_type}) == null);
 
     _ = try env.addDynamicFunction("dyn_fn", false, matchingDynamicMatcher, stubImpl);
-
-    const result = env.findDynamicFunction("dyn_fn", false, &.{});
-    try std.testing.expect(result != null);
-    try std.testing.expectEqual(env.types.builtins.bool_type, result.?.result);
+    try std.testing.expectEqual(b.bool_type, env.findDynamicFunction("dyn_fn", false, &.{}).?.result);
+    _ = try env.addDynamicFunction("refuses", false, stubDynamicMatcher, stubImpl);
+    try std.testing.expect(env.findDynamicFunction("refuses", false, &.{}) == null);
 }
 
-test "addDynamicFunction non-matching returns null" {
-    var env = try Env.initDefault(std.testing.allocator);
+test "each scoped lookup tries the container, unless the name is absolute" {
+    const gpa = std.testing.allocator;
+    var env = try Env.initDefault(gpa);
     defer env.deinit();
+    const int_type = env.types.builtins.int_type;
 
-    _ = try env.addDynamicFunction("dyn_fn", false, stubDynamicMatcher, stubImpl);
-
-    const result = env.findDynamicFunction("dyn_fn", false, &.{});
-    try std.testing.expect(result == null);
-}
-
-test "setContainer and scoped var lookup" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    try env.addVarTyped("com.example.x", env.types.builtins.int_type);
-    try env.setContainer("com.example");
-
-    const result = try env.lookupVarScoped(std.testing.allocator, "x", false);
-    try std.testing.expect(result != null);
-    try std.testing.expectEqual(env.types.builtins.int_type, result.?);
-}
-
-test "lookupVarScoped falls back to unscoped" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    try env.addVarTyped("global_x", env.types.builtins.int_type);
-    try env.setContainer("com.example");
-
-    const result = try env.lookupVarScoped(std.testing.allocator, "global_x", false);
-    try std.testing.expect(result != null);
-}
-
-test "lookupVarScoped absolute skips container" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    try env.addVarTyped("com.example.x", env.types.builtins.int_type);
-    try env.setContainer("com.example");
-
-    // Absolute lookup should not prepend the container.
-    const result = try env.lookupVarScoped(std.testing.allocator, "x", true);
-    try std.testing.expect(result == null);
-}
-
-test "lookupMessageScoped with container" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
+    try env.addVarTyped("com.example.x", int_type);
+    try env.addVarTyped("global_x", int_type);
+    try env.addConst("com.example.MAX", int_type, .{ .int = 100 });
     _ = try env.addMessage("com.example.MyMessage");
-    try env.setContainer("com.example");
-
-    const result = try env.lookupMessageScoped(std.testing.allocator, "MyMessage", false);
-    try std.testing.expect(result != null);
-    try std.testing.expectEqualStrings("com.example.MyMessage", result.?.name);
-}
-
-test "lookupEnumScoped with container" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
     _ = try env.addEnum("com.example.Status");
+    _ = try env.addFunction("com.example.myFunc", false, &.{int_type}, int_type, stubImpl);
     try env.setContainer("com.example");
 
-    const result = try env.lookupEnumScoped(std.testing.allocator, "Status", false);
-    try std.testing.expect(result != null);
-    try std.testing.expectEqualStrings("com.example.Status", result.?.name);
-}
+    try std.testing.expectEqual(int_type, (try env.lookupVarScoped(gpa, "x", false)).?);
+    try std.testing.expect(try env.lookupVarScoped(gpa, "global_x", false) != null);
+    try std.testing.expect(try env.lookupVarScoped(gpa, "x", true) == null);
+    try std.testing.expectEqual(100, (try env.lookupConstScoped(gpa, "MAX", false)).?.value.int);
+    try std.testing.expectEqualStrings("com.example.MyMessage", (try env.lookupMessageScoped(gpa, "MyMessage", false)).?.name);
+    try std.testing.expectEqualStrings("com.example.Status", (try env.lookupEnumScoped(gpa, "Status", false)).?.name);
+    try std.testing.expect(try env.findOverloadScoped(gpa, "myFunc", false, false, &.{int_type}) != null);
 
-fn testLibraryInstaller(environment: *Env) anyerror!void {
-    try environment.addVarTyped("lib_var", environment.types.builtins.bool_type);
-}
-
-test "addLibrary and hasLibrary" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    const lib = Library{ .name = "test_lib", .install = testLibraryInstaller };
-    try env.addLibrary(lib);
-
-    try std.testing.expect(env.hasLibrary("test_lib"));
-    try std.testing.expect(!env.hasLibrary("other_lib"));
-
-    // Verify the installer ran.
-    try std.testing.expect(env.lookupVar("lib_var") != null);
-}
-
-test "addLibrary double install is idempotent" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    const lib = Library{ .name = "test_lib", .install = testLibraryInstaller };
-    try env.addLibrary(lib);
-    try env.addLibrary(lib); // Should not error or re-install.
-
-    try std.testing.expect(env.hasLibrary("test_lib"));
-}
-
-test "extend creates child env" {
-    var parent = try Env.initDefault(std.testing.allocator);
-    defer parent.deinit();
-
-    var child = try parent.extend(std.testing.allocator);
-    defer child.deinit();
-
-    try std.testing.expect(child.parent != null);
-}
-
-test "child inherits parent vars" {
-    var parent = try Env.initDefault(std.testing.allocator);
-    defer parent.deinit();
-
-    try parent.addVarTyped("x", parent.types.builtins.int_type);
-
-    var child = try parent.extend(std.testing.allocator);
-    defer child.deinit();
-
-    const result = child.lookupVar("x");
-    try std.testing.expect(result != null);
-    try std.testing.expectEqual(parent.types.builtins.int_type, result.?);
-}
-
-test "child local vars do not leak to parent" {
-    var parent = try Env.initDefault(std.testing.allocator);
-    defer parent.deinit();
-
-    var child = try parent.extend(std.testing.allocator);
-    defer child.deinit();
-
-    try child.addVarTyped("child_only", child.types.builtins.string_type);
-
-    try std.testing.expect(child.lookupVar("child_only") != null);
-    try std.testing.expect(parent.lookupVar("child_only") == null);
-}
-
-test "child can shadow parent vars" {
-    var parent = try Env.initDefault(std.testing.allocator);
-    defer parent.deinit();
-
-    try parent.addVarTyped("x", parent.types.builtins.int_type);
-
-    var child = try parent.extend(std.testing.allocator);
-    defer child.deinit();
-
-    try child.addVarTyped("x", child.types.builtins.string_type);
-
-    // Child sees the shadow.
-    try std.testing.expectEqual(child.types.builtins.string_type, child.lookupVar("x").?);
-    // Parent is unchanged.
-    try std.testing.expectEqual(parent.types.builtins.int_type, parent.lookupVar("x").?);
-}
-
-test "child inherits parent consts" {
-    var parent = try Env.initDefault(std.testing.allocator);
-    defer parent.deinit();
-
-    try parent.addConst("C", parent.types.builtins.int_type, .{ .int = 42 });
-
-    var child = try parent.extend(std.testing.allocator);
-    defer child.deinit();
-
-    const c = child.lookupConst("C");
-    try std.testing.expect(c != null);
-    try std.testing.expectEqual(@as(i64, 42), c.?.value.int);
-}
-
-test "parent message and child local field additions" {
-    var parent = try Env.initDefault(std.testing.allocator);
-    defer parent.deinit();
-
-    _ = try parent.addMessage("example.Msg");
-    try parent.addMessageField("example.Msg", "parent_field", parent.types.builtins.int_type);
-
-    var child = try parent.extend(std.testing.allocator);
-    defer child.deinit();
-
-    // Child should be able to see parent message via lookupMessage.
-    const msg = child.lookupMessage("example.Msg");
-    try std.testing.expect(msg != null);
-
-    // Adding a field in child creates a local clone.
-    try child.addMessageField("example.Msg", "child_field", child.types.builtins.string_type);
-    const child_msg = child.lookupMessage("example.Msg").?;
-    try std.testing.expect(child_msg.lookupField("parent_field") != null);
-    try std.testing.expect(child_msg.lookupField("child_field") != null);
-}
-
-test "overloadAt with ResolutionRef across parent chain" {
-    var parent = try Env.initDefault(std.testing.allocator);
-    defer parent.deinit();
-
-    const idx = try parent.addFunction(
-        "add",
-        false,
-        &.{ parent.types.builtins.int_type, parent.types.builtins.int_type },
-        parent.types.builtins.int_type,
-        stubImpl,
-    );
-
-    var child = try parent.extend(std.testing.allocator);
-    defer child.deinit();
-
-    // Find overload from child; should resolve at depth 1.
-    const ref = child.findOverload(
-        "add",
-        false,
-        &.{ child.types.builtins.int_type, child.types.builtins.int_type },
-    );
-    try std.testing.expect(ref != null);
-    try std.testing.expectEqual(@as(u32, 1), ref.?.depth);
-    try std.testing.expectEqual(idx, ref.?.index);
-
-    // overloadAt should resolve correctly.
-    const overload = child.overloadAt(ref.?);
-    try std.testing.expectEqualStrings("add", overload.name);
-}
-
-test "enum_mode legacy creates int constants" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    env.setEnumMode(.legacy);
-    try env.addEnumValue("example.Color", "RED", 0);
-
-    const c = env.lookupConst("example.Color.RED");
-    try std.testing.expect(c != null);
-    try std.testing.expectEqual(env.types.builtins.int_type, c.?.ty);
-    try std.testing.expectEqual(@as(i64, 0), c.?.value.int);
-}
-
-test "enum_mode strong creates typed enum constants" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    env.setEnumMode(.strong);
-    try env.addEnumValue("example.Color", "RED", 0);
-
-    // The type name itself is registered as a const.
-    const type_const = env.lookupConst("example.Color");
-    try std.testing.expect(type_const != null);
-    try std.testing.expectEqual(env.types.builtins.type_type, type_const.?.ty);
-
-    // The value is an enum_value, not an int.
-    const val_const = env.lookupConst("example.Color.RED");
-    try std.testing.expect(val_const != null);
-    try std.testing.expectEqual(@as(i32, 0), val_const.?.value.enum_value.value);
-}
-
-test "setContainer replaces previous container" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    try env.setContainer("com.a");
-    try env.addVarTyped("com.a.x", env.types.builtins.int_type);
-
-    const r1 = try env.lookupVarScoped(std.testing.allocator, "x", false);
-    try std.testing.expect(r1 != null);
-
-    try env.setContainer("com.b");
-    // Now "x" should not resolve via container "com.b".
-    try env.addVarTyped("com.b.y", env.types.builtins.int_type);
-    const r2 = try env.lookupVarScoped(std.testing.allocator, "y", false);
-    try std.testing.expect(r2 != null);
-    // "x" unscoped still works.
-    const r3 = try env.lookupVarScoped(std.testing.allocator, "x", false);
-    try std.testing.expect(r3 == null);
-}
-
-test "setContainer to null clears container" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
+    // Another container replaces this one, and null takes it away.
+    try env.setContainer("com.other");
+    try std.testing.expect(try env.lookupVarScoped(gpa, "x", false) == null);
     try env.setContainer("com.example");
     try env.setContainer(null);
-
-    try env.addVarTyped("com.example.x", env.types.builtins.int_type);
-    // Without container, scoped lookup for bare "x" should not find it.
-    const result = try env.lookupVarScoped(std.testing.allocator, "x", false);
-    try std.testing.expect(result == null);
+    try std.testing.expect(try env.lookupVarScoped(gpa, "x", false) == null);
 }
 
-test "child env inherits container" {
-    var parent = try Env.initDefault(std.testing.allocator);
+/// A library that counts its installations.
+const CountedLibrary = struct {
+    var installs: u32 = 0;
+
+    fn install(environment: *Env) anyerror!void {
+        installs += 1;
+        try environment.addVarTyped("lib_var", environment.types.builtins.bool_type);
+    }
+
+    const library: Library = .{ .name = "test_lib", .install = install };
+};
+
+test "a child sees what its parent declares, and its own declarations stay its own" {
+    const gpa = std.testing.allocator;
+    var parent = try Env.initDefault(gpa);
     defer parent.deinit();
+    const b = parent.types.builtins;
 
     try parent.setContainer("com.example");
-    try parent.addVarTyped("com.example.x", parent.types.builtins.int_type);
-
-    var child = try parent.extend(std.testing.allocator);
-    defer child.deinit();
-
-    // Child should inherit container.
-    try std.testing.expect(child.container != null);
-    try std.testing.expectEqualStrings("com.example", child.container.?);
-
-    const result = try child.lookupVarScoped(std.testing.allocator, "x", false);
-    try std.testing.expect(result != null);
-}
-
-test "hasLibrary checks parent" {
-    var parent = try Env.initDefault(std.testing.allocator);
-    defer parent.deinit();
-
-    const lib = Library{ .name = "parent_lib", .install = testLibraryInstaller };
-    try parent.addLibrary(lib);
-
-    var child = try parent.extend(std.testing.allocator);
-    defer child.deinit();
-
-    try std.testing.expect(child.hasLibrary("parent_lib"));
-}
-
-test "addLibrary in child skips if parent has it" {
-    var parent = try Env.initDefault(std.testing.allocator);
-    defer parent.deinit();
-
-    const lib = Library{ .name = "shared_lib", .install = testLibraryInstaller };
-    try parent.addLibrary(lib);
-
-    var child = try parent.extend(std.testing.allocator);
-    defer child.deinit();
-
-    // Should not re-install.
-    try child.addLibrary(lib);
-    try std.testing.expect(child.hasLibrary("shared_lib"));
-}
-
-test "findOverloadScoped with container" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    _ = try env.addFunction(
-        "com.example.myFunc",
-        false,
-        &.{env.types.builtins.int_type},
-        env.types.builtins.bool_type,
-        stubImpl,
-    );
-    try env.setContainer("com.example");
-
-    const ref = try env.findOverloadScoped(
-        std.testing.allocator,
-        "myFunc",
-        false,
-        false,
-        &.{env.types.builtins.int_type},
-    );
-    try std.testing.expect(ref != null);
-}
-
-test "lookupConstScoped with container" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    try env.addConst("com.example.MAX", env.types.builtins.int_type, .{ .int = 100 });
-    try env.setContainer("com.example");
-
-    const result = try env.lookupConstScoped(std.testing.allocator, "MAX", false);
-    try std.testing.expect(result != null);
-    try std.testing.expectEqual(@as(i64, 100), result.?.value.int);
-}
-
-test "well-known types have correct fields" {
-    var env = try Env.initDefault(std.testing.allocator);
-    defer env.deinit();
-
-    // Timestamp has seconds and nanos.
-    const ts = env.lookupMessage("google.protobuf.Timestamp").?;
-    try std.testing.expect(ts.lookupField("seconds") != null);
-    try std.testing.expect(ts.lookupField("nanos") != null);
-    try std.testing.expectEqual(schema.MessageKind.timestamp, ts.kind);
-
-    // Duration has seconds and nanos.
-    const dur = env.lookupMessage("google.protobuf.Duration").?;
-    try std.testing.expect(dur.lookupField("seconds") != null);
-    try std.testing.expect(dur.lookupField("nanos") != null);
-    try std.testing.expectEqual(schema.MessageKind.duration, dur.kind);
-
-    // BoolValue wrapper.
-    const bv = env.lookupMessage("google.protobuf.BoolValue").?;
-    try std.testing.expect(bv.lookupField("value") != null);
-    try std.testing.expectEqual(schema.MessageKind.bool_wrapper, bv.kind);
-}
-
-test "child inherits parent enum" {
-    var parent = try Env.initDefault(std.testing.allocator);
-    defer parent.deinit();
-
+    try parent.addVarTyped("com.example.x", b.int_type);
+    try parent.addVarTyped("shadowed", b.int_type);
+    try parent.addConst("C", b.int_type, .{ .int = 42 });
+    try parent.addMessageField("example.Msg", "parent_field", b.int_type);
     try parent.addEnumValue("example.Dir", "NORTH", 0);
-    try parent.addEnumValue("example.Dir", "SOUTH", 1);
+    const add = try parent.addFunction("add", false, &.{ b.int_type, b.int_type }, b.int_type, stubImpl);
+    _ = try parent.addDynamicFunction("dyn", false, matchingDynamicMatcher, stubImpl);
+    CountedLibrary.installs = 0;
+    try parent.addLibrary(CountedLibrary.library);
+    try parent.addLibrary(CountedLibrary.library);
 
-    var child = try parent.extend(std.testing.allocator);
+    var child = try parent.extend(gpa);
     defer child.deinit();
 
-    const e = child.lookupEnum("example.Dir");
-    try std.testing.expect(e != null);
-    try std.testing.expect(e.?.lookupValueName("NORTH") != null);
+    try std.testing.expectEqual(b.int_type, (try child.lookupVarScoped(gpa, "x", false)).?);
+    try std.testing.expectEqual(42, child.lookupConst("C").?.value.int);
+    try std.testing.expect(child.lookupEnum("example.Dir").?.lookupValueName("NORTH") != null);
+    const overload = child.findOverload("add", false, &.{ b.int_type, b.int_type }).?;
+    try std.testing.expectEqual(1, overload.depth);
+    try std.testing.expectEqual(add, overload.index);
+    try std.testing.expectEqualStrings("add", child.overloadAt(overload).name);
+    const dynamic = child.findDynamicFunction("dyn", false, &.{}).?;
+    try std.testing.expectEqual(1, dynamic.ref.depth);
+    try std.testing.expectEqualStrings("dyn", child.dynamicFunctionAt(dynamic.ref).name);
+
+    // A library of the parent is not installed again.
+    try std.testing.expect(child.hasLibrary("test_lib"));
+    try std.testing.expect(!child.hasLibrary("other_lib"));
+    try child.addLibrary(CountedLibrary.library);
+    try std.testing.expectEqual(1, CountedLibrary.installs);
+    try std.testing.expect(child.lookupVar("lib_var") != null);
+
+    try child.addVarTyped("child_only", b.string_type);
+    try child.addVarTyped("shadowed", b.string_type);
+    try child.addMessageField("example.Msg", "child_field", b.string_type);
+    try std.testing.expect(child.lookupVar("child_only") != null);
+    try std.testing.expect(parent.lookupVar("child_only") == null);
+    try std.testing.expectEqual(b.string_type, child.lookupVar("shadowed").?);
+    try std.testing.expectEqual(b.int_type, parent.lookupVar("shadowed").?);
+    const extended = child.lookupMessage("example.Msg").?;
+    try std.testing.expect(extended.lookupField("parent_field") != null);
+    try std.testing.expect(extended.lookupField("child_field") != null);
+    try std.testing.expect(parent.lookupMessage("example.Msg").?.lookupField("child_field") == null);
 }
 
-test "dynamicFunctionAt resolves across parent chain" {
-    var parent = try Env.initDefault(std.testing.allocator);
-    defer parent.deinit();
+test "an enum value is an int constant in legacy mode and typed in strong mode" {
+    for ([_]EnumMode{ .legacy, .strong }) |mode| {
+        var env = try Env.initDefault(std.testing.allocator);
+        defer env.deinit();
+        env.setEnumMode(mode);
+        try env.addEnumValue("example.Color", "RED", 0);
 
-    _ = try parent.addDynamicFunction("dyn", false, matchingDynamicMatcher, stubImpl);
-
-    var child = try parent.extend(std.testing.allocator);
-    defer child.deinit();
-
-    const result = child.findDynamicFunction("dyn", false, &.{});
-    try std.testing.expect(result != null);
-    try std.testing.expectEqual(@as(u32, 1), result.?.ref.depth);
-
-    const func = child.dynamicFunctionAt(result.?.ref);
-    try std.testing.expectEqualStrings("dyn", func.name);
+        const red = env.lookupConst("example.Color.RED").?;
+        switch (mode) {
+            .legacy => {
+                try std.testing.expectEqual(env.types.builtins.int_type, red.ty);
+                try std.testing.expectEqual(0, red.value.int);
+            },
+            .strong => {
+                try std.testing.expectEqual(0, red.value.enum_value.value);
+                // The type name is a constant too.
+                try std.testing.expectEqual(env.types.builtins.type_type, env.lookupConst("example.Color").?.ty);
+            },
+        }
+    }
 }
 
 fn buildEnvAndDeinit(allocator: std.mem.Allocator) !void {

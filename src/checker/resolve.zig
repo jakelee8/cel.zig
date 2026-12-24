@@ -214,71 +214,17 @@ pub fn writeJoinedNameRef(tree: *const ast.Ast, name_ref: ast.NameRef, out: []u8
 // Tests
 // ---------------------------------------------------------------------------
 
-test "joinedNameRefLen single segment" {
+test "the segments of a name are joined by dots" {
     var tree = ast.Ast.init(std.testing.allocator);
     defer tree.deinit();
-
-    const id = try tree.strings.intern(std.testing.allocator, "hello");
-    try tree.name_segments.append(std.testing.allocator, id);
-
-    const name_ref = ast.NameRef{
-        .absolute = false,
-        .segments = .{ .start = 0, .len = 1 },
-    };
-    const len = joinedNameRefLen(&tree, name_ref);
-    try std.testing.expectEqual(@as(usize, 5), len);
-}
-
-test "joinedNameRefLen multi segment" {
-    var tree = ast.Ast.init(std.testing.allocator);
-    defer tree.deinit();
-
-    const id_a = try tree.strings.intern(std.testing.allocator, "a");
-    const id_b = try tree.strings.intern(std.testing.allocator, "b");
-    const id_c = try tree.strings.intern(std.testing.allocator, "c");
-    try tree.name_segments.append(std.testing.allocator, id_a);
-    try tree.name_segments.append(std.testing.allocator, id_b);
-    try tree.name_segments.append(std.testing.allocator, id_c);
-
-    const name_ref = ast.NameRef{
-        .absolute = false,
-        .segments = .{ .start = 0, .len = 3 },
-    };
-    // "a.b.c" = 5 chars
-    const len = joinedNameRefLen(&tree, name_ref);
-    try std.testing.expectEqual(@as(usize, 5), len);
-}
-
-test "writeJoinedNameRef single segment" {
-    var tree = ast.Ast.init(std.testing.allocator);
-    defer tree.deinit();
-
-    const id = try tree.strings.intern(std.testing.allocator, "foo");
-    try tree.name_segments.append(std.testing.allocator, id);
-
-    const name_ref = ast.NameRef{
-        .absolute = false,
-        .segments = .{ .start = 0, .len = 1 },
-    };
-    var buf: [3]u8 = undefined;
-    writeJoinedNameRef(&tree, name_ref, buf[0..]);
-    try std.testing.expectEqualStrings("foo", buf[0..]);
-}
-
-test "writeJoinedNameRef multi segment" {
-    var tree = ast.Ast.init(std.testing.allocator);
-    defer tree.deinit();
-
-    const id_x = try tree.strings.intern(std.testing.allocator, "x");
-    const id_y = try tree.strings.intern(std.testing.allocator, "y");
-    try tree.name_segments.append(std.testing.allocator, id_x);
-    try tree.name_segments.append(std.testing.allocator, id_y);
-
-    const name_ref = ast.NameRef{
-        .absolute = false,
-        .segments = .{ .start = 0, .len = 2 },
-    };
-    var buf: [3]u8 = undefined;
-    writeJoinedNameRef(&tree, name_ref, buf[0..]);
-    try std.testing.expectEqualStrings("x.y", buf[0..]);
+    for ([_][]const u8{ "foo", "b", "c" }) |segment| {
+        try tree.name_segments.append(std.testing.allocator, try tree.strings.intern(std.testing.allocator, segment));
+    }
+    for ([_][]const u8{ "foo", "foo.b", "foo.b.c" }, 1..) |joined, len| {
+        const name_ref = ast.NameRef{ .absolute = false, .segments = .{ .start = 0, .len = @intCast(len) } };
+        try std.testing.expectEqual(joined.len, joinedNameRefLen(&tree, name_ref));
+        var buf: [7]u8 = undefined;
+        writeJoinedNameRef(&tree, name_ref, buf[0..joined.len]);
+        try std.testing.expectEqualStrings(joined, buf[0..joined.len]);
+    }
 }

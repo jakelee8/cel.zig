@@ -104,36 +104,7 @@ test "node counter decorator" {
     }
 }
 
-test "trace collector decorator" {
-    const compile_mod = @import("../compiler/compile.zig");
-    const eval_impl = @import("eval.zig");
-    const Activation = @import("activation.zig").Activation;
-    const Env = @import("../env/env.zig").Env;
-
-    var environment = try Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    var program = try compile_mod.compile(std.testing.allocator, &environment, "1 + 2");
-    defer program.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    var tracer = TraceCollector.init(std.testing.allocator);
-    defer tracer.deinit();
-    const decorators = [_]Decorator{tracer.decorator()};
-    var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{
-        .decorators = &decorators,
-    });
-    defer result.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(@as(usize, 3), tracer.entries.items.len);
-    // Both literals should be int, and the binary result should be int
-    for (tracer.entries.items) |entry| {
-        try std.testing.expectEqual(std.meta.Tag(value.Value).int, entry.result_tag);
-    }
-}
-
-test "multiple decorators compose" {
+test "decorators compose, and a trace holds each result" {
     const compile_mod = @import("../compiler/compile.zig");
     const eval_impl = @import("eval.zig");
     const Activation = @import("activation.zig").Activation;
@@ -159,6 +130,9 @@ test "multiple decorators compose" {
 
     try std.testing.expectEqual(@as(u64, 3), counter.count);
     try std.testing.expectEqual(@as(usize, 3), tracer.entries.items.len);
+    for (tracer.entries.items) |entry| {
+        try std.testing.expectEqual(std.meta.Tag(value.Value).int, entry.result_tag);
+    }
 }
 
 test "before_eval can short-circuit" {

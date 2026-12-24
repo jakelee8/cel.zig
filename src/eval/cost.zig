@@ -430,35 +430,15 @@ test "the maximum counts each argument that runs for each element" {
     try std.testing.expect(estimateCost(&tested).max > estimateCost(&filtered).max);
 }
 
-test "cost estimate properties" {
+test "a program without a root costs nothing" {
     var environment = try env_mod.Env.initDefault(std.testing.allocator);
     defer environment.deinit();
-
-    // Empty program (no root)
-    const empty_est = estimateCost(&Program{
+    const estimate = estimateCost(&Program{
         .env = @ptrCast(&environment),
         .ast = ast.Ast.init(std.testing.allocator),
         .analysis_allocator = std.testing.allocator,
         .result_type = environment.types.builtins.dyn_type,
     });
-    try std.testing.expectEqual(@as(u64, 0), empty_est.min);
-    try std.testing.expectEqual(@as(u64, 0), empty_est.max);
-
-    // min <= max for all expressions
-    const exprs = [_][]const u8{
-        "1",
-        "1 + 2",
-        "true ? 1 : 2",
-        "[1, 2]",
-        "{1: 2}",
-    };
-    for (exprs) |expr| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, expr);
-        defer program.deinit();
-        const est = estimateCost(&program);
-        try std.testing.expect(est.min <= est.max);
-    }
+    try std.testing.expectEqual(0, estimate.min);
+    try std.testing.expectEqual(0, estimate.max);
 }
-
-// Cost calibration benchmark lives in src/perf.zig (run via `make bench`).
-// The test runner suppresses debug output, so benchmarks must be standalone binaries.

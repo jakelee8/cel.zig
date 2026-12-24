@@ -345,10 +345,14 @@ test "each parse limit at its bound and one beyond" {
     const two_additions = 2 * cel.parse.parser.stackWeight(.arithmetic);
     try expectLimit(.{ .stack_bytes = two_additions }, null, "1 + 1 + 1");
     try expectLimit(.{ .stack_bytes = two_additions - 1 }, error.ExpressionNestingExceeded, "1 + 1 + 1");
-    // No limit: a weight above u32 saturates.
-    const endless = try repeated("1 + ", "1", "", 500_000);
-    defer gpa.free(endless);
-    try expectLimit(.{ .stack_bytes = std.math.maxInt(u32) }, null, endless);
+    // No limit: a weight above u32 saturates. A chain of selects takes the
+    // fewest nodes to get there.
+    const selects = std.math.maxInt(u32) / cel.parse.parser.stackWeight(.select) + 1;
+    {
+        const endless = try repeated("", "x", ".a", selects);
+        defer gpa.free(endless);
+        try expectLimit(.{ .stack_bytes = std.math.maxInt(u32) }, null, endless);
+    }
 
     // The defaults, and limits above them.
     const parens = try repeated("(", "1", ")", 250);

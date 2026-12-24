@@ -84,7 +84,6 @@ const json_cases = [_][]const u8{
     "json.parse('\"🚀\"') == optional.of('🚀')",
     "json.parse('  \\n\\t {\"a\": 1} \\r\\n ') == optional.of({'a': 1})",
     "json.parse('  \\t 42 \\n ') == optional.of(42)",
-    "json.parse(json.encode({'a': 1, 'b': 2})) == optional.of({'a': 1, 'b': 2})",
     "json.parse('123', int) == optional.of(123)",
     "json.parse('-100', int) == optional.of(-100)",
     "json.parse('0', int) == optional.of(0)",
@@ -150,7 +149,6 @@ const json_cases = [_][]const u8{
     "json.parse('+1.5', double) == optional.none()",
     "json.parse('NaN', double) == optional.none()",
     "json.parse('Inf', double) == optional.none()",
-    "json.parse('0') == optional.of(0)",
     "json.parse('-0', int) == optional.of(0)",
     "json.parse('0.5') == optional.of(0.5)",
     "json.parse('-1.25e+2') == optional.of(-125.0)",
@@ -255,7 +253,6 @@ const json_cases = [_][]const u8{
     "json.parse(json.encode([1, 'two', true, null])) == optional.of([1, 'two', true, null])",
     "json.parse(json.encode([[1, 2], [3, 4]])) == optional.of([[1, 2], [3, 4]])",
     "json.parse(json.encode({})) == optional.of({})",
-    "json.parse(json.encode({'a': 1, 'b': 2})) == optional.of({'a': 1, 'b': 2})",
     "json.parse(json.encode({'items': [1, {'nested': true}], 'count': 42})) == optional.of({'items': [1, {'nested': true}], 'count': 42})",
     "json.parse('\"hello \\\\\"world\\\\\"\"') == optional.of('hello \"world\"')",
     "json.parse('\"hello\\\\\\\\world\"') == optional.of('hello\\\\world')",
@@ -438,21 +435,21 @@ test "isMask and the comparisons of two lists" {
     });
 }
 
-test "the comparisons of two large lists are charged" {
+test "the comparisons of two lists are charged" {
     var environment = try testEnv();
     defer environment.deinit();
     for ([_][]const u8{
-        "lists.range(100000).hasAll(lists.range(100000))",
-        "lists.range(100000).hasExactly(lists.range(100000))",
-        "lists.range(100000).hasOnly(lists.range(100000))",
-        "lists.range(100000).hasAny(lists.range(100000).map(x, x + 100000))",
+        "lists.range(1000).hasAll(lists.range(1000))",
+        "lists.range(1000).hasExactly(lists.range(1000))",
+        "lists.range(1000).hasOnly(lists.range(1000))",
+        "lists.range(1000).hasAny(lists.range(1000).map(x, x + 1000))",
     }) |source| {
         errdefer std.debug.print("{s}\n", .{source});
         var program = try cel.compile(gpa, &environment, source);
         defer program.deinit();
         var activation = cel.Activation.init(gpa);
         defer activation.deinit();
-        try std.testing.expectError(error.CostBudgetExceeded, cel.evaluate(gpa, &program, &activation, .{ .budget = 1_000_000 }));
+        try std.testing.expectError(error.CostBudgetExceeded, cel.evaluate(gpa, &program, &activation, .{ .budget = 1000 }));
     }
 }
 
@@ -466,9 +463,14 @@ test "lists.range up to the cap of its library" {
     // The same library again is no conflict, another cap under its name is.
     try environment.addLibrary(cel.listsWith(.{ .max_range = 3 }));
     try std.testing.expectError(error.LibraryExists, environment.addLibrary(cel.lists));
+    // Without a cap the call gets to its list, which the budget refuses.
     var uncapped = try cel.Env.init(gpa, &.{cel.withLibrary(cel.lists)});
     defer uncapped.deinit();
-    try expectAllTrue(&uncapped, &.{"lists.range(1000001).size() == 1000001"});
+    var program = try cel.compile(gpa, &uncapped, "lists.range(1099511627776)");
+    defer program.deinit();
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try std.testing.expectError(error.CostBudgetExceeded, cel.evaluate(gpa, &program, &activation, .{ .budget = 1000 }));
     try std.testing.expectError(error.LibraryExists, uncapped.addLibrary(cel.listsWith(.{ .max_range = 3 })));
     var child = try uncapped.extend(gpa);
     defer child.deinit();

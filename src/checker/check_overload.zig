@@ -188,170 +188,38 @@ fn dummyImpl(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.V
     return .{ .bool = true };
 }
 
-test "custom function overload resolves through compile" {
+test "a call takes the overload of its name, style and argument types" {
     var environment = try env.Env.initDefault(std.testing.allocator);
     defer environment.deinit();
+    const t = environment.types;
+    const b = t.builtins;
+    const type_a = try t.typeParamOf("A");
 
-    const b = environment.types.builtins;
-
-    // Register custom function: myFunc(int) -> string
-    _ = try environment.addFunction("myFunc", false, &.{b.int_type}, b.string_type, dummyImpl);
-
-    var program = try checker.compile(std.testing.allocator, &environment, "myFunc(42)");
-    defer program.deinit();
-    try std.testing.expectEqual(b.string_type, program.result_type);
-}
-
-test "custom receiver-style function resolves through compile" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-
-    // Register custom receiver function: string.myMethod() -> bool
-    _ = try environment.addFunction("myMethod", true, &.{b.string_type}, b.bool_type, dummyImpl);
-
-    var program = try checker.compile(std.testing.allocator, &environment, "'hello'.myMethod()");
-    defer program.deinit();
-    try std.testing.expectEqual(b.bool_type, program.result_type);
-}
-
-test "overload resolution picks matching parameter types" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-
-    // Two overloads: convert(int) -> string, convert(string) -> int
-    _ = try environment.addFunction("convert", false, &.{b.int_type}, b.string_type, dummyImpl);
-    _ = try environment.addFunction("convert", false, &.{b.string_type}, b.int_type, dummyImpl);
+    const declarations = [_]struct { name: []const u8, receiver: bool = false, params: []const types.TypeRef, result: types.TypeRef }{
+        .{ .name = "myFunc", .params = &.{b.int_type}, .result = b.string_type },
+        .{ .name = "myMethod", .receiver = true, .params = &.{b.string_type}, .result = b.bool_type },
+        .{ .name = "convert", .params = &.{b.int_type}, .result = b.string_type },
+        .{ .name = "convert", .params = &.{b.string_type}, .result = b.int_type },
+        .{ .name = "multi", .params = &.{ b.int_type, b.string_type }, .result = b.bool_type },
+        .{ .name = "toStr", .params = &.{b.int_type}, .result = b.string_type },
+        .{ .name = "toStr", .receiver = true, .params = &.{b.int_type}, .result = b.bool_type },
+        // `A` takes the type of the argument, in the result too.
+        .{ .name = "first", .params = &.{try t.listOf(type_a)}, .result = type_a },
+        .{ .name = "wrap", .params = &.{type_a}, .result = try t.listOf(type_a) },
+    };
+    for (declarations) |d| _ = try environment.addFunction(d.name, d.receiver, d.params, d.result, dummyImpl);
+    try environment.addVarTyped("nums", try t.listOf(b.int_type));
 
     const cases = [_]struct { expr: []const u8, expected: types.TypeRef }{
+        .{ .expr = "myFunc(42)", .expected = b.string_type },
+        .{ .expr = "'hello'.myMethod()", .expected = b.bool_type },
         .{ .expr = "convert(1)", .expected = b.string_type },
         .{ .expr = "convert('hello')", .expected = b.int_type },
-    };
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        try std.testing.expectEqual(case.expected, program.result_type);
-    }
-}
-
-test "overload resolution with multiple parameters" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-
-    // multi(int, string) -> bool
-    _ = try environment.addFunction("multi", false, &.{ b.int_type, b.string_type }, b.bool_type, dummyImpl);
-
-    var program = try checker.compile(std.testing.allocator, &environment, "multi(1, 'a')");
-    defer program.deinit();
-    try std.testing.expectEqual(b.bool_type, program.result_type);
-}
-
-test "overload resolution rejects mismatched parameter count" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-
-    // Only: singleArg(int) -> bool
-    _ = try environment.addFunction("singleArg", false, &.{b.int_type}, b.bool_type, dummyImpl);
-
-    // Calling with wrong number of args should fail
-    try std.testing.expectError(
-        checker.Error.InvalidCall,
-        checker.compile(std.testing.allocator, &environment, "singleArg(1, 2)"),
-    );
-    try std.testing.expectError(
-        checker.Error.InvalidCall,
-        checker.compile(std.testing.allocator, &environment, "singleArg()"),
-    );
-}
-
-test "overload resolution rejects mismatched parameter type" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-
-    // Only: typedFunc(int) -> bool
-    _ = try environment.addFunction("typedFunc", false, &.{b.int_type}, b.bool_type, dummyImpl);
-
-    // Calling with string should fail
-    try std.testing.expectError(
-        checker.Error.InvalidCall,
-        checker.compile(std.testing.allocator, &environment, "typedFunc('hello')"),
-    );
-}
-
-test "receiver-style vs function-style are distinct overloads" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-
-    // function-style: toStr(int) -> string
-    _ = try environment.addFunction("toStr", false, &.{b.int_type}, b.string_type, dummyImpl);
-    // receiver-style: int.toStr() -> bool (different result to distinguish)
-    _ = try environment.addFunction("toStr", true, &.{b.int_type}, b.bool_type, dummyImpl);
-
-    // function-style call
-    var program1 = try checker.compile(std.testing.allocator, &environment, "toStr(1)");
-    defer program1.deinit();
-    try std.testing.expectEqual(b.string_type, program1.result_type);
-
-    // receiver-style call
-    var program2 = try checker.compile(std.testing.allocator, &environment, "1.toStr()");
-    defer program2.deinit();
-    try std.testing.expectEqual(b.bool_type, program2.result_type);
-}
-
-test "generic type parameter instantiation in custom functions" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-    const type_a = try environment.types.typeParamOf("A");
-    const list_a = try environment.types.listOf(type_a);
-
-    // identity(list(A)) -> A  (extracts element type)
-    _ = try environment.addFunction("first", false, &.{list_a}, type_a, dummyImpl);
-
-    // Call with list(int) -> should resolve A=int, return int
-    try environment.addVarTyped("nums", try environment.types.listOf(b.int_type));
-    var program = try checker.compile(std.testing.allocator, &environment, "first(nums)");
-    defer program.deinit();
-    try std.testing.expectEqual(b.int_type, program.result_type);
-}
-
-test "generic type parameter instantiation with list result" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-    const type_a = try environment.types.typeParamOf("T");
-    const list_t = try environment.types.listOf(type_a);
-
-    // wrap(T) -> list(T)
-    _ = try environment.addFunction("wrap", false, &.{type_a}, list_t, dummyImpl);
-
-    var program = try checker.compile(std.testing.allocator, &environment, "wrap(42)");
-    defer program.deinit();
-    const expected = try environment.types.listOf(b.int_type);
-    try std.testing.expectEqual(expected, program.result_type);
-}
-
-test "stdlib overloads resolve for standard operations" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-
-    // stdlib provides size() as a receiver on string and list
-    const cases = [_]struct { expr: []const u8, expected: types.TypeRef }{
+        .{ .expr = "multi(1, 'a')", .expected = b.bool_type },
+        .{ .expr = "toStr(1)", .expected = b.string_type },
+        .{ .expr = "1.toStr()", .expected = b.bool_type },
+        .{ .expr = "first(nums)", .expected = b.int_type },
+        .{ .expr = "wrap(42)", .expected = try t.listOf(b.int_type) },
         .{ .expr = "size('hello')", .expected = b.int_type },
         .{ .expr = "'hello'.size()", .expected = b.int_type },
         .{ .expr = "size([1, 2])", .expected = b.int_type },
@@ -361,9 +229,13 @@ test "stdlib overloads resolve for standard operations" {
         .{ .expr = "'hello'.endsWith('lo')", .expected = b.bool_type },
     };
     for (cases) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case.expr});
         var program = try checker.compile(std.testing.allocator, &environment, case.expr);
         defer program.deinit();
         try std.testing.expectEqual(case.expected, program.result_type);
+    }
+    for ([_][]const u8{ "myFunc(1, 2)", "myFunc()", "myFunc('hello')" }) |source| {
+        try std.testing.expectError(checker.Error.InvalidCall, checker.compile(std.testing.allocator, &environment, source));
     }
 }
 
