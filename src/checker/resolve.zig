@@ -75,13 +75,6 @@ pub fn joinQualifiedCallName(comptime ErrorType: type, self: anytype, target: as
     };
 }
 
-pub fn joinNameRef(comptime ErrorType: type, self: anytype, name_ref: ast.NameRef) ErrorType![]u8 {
-    var buffer: std.ArrayListUnmanaged(u8) = .empty;
-    defer buffer.deinit(self.allocator);
-    const joined = try joinNameRefInto(ErrorType, self, name_ref, &buffer, &.{});
-    return try self.allocator.dupe(u8, joined);
-}
-
 pub fn joinNameRefInto(
     comptime ErrorType: type,
     self: anytype,

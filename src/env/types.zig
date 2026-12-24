@@ -503,16 +503,22 @@ pub const TypeProvider = struct {
         const ty = try self.messageOf(name);
         var decl = try schema.MessageDecl.init(self.allocator, name, kind, ty);
         errdefer decl.deinit();
-        try self.insertMessage(decl);
+        try self.insertDecl(&self.messages, &self.message_index, decl);
         return ty;
     }
 
-    /// Takes ownership of `decl`, whose name the index does not hold, when it
-    /// succeeds. Nothing can fail after the index holds the name.
-    fn insertMessage(self: *TypeProvider, decl: schema.MessageDecl) !void {
-        try self.messages.ensureUnusedCapacity(self.allocator, 1);
-        try self.message_index.put(self.allocator, decl.name, @intCast(self.messages.items.len));
-        self.messages.appendAssumeCapacity(decl);
+    /// Adds `decl`, a message or an enum whose name `index` does not hold, and
+    /// takes ownership of it when it succeeds. Nothing can fail after the index
+    /// holds the name.
+    fn insertDecl(
+        self: *TypeProvider,
+        list: anytype,
+        index: *std.StringHashMapUnmanaged(u32),
+        decl: anytype,
+    ) !void {
+        try list.ensureUnusedCapacity(self.allocator, 1);
+        try index.put(self.allocator, decl.name, @intCast(list.items.len));
+        list.appendAssumeCapacity(decl);
     }
 
     pub fn addMessageField(self: *TypeProvider, message_name: []const u8, field_name: []const u8, ty: TypeRef) !void {
@@ -602,7 +608,7 @@ pub const TypeProvider = struct {
                 field.default_value,
             );
         }
-        try self.insertMessage(decl);
+        try self.insertDecl(&self.messages, &self.message_index, decl);
     }
 
     // ---- Enum management ---------------------------------------------------
@@ -618,22 +624,19 @@ pub const TypeProvider = struct {
             }
         }
 
-        const enum_ty = try self.enumOf(name);
-        var decl: EnumDecl = .{
-            .allocator = self.allocator,
-            .name = try self.allocator.dupe(u8, name),
-            .ty = enum_ty,
-        };
+        var decl = try self.initEnum(name);
         errdefer decl.deinit();
-        try self.insertEnum(decl);
-        return enum_ty;
+        try self.insertDecl(&self.enums, &self.enum_index, decl);
+        return decl.ty;
     }
 
-    /// `insertMessage` for an enum.
-    fn insertEnum(self: *TypeProvider, decl: EnumDecl) !void {
-        try self.enums.ensureUnusedCapacity(self.allocator, 1);
-        try self.enum_index.put(self.allocator, decl.name, @intCast(self.enums.items.len));
-        self.enums.appendAssumeCapacity(decl);
+    fn initEnum(self: *TypeProvider, name: []const u8) !EnumDecl {
+        const ty = try self.enumOf(name);
+        return .{
+            .allocator = self.allocator,
+            .name = try self.allocator.dupe(u8, name),
+            .ty = ty,
+        };
     }
 
     pub fn lookupEnum(self: *const TypeProvider, name: []const u8) ?*const EnumDecl {
@@ -642,17 +645,12 @@ pub const TypeProvider = struct {
     }
 
     fn cloneEnumDecl(self: *TypeProvider, source: *const EnumDecl) !void {
-        const enum_ty = try self.enumOf(source.name);
-        var decl: EnumDecl = .{
-            .allocator = self.allocator,
-            .name = try self.allocator.dupe(u8, source.name),
-            .ty = enum_ty,
-        };
+        var decl = try self.initEnum(source.name);
         errdefer decl.deinit();
         for (source.values.items) |value_decl| {
             try decl.addValue(value_decl.name, value_decl.value);
         }
-        try self.insertEnum(decl);
+        try self.insertDecl(&self.enums, &self.enum_index, decl);
     }
 
     // ---- TypeBuilder -------------------------------------------------------
