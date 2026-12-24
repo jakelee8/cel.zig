@@ -12,6 +12,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/rand"
@@ -20,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"cel.dev/cel-go/cel"
@@ -363,11 +365,164 @@ func validQuery(values url.Values) bool {
 	return true
 }
 
+type zoneType struct {
+	offset int32
+	dst    bool
+}
+
+// tzif writes a file of version 2, whose first block is empty.
+func tzif(types []zoneType, times []int64, indexes []byte, footer string) []byte {
+	var out []byte
+	header := func(timecnt, typecnt int) {
+		out = append(out, "TZif2"...)
+		out = append(out, make([]byte, 15)...)
+		for _, n := range []int{0, 0, 0, timecnt, typecnt, 4} {
+			out = binary.BigEndian.AppendUint32(out, uint32(n))
+		}
+	}
+	block := func(types []zoneType) {
+		for _, t := range types {
+			out = binary.BigEndian.AppendUint32(out, uint32(t.offset))
+			dst := byte(0)
+			if t.dst {
+				dst = 1
+			}
+			out = append(out, dst, 0)
+		}
+		out = append(out, "abc\x00"...)
+	}
+	header(0, 1)
+	block([]zoneType{{0, false}})
+	header(len(times), len(types))
+	for _, at := range times {
+		out = binary.BigEndian.AppendUint64(out, uint64(at))
+	}
+	out = append(out, indexes...)
+	block(types)
+	return append(out, "\n"+footer+"\n"...)
+}
+
+// validFooter reports whether the rule of a footer answers: Go ignores a
+// footer that does not parse, and then keeps the type of the file.
+func validFooter(footer string) bool {
+	const marker = 12345
+	loc, err := time.LoadLocationFromTZData("x", tzif([]zoneType{{marker, false}}, nil, nil, footer))
+	if err != nil {
+		return false
+	}
+	_, offset := time.Unix(0, 0).In(loc).Zone()
+	return offset != marker
+}
+
+func zigBytes(data []byte) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, c := range data {
+		if c >= 0x20 && c < 0x7f && c != '"' && c != '\\' {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "\\x%02x", c)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func zonesTable() {
+	footers := []string{
+		"EST5EDT,M3.2.0,M11.1.0", "GMT0BST,M3.5.0/1,M10.5.0", "IST-1GMT0,M10.5.0,M3.5.0/1",
+		"<+1030>-10:30<+11>-0:30,M10.1.0,M4.1.0", "AEST-10AEDT,M10.1.0,M4.1.0/3", "<-02>2<-01>,M3.5.0/-1,M10.5.0/0",
+		"NZST-12NZDT,M9.5.0,M4.1.0/3", "<+0330>-3:30<+0430>,J79/24,J263/24", "EST5EDT", "XXX3", "XXX-3:30:15",
+		"XXX3YYY,0/0,J365/25", "XXX3YYY,59,300", "XXX4YYY,J60/167,J300/-167", "<+00>0<+02>-2,M3.5.0/1,M10.5.0/3",
+		"XXX3YYY4,M1.1.0,M12.5.6", "XXX168", "XXX3YYY4;M2.5.0,M2.4.0", "XXX3,junk", "XXX3YYY2:30,J1,J1",
+	}
+	bad := []string{
+		"garbage", "AB1", "XXX", "XXX3YY", "XXX3YYY,", "XXX3YYY,M13.1.0,M1.1.0", "XXX3YYY,M1.6.0,M1.1.0",
+		"XXX3YYY,M1.1.7,M1.1.0", "XXX3YYY,J0,J1", "XXX3YYY,366,1", "XXX3YYY,1", "XXX3YYY,1,2,3", "XXX169",
+		"XXX3:60", "<+03-3", "XXX3YYY/1,2", "3",
+	}
+	base := []zoneType{{-17762, false}, {-14400, true}, {-18000, false}}
+	instants := []int64{-5000000000, -2717650800, -1, 0, 1, 5000000000, 253402300799, -62135596800}
+	for i := 0; i < 60; i++ {
+		instants = append(instants, r.Int63n(7000000000)-2000000000)
+	}
+	type zone struct {
+		footer string
+		data   []byte
+	}
+	var zones []zone
+	for _, footer := range footers {
+		if !validFooter(footer) {
+			panic("footer: " + footer)
+		}
+		zones = append(zones, zone{footer, tzif([]zoneType{{0, false}}, nil, nil, footer)})
+	}
+	// Transitions, then a footer or none, and a first transition into
+	// daylight saving.
+	times := []int64{-2717650800, -1633280400, -1615140000, 1143961200, 2000000000}
+	for _, indexes := range [][]byte{{2, 1, 2, 1, 2}, {1, 2, 1, 2, 1}} {
+		for _, footer := range []string{"EST5EDT,M3.2.0,M11.1.0", "", "XXX3"} {
+			zones = append(zones, zone{footer, tzif(base, times, indexes, footer)})
+		}
+	}
+	zones = append(zones, zone{"", tzif([]zoneType{{3600, true}, {7200, false}}, nil, nil, "")})
+	fmt.Println("//! What time.Location of Go gives for TZif files, and cel-go for names of zones.\n//! Generated, do not edit:\n//!\n//!     cd tools/parser_corpus && go run . zones > ../../src/library/go_zones.zig")
+	fmt.Println("\n/// A file and the offset at each of some times.\npub const Zone = struct { footer: []const u8, data: []const u8, offsets: []const [2]i64 };")
+	fmt.Println("\npub const zones = [_]Zone{")
+	for _, z := range zones {
+		loc, err := time.LoadLocationFromTZData("x", z.data)
+		if err != nil {
+			panic(err)
+		}
+		at := append([]int64{}, instants...)
+		for _, t := range times {
+			at = append(at, t-1, t, t+1)
+		}
+		// Around each change of the rule.
+		for _, year := range []int{1969, 2037, 2038, 2044, 2045, 2100} {
+			t := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
+			for n := 0; n < 4; n++ {
+				_, end := t.In(loc).ZoneBounds()
+				if end.IsZero() || end.Year() > year+1 {
+					break
+				}
+				at = append(at, end.Unix()-1, end.Unix())
+				t = end
+			}
+		}
+		var offsets []string
+		for _, s := range at {
+			_, offset := time.Unix(s, 0).In(loc).Zone()
+			offsets = append(offsets, fmt.Sprintf(".{ %d, %d }", s, offset))
+		}
+		fmt.Printf("    .{ .footer = %s, .data = %s, .offsets = &.{ %s } },\n", zigBytes([]byte(z.footer)), zigBytes(z.data), strings.Join(offsets, ", "))
+	}
+	fmt.Println("};\n\n/// Files with a footer that does not parse.\npub const bad = [_][]const u8{")
+	for _, footer := range bad {
+		if validFooter(footer) {
+			panic("good footer: " + footer)
+		}
+		fmt.Printf("    %s,\n", zigBytes(tzif([]zoneType{{0, false}}, nil, nil, footer)))
+	}
+	fmt.Println("};")
+
+	t := newTable()
+	names := []string{"", "UTC", "Z", "z", "utc", "0:30", "00:30", "+05:30", "-05:30", "05:45", "-00:30", "+0:5", "5:5", "23:59", "24:00", "-23:59", "-24:00", "1:60", "1:-0", "1:+5", "-0:00", "1:", ":1", ":", "1:2:3", "+-1:00", "1_0:00", " 1:00", "01:00 ", "+1", "0530", "Nowhere/Zone", "../etc/passwd", "/etc/localtime", "-:5"}
+	for _, name := range names {
+		for _, getter := range []string{"getHours", "getMinutes", "getDate"} {
+			t.add("timestamp('2024-03-10T23:40:00Z')." + getter + "(" + quote(name) + ")")
+		}
+	}
+	list("trues", t.trues)
+	list("errors", t.errors)
+}
+
 func main() {
 	tables := map[string]func(){
 		"semver":  semverTable,
 		"network": networkTable,
 		"url":     urlTable,
+		"zones":   zonesTable,
 	}
 	if len(os.Args) != 2 || tables[os.Args[1]] == nil {
 		fmt.Fprintln(os.Stderr, "usage: parser_corpus NAME")

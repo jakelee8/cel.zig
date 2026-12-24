@@ -645,9 +645,8 @@ fn evalTimestampAccessor(
         break :blk args[1].string;
     } else null;
     if (timezone) |name| {
-        // A name that is no offset is that of a zone.
-        _ = cel_time.parseTimeZone(name) catch
-            try limits.charge(allocator, time_zone_read_cost * limits.unit / limits.step);
+        const fixed = cel_time.fixedOffset(name) catch return value.RuntimeError.TypeMismatch;
+        if (fixed == null) try limits.charge(allocator, time_zone_read_cost * limits.unit / limits.step);
     }
     const at = args[0].timestamp;
     // Each arm resolves the zone once.
