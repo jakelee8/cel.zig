@@ -102,6 +102,7 @@ pub const EnumMode = enum {
 
 pub const EnumValueDecl = types.EnumValueDecl;
 pub const EnumDecl = types.EnumDecl;
+pub const Declared = types.Declared;
 
 pub const Constant = struct {
     ty: types.TypeRef,
@@ -456,14 +457,14 @@ pub const Env = struct {
         return .{ .limits = self.parse_limits, .optional_types = self.optional_types, .macros = self.macros.items };
     }
 
-    /// Whether a lookup that starts here may find a function with these types.
-    /// Without optional types none that holds one is found.
-    pub fn admits(self: *const Env, params: []const types.TypeRef, result: types.TypeRef) bool {
+    /// Whether a lookup that starts here may find a function with these types
+    /// of `owner`. Without optional types none that holds one is found.
+    pub fn admits(self: *const Env, owner: *const types.TypeProvider, params: []const types.TypeRef, result: types.TypeRef) bool {
         if (self.optional_types) return true;
         for (params) |param| {
-            if (holdsOptional(self.types, param)) return false;
+            if (holdsOptional(owner, param)) return false;
         }
-        return !holdsOptional(self.types, result);
+        return !holdsOptional(owner, result);
     }
 
     pub fn addHostType(self: *Env, name: []const u8) !types.TypeRef {
@@ -478,7 +479,7 @@ pub const Env = struct {
         const enum_ty = try self.types.addEnum(name);
         if (self.enum_mode == .strong) {
             // Only add the const if we haven't already (avoid double-add on idempotent calls)
-            if (self.lookupConst(name) == null) {
+            if (self.findConst(name) == null) {
                 try self.addConst(name, self.types.builtins.type_type, try value.typeNameValue(self.allocator, name));
             }
         }
@@ -513,8 +514,18 @@ pub const Env = struct {
         gop.value_ptr.* = ty;
     }
 
+    /// The type of the variable as a type of this environment, which the
+    /// lookup adds when only a parent has it: for the time in which a host
+    /// declares. Null, with `types.alloc_failed` set, when there is no memory
+    /// to add it.
     pub fn lookupVar(self: *const Env, name: []const u8) ?types.TypeRef {
-        return self.variables.get(name) orelse if (self.parent) |parent| parent.lookupVar(name) else null;
+        const found = self.findVar(name) orelse return null;
+        return self.types.import(found.types, found.decl) catch null;
+    }
+
+    pub fn findVar(self: *const Env, name: []const u8) ?Declared(types.TypeRef) {
+        if (self.variables.get(name)) |ty| return .{ .types = self.types, .decl = ty };
+        return if (self.parent) |parent| parent.findVar(name) else null;
     }
 
     /// Takes ownership of `constant`, also when it fails. It replaces a
@@ -535,52 +546,101 @@ pub const Env = struct {
         gop.value_ptr.* = .{ .ty = ty, .value = constant };
     }
 
+    /// The constant with its type as a type of this environment, as
+    /// `lookupVar` gives it.
     pub fn lookupConst(self: *const Env, name: []const u8) ?Constant {
-        return self.constants.get(name) orelse if (self.parent) |parent| parent.lookupConst(name) else null;
+        const found = self.findConst(name) orelse return null;
+        var constant = found.decl;
+        constant.ty = self.types.import(found.types, constant.ty) catch return null;
+        return constant;
     }
 
+    pub fn findConst(self: *const Env, name: []const u8) ?Declared(Constant) {
+        if (self.constants.get(name)) |constant| return .{ .types = self.types, .decl = constant };
+        return if (self.parent) |parent| parent.findConst(name) else null;
+    }
+
+    /// The type of the enum is a number of the environment that holds it.
     pub fn lookupEnum(self: *const Env, name: []const u8) ?*const EnumDecl {
         return self.types.lookupEnum(name);
     }
 
+    pub fn findEnum(self: *const Env, name: []const u8) ?Declared(*const EnumDecl) {
+        return self.types.findEnum(name);
+    }
+
+    /// `lookupVar` under each prefix of `name`.
     pub fn lookupVarScoped(
         self: *const Env,
         allocator: std.mem.Allocator,
         name: []const u8,
         absolute: bool,
     ) !?types.TypeRef {
-        var names = self.candidates(name, absolute);
-        defer names.deinit(allocator);
-        while (try names.next(allocator)) |candidate| {
-            if (self.lookupVar(candidate)) |resolved| return resolved;
-        }
-        return null;
+        const found = try self.findVarScoped(allocator, name, absolute) orelse return null;
+        return self.types.import(found.types, found.decl) catch null;
     }
 
+    pub fn findVarScoped(
+        self: *const Env,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        absolute: bool,
+    ) !?Declared(types.TypeRef) {
+        return self.findScoped(allocator, name, absolute, findVar);
+    }
+
+    /// The type of the constant is a number of the environment that holds it.
     pub fn lookupConstScoped(
         self: *const Env,
         allocator: std.mem.Allocator,
         name: []const u8,
         absolute: bool,
     ) !?Constant {
-        var names = self.candidates(name, absolute);
-        defer names.deinit(allocator);
-        while (try names.next(allocator)) |candidate| {
-            if (self.lookupConst(candidate)) |resolved| return resolved;
-        }
-        return null;
+        const found = try self.findConstScoped(allocator, name, absolute) orelse return null;
+        return found.decl;
     }
 
+    pub fn findConstScoped(
+        self: *const Env,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        absolute: bool,
+    ) !?Declared(Constant) {
+        return self.findScoped(allocator, name, absolute, findConst);
+    }
+
+    /// The type of the enum is a number of the environment that holds it.
     pub fn lookupEnumScoped(
         self: *const Env,
         allocator: std.mem.Allocator,
         name: []const u8,
         absolute: bool,
     ) !?*const EnumDecl {
+        const found = try self.findEnumScoped(allocator, name, absolute) orelse return null;
+        return found.decl;
+    }
+
+    pub fn findEnumScoped(
+        self: *const Env,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        absolute: bool,
+    ) !?Declared(*const EnumDecl) {
+        return self.findScoped(allocator, name, absolute, findEnum);
+    }
+
+    /// The first of the full names of `name` that `find` knows.
+    fn findScoped(
+        self: *const Env,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        absolute: bool,
+        comptime find: anytype,
+    ) !@typeInfo(@TypeOf(find)).@"fn".return_type.? {
         var names = self.candidates(name, absolute);
         defer names.deinit(allocator);
         while (try names.next(allocator)) |candidate| {
-            if (self.lookupEnum(candidate)) |resolved| return resolved;
+            if (find(self, candidate)) |found| return found;
         }
         return null;
     }
@@ -696,6 +756,8 @@ pub const Env = struct {
         return self.addFunction(binaryOperatorName(op), false, &.{ lhs, rhs }, result, implementation);
     }
 
+    /// The types of the overload are numbers of the environment that holds it:
+    /// read them through `declaredOverload`.
     pub fn findOverload(
         self: *const Env,
         name: []const u8,
@@ -716,8 +778,12 @@ pub const Env = struct {
         for (self.overloads.items, 0..) |overload, i| {
             if (overload.receiver_style != receiver_style) continue;
             if (!std.mem.eql(u8, overload.name, name)) continue;
-            if (!std.mem.eql(types.TypeRef, overload.params, params)) continue;
-            if (!query_env.admits(overload.params, overload.result)) continue;
+            if (overload.params.len != params.len) continue;
+            const same = for (params, overload.params) |param, declared| {
+                if (!query_env.types.sameType(param, self.types, declared)) break false;
+            } else true;
+            if (!same) continue;
+            if (!query_env.admits(self.types, overload.params, overload.result)) continue;
             return .{
                 .depth = depth,
                 .index = @intCast(i),
@@ -753,7 +819,7 @@ pub const Env = struct {
             if (fn_decl.receiver_style != receiver_style) continue;
             if (!std.mem.eql(u8, fn_decl.name, name)) continue;
             const result = fn_decl.match(query_env, params) orelse continue;
-            if (!query_env.admits(params, result)) continue;
+            if (!query_env.admits(query_env.types, params, result)) continue;
             return .{
                 .ref = .{
                     .depth = depth,
@@ -849,26 +915,44 @@ pub const Env = struct {
         return self.types.addProtobufFieldWithOptions(message_name, field_name, number, ty, encoding, presence, default_value);
     }
 
+    /// The types of the fields are numbers of the environment that holds the
+    /// message.
     pub fn lookupMessage(self: *const Env, name: []const u8) ?*const schema.MessageDecl {
         return self.types.lookupMessage(name);
     }
 
+    pub fn findMessage(self: *const Env, name: []const u8) ?Declared(*const schema.MessageDecl) {
+        return self.types.findMessage(name);
+    }
+
+    /// `lookupMessage` under each prefix of `name`.
     pub fn lookupMessageScoped(
         self: *const Env,
         allocator: std.mem.Allocator,
         name: []const u8,
         absolute: bool,
     ) !?*const schema.MessageDecl {
-        var names = self.candidates(name, absolute);
-        defer names.deinit(allocator);
-        while (try names.next(allocator)) |candidate| {
-            if (self.lookupMessage(candidate)) |resolved| return resolved;
-        }
-        return null;
+        const found = try self.findMessageScoped(allocator, name, absolute) orelse return null;
+        return found.decl;
     }
 
+    pub fn findMessageScoped(
+        self: *const Env,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        absolute: bool,
+    ) !?Declared(*const schema.MessageDecl) {
+        return self.findScoped(allocator, name, absolute, findMessage);
+    }
+
+    /// The types of the overload are numbers of the environment that holds it.
     pub fn overloadAt(self: *const Env, ref: ResolutionRef) *const Overload {
-        return &self.envAtDepth(ref.depth).overloads.items[ref.index];
+        return self.declaredOverload(ref).decl;
+    }
+
+    pub fn declaredOverload(self: *const Env, ref: ResolutionRef) Declared(*const Overload) {
+        const scope = self.envAtDepth(ref.depth);
+        return .{ .types = scope.types, .decl = &scope.overloads.items[ref.index] };
     }
 
     pub fn dynamicFunctionAt(self: *const Env, ref: ResolutionRef) *const DynamicFunction {

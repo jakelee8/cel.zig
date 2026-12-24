@@ -1322,7 +1322,8 @@ const Evaluator = struct {
         defer joined_storage.deinit(self.allocator);
         var joined_small: [256]u8 = undefined;
         const joined = try self.joinNameRefInto(msg.name, &joined_storage, joined_small[0..]);
-        const desc = try self.program.env.lookupMessageScoped(self.allocator, joined, msg.name.absolute) orelse return value.RuntimeError.NoSuchField;
+        const found = try self.program.env.findMessageScoped(self.allocator, joined, msg.name.absolute) orelse return value.RuntimeError.NoSuchField;
+        const desc = found.decl;
         var inits: std.ArrayListUnmanaged(protobuf.MessageFieldInit) = .empty;
         var unknowns: ?partial.UnknownCollector = null;
         defer if (unknowns) |*collector| collector.deinit(self.allocator);
@@ -1344,7 +1345,7 @@ const Evaluator = struct {
                 try collectUnknown(self.allocator, &unknowns, raw);
                 continue;
             }
-            const coerced = try protobuf.coerceFieldValue(self.allocator, self.program.env, field, raw);
+            const coerced = try protobuf.coerceDeclaredFieldValue(self.allocator, self.program.env, .{ .types = found.types, .decl = field }, raw);
             const out_value = coerced orelse continue;
             inits.appendAssumeCapacity(.{
                 .field = field,
@@ -1417,8 +1418,8 @@ const Evaluator = struct {
                 break :blk null;
             },
             .message => |msg| blk: {
-                const desc = self.program.env.lookupMessage(msg.name) orelse return value.RuntimeError.NoSuchField;
-                const field = desc.lookupField(field_name) orelse return value.RuntimeError.NoSuchField;
+                const found = self.program.env.findMessage(msg.name) orelse return value.RuntimeError.NoSuchField;
+                const field = found.decl.lookupField(field_name) orelse return value.RuntimeError.NoSuchField;
                 for (msg.fields.items) |entry| {
                     if (std.mem.eql(u8, entry.name, field_name)) {
                         switch (mode) {
@@ -1437,7 +1438,7 @@ const Evaluator = struct {
                 switch (mode) {
                     .presence => break :blk null,
                     .optional => break :blk null,
-                    .normal => break :blk try protobuf.defaultFieldValue(self.allocator, self.program.env, field),
+                    .normal => break :blk try protobuf.declaredDefaultFieldValue(self.allocator, self.program.env, .{ .types = found.types, .decl = field }),
                 }
             },
             .host => |host| {
@@ -1620,7 +1621,7 @@ const Evaluator = struct {
             const used = fieldsOfVariable(pattern.variable, prefix, attribute.root_name, fields) orelse continue;
             const rest = attribute.qualifiers.items[used..len];
             const shared = sharedQualifierCount(rest, pattern.qualifiers.items) orelse continue;
-            if (self.activation.get(pattern.variable) == null and self.program.env.lookupVar(pattern.variable) == null) continue;
+            if (self.activation.get(pattern.variable) == null and self.program.env.findVar(pattern.variable) == null) continue;
 
             var trail = try partial.AttributeTrail.init(self.allocator, pattern.variable);
             errdefer trail.deinit(self.allocator);

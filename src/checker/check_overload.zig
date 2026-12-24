@@ -29,7 +29,7 @@ pub fn resolveStaticOverloadIn(comptime ErrorType: type, self: anytype, scope: *
         if (overload.receiver_style != receiver_style) continue;
         if (!std.mem.eql(u8, overload.name, name)) continue;
         if (overload.params.len != params.len) continue;
-        if (!self.env.admits(overload.params, overload.result)) continue;
+        if (!self.env.admits(scope.types, overload.params, overload.result)) continue;
 
         var instantiations = InlineList(@TypeOf(self.*).TypeMapping, 8).init(self.allocator);
         defer instantiations.deinit();
@@ -37,9 +37,11 @@ pub fn resolveStaticOverloadIn(comptime ErrorType: type, self: anytype, scope: *
         defer candidate_params.deinit();
         try candidate_params.ensureTotalCapacity(overload.params.len);
         for (overload.params) |param_ty| {
-            try candidate_params.append(try instantiateType(ErrorType, self, param_ty, &instantiations));
+            const param = try self.env.types.import(scope.types, param_ty);
+            try candidate_params.append(try instantiateType(ErrorType, self, param, &instantiations));
         }
-        const candidate_result = try instantiateType(ErrorType, self, overload.result, &instantiations);
+        const result = try self.env.types.import(scope.types, overload.result);
+        const candidate_result = try instantiateType(ErrorType, self, result, &instantiations);
 
         const mark = self.type_mappings.mark();
         var matched = true;
@@ -98,16 +100,22 @@ pub fn instantiateType(comptime ErrorType: type, self: anytype, ty: types.TypeRe
     };
 }
 
-pub fn resolveUnaryOperator(self: anytype, index: ast.Index, op: ast.UnaryOp, operand: types.TypeRef) ?types.TypeRef {
-    const overload_ref = self.env.findOverload(env.unaryOperatorName(op), false, &.{operand}) orelse return null;
-    self.operator_resolutions[@backingInt(index)] = overload_ref;
-    return self.env.overloadAt(overload_ref).result;
+/// The result type of the overload at `ref`, as a type of the compile.
+pub fn overloadResult(self: anytype, ref: env.ResolutionRef) error{OutOfMemory}!types.TypeRef {
+    const found = self.env.declaredOverload(ref);
+    return self.env.types.import(found.types, found.decl.result);
 }
 
-pub fn resolveBinaryOperator(self: anytype, index: ast.Index, op: ast.BinaryOp, lhs: types.TypeRef, rhs: types.TypeRef) ?types.TypeRef {
+pub fn resolveUnaryOperator(self: anytype, index: ast.Index, op: ast.UnaryOp, operand: types.TypeRef) !?types.TypeRef {
+    const overload_ref = self.env.findOverload(env.unaryOperatorName(op), false, &.{operand}) orelse return null;
+    self.operator_resolutions[@backingInt(index)] = overload_ref;
+    return try overloadResult(self, overload_ref);
+}
+
+pub fn resolveBinaryOperator(self: anytype, index: ast.Index, op: ast.BinaryOp, lhs: types.TypeRef, rhs: types.TypeRef) !?types.TypeRef {
     const overload_ref = self.env.findOverload(env.binaryOperatorName(op), false, &.{ lhs, rhs }) orelse return null;
     self.operator_resolutions[@backingInt(index)] = overload_ref;
-    return self.env.overloadAt(overload_ref).result;
+    return try overloadResult(self, overload_ref);
 }
 
 // ---------------------------------------------------------------------------

@@ -130,7 +130,7 @@ const Walk = struct {
                 return at + 1;
             }
         }
-        if (self.variables and try self.program.env.lookupVarScoped(self.allocator, tree.strings.get(id), name_ref.absolute) != null) return 0;
+        if (self.variables and try self.program.env.findVarScoped(self.allocator, tree.strings.get(id), name_ref.absolute) != null) return 0;
         return none;
     }
 
@@ -140,7 +140,7 @@ const Walk = struct {
         self.qualified.clearRetainingCapacity();
         var absolute = false;
         if (!try appendQualifiedName(self.allocator, &self.program.ast, index, &self.qualified, &absolute)) return none;
-        if (try self.program.env.lookupVarScoped(self.allocator, self.qualified.items, absolute) != null) return 0;
+        if (try self.program.env.findVarScoped(self.allocator, self.qualified.items, absolute) != null) return 0;
         return none;
     }
 
@@ -302,7 +302,7 @@ pub fn cannotFail(
             if (bindings.binds(index)) return true;
             if (name_ref.segments.len != 1) return false;
             const id = program.ast.name_segments.items[name_ref.segments.start];
-            return try program.env.lookupVarScoped(allocator, program.ast.strings.get(id), name_ref.absolute) != null;
+            return try program.env.findVarScoped(allocator, program.ast.strings.get(id), name_ref.absolute) != null;
         },
         else => false,
     };
@@ -351,8 +351,9 @@ pub fn isStaticBool(
         .ident => |name_ref| {
             if (name_ref.segments.len != 1 or bindings.binds(index)) return false;
             const id = program.ast.name_segments.items[name_ref.segments.start];
-            const declared = try environment.lookupVarScoped(allocator, program.ast.strings.get(id), name_ref.absolute);
-            return declared != null and declared.? == bool_type;
+            const found = try environment.findVarScoped(allocator, program.ast.strings.get(id), name_ref.absolute);
+            // A built-in type has one number in every table.
+            return found != null and found.?.decl == bool_type;
         },
         else => return false,
     }

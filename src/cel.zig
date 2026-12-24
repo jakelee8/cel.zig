@@ -454,6 +454,7 @@ test {
     _ = eval;
     _ = library;
     _ = util;
+    _ = @import("extend_test.zig");
     _ = @import("options_test.zig");
     _ = @import("prefix_order_test.zig");
 }

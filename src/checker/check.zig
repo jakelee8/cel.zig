@@ -10,6 +10,7 @@ const InlineList = @import("../util/inline_list.zig").InlineList;
 const parser = @import("../parse/parser.zig");
 const repeated = @import("../parse/test_source.zig").repeated;
 const resolve = @import("resolve.zig");
+const schema = @import("../env/schema.zig");
 const scope_mod = @import("../compiler/scope.zig");
 const stdlib = @import("../library/stdlib.zig");
 const strings = @import("../parse/string_table.zig");
@@ -271,7 +272,7 @@ const UncheckedCompiler = struct {
             .unary => |unary| blk: {
                 const operand = try self.walk(unary.expr);
                 _ = c.unaryType(index, unary.op, operand) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-                break :blk self.operatorResult(index, builtins.dyn_type);
+                break :blk try self.operatorResult(index, builtins.dyn_type);
             },
             .binary => |binary| blk: {
                 const lhs = try self.walk(binary.left);
@@ -281,7 +282,7 @@ const UncheckedCompiler = struct {
                 const mark = c.type_mappings.mark();
                 defer c.type_mappings.rollback(mark);
                 _ = c.binaryType(index, binary.op, lhs, rhs) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-                break :blk self.operatorResult(index, switch (binary.op) {
+                break :blk try self.operatorResult(index, switch (binary.op) {
                     .logical_and, .logical_or, .less, .less_equal, .greater, .greater_equal, .equal, .not_equal, .in_set => builtins.bool_type,
                     .add, .subtract, .multiply, .divide, .remainder => builtins.dyn_type,
                 });
@@ -321,9 +322,9 @@ const UncheckedCompiler = struct {
 
     /// The result type of the overload that the operator rule recorded, else
     /// `otherwise`.
-    fn operatorResult(self: *UncheckedCompiler, index: ast.Index, otherwise: types.TypeRef) types.TypeRef {
+    fn operatorResult(self: *UncheckedCompiler, index: ast.Index, otherwise: types.TypeRef) parser.Error!types.TypeRef {
         const ref = self.checker.operator_resolutions[@backingInt(index)] orelse return otherwise;
-        return self.checker.env.overloadAt(ref).result;
+        return check_overload.overloadResult(&self.checker, ref);
     }
 
     fn walkMessage(self: *UncheckedCompiler, msg: ast.MessageInit) parser.Error!types.TypeRef {
@@ -348,7 +349,8 @@ const UncheckedCompiler = struct {
         defer storage.deinit(c.allocator);
         var small: [256]u8 = undefined;
         const name = try resolve.joinNameRefInto(parser.Error, c, name_ref, &storage, small[0..]);
-        return (try c.env.lookupVarScoped(c.allocator, name, name_ref.absolute)) orelse c.env.types.builtins.dyn_type;
+        const found = try c.env.findVarScoped(c.allocator, name, name_ref.absolute) orelse return c.env.types.builtins.dyn_type;
+        return c.env.types.import(found.types, found.decl);
     }
 
     /// Records the macro of the node and walks its arguments, each in the
@@ -462,9 +464,10 @@ const UncheckedCompiler = struct {
     fn enumConstructor(self: *UncheckedCompiler, index: ast.Index, name: []const u8, absolute: bool, args: ast.Range) parser.Error!?types.TypeRef {
         const c = &self.checker;
         if (c.env.enum_mode != .strong or args.len != 1) return null;
-        const decl = try c.env.lookupEnumScoped(c.allocator, name, absolute) orelse return null;
-        c.resolutions[@backingInt(index)] = .{ .enum_ctor = decl.ty };
-        return decl.ty;
+        const found = try c.env.findEnumScoped(c.allocator, name, absolute) orelse return null;
+        const ty = try c.env.types.import(found.types, found.decl.ty);
+        c.resolutions[@backingInt(index)] = .{ .enum_ctor = ty };
+        return ty;
     }
 
     /// Records the function that the call runs and returns its result type. A
@@ -487,7 +490,7 @@ const UncheckedCompiler = struct {
             try c.env.findOverloadScoped(c.allocator, name, absolute, false, params);
         if (static) |ref| {
             c.resolutions[@backingInt(index)] = .{ .custom = .{ .ref = ref, .receiver_style = receiver_style } };
-            return c.env.overloadAt(ref).result;
+            return try check_overload.overloadResult(c, ref);
         }
         const dynamic = try findDynamicFunction(c.env, c.allocator, name, absolute or receiver_style, receiver_style, params) orelse return null;
         c.resolutions[@backingInt(index)] = .{ .dynamic = .{ .ref = dynamic.ref, .receiver_style = receiver_style } };
@@ -631,19 +634,7 @@ const Checker = struct {
         defer name_storage.deinit(self.allocator);
         var name_small: [256]u8 = undefined;
         const name = try self.joinNameRefInto(name_ref, &name_storage, name_small[0..]);
-        if (try self.env.lookupVarScoped(self.allocator, name, name_ref.absolute)) |resolved| {
-            return resolved;
-        }
-        if (try self.env.lookupConstScoped(self.allocator, name, name_ref.absolute)) |constant| {
-            return constant.ty;
-        }
-        if (types.isBuiltinTypeDenotation(name) and self.env.standsForItself(name, name_ref.absolute)) {
-            return self.env.types.builtins.type_type;
-        }
-        if (try self.env.lookupMessageScoped(self.allocator, name, name_ref.absolute)) |_| {
-            return self.env.types.builtins.type_type;
-        }
-        return Error.UndefinedIdentifier;
+        return try resolve.lookupName(Error, self, name, name_ref.absolute) orelse Error.UndefinedIdentifier;
     }
 
     fn checkUnary(self: *Checker, index: ast.Index, unary: ast.Unary) Error!types.TypeRef {
@@ -888,16 +879,12 @@ const Checker = struct {
             else
                 Error.InvalidSelectOperand,
             .message => |name| blk: {
-                const desc = self.env.lookupMessage(name) orelse break :blk Error.UnknownMessageType;
-                const field_name = self.ast.strings.get(select.field);
-                const field = desc.lookupField(field_name) orelse break :blk Error.UnknownMessageField;
-                break :blk field.ty;
+                const found = self.env.findMessage(name) orelse break :blk Error.UnknownMessageType;
+                break :blk self.fieldType(found, select.field);
             },
             .host_scalar => |name| blk: {
-                const desc = self.env.lookupMessage(name) orelse break :blk self.env.types.builtins.dyn_type;
-                const field_name = self.ast.strings.get(select.field);
-                const field = desc.lookupField(field_name) orelse break :blk Error.UnknownMessageField;
-                break :blk field.ty;
+                const found = self.env.findMessage(name) orelse break :blk self.env.types.builtins.dyn_type;
+                break :blk self.fieldType(found, select.field);
             },
             .dyn, .type_param => self.env.types.builtins.dyn_type,
             else => Error.InvalidSelectOperand,
@@ -906,6 +893,12 @@ const Checker = struct {
             return try self.env.types.optionalOf(result_ty);
         }
         return result_ty;
+    }
+
+    /// The type of a field of the message, as a type of the compile.
+    fn fieldType(self: *Checker, found: env.Declared(*const schema.MessageDecl), name: strings.StringTable.Id) Error!types.TypeRef {
+        const field = found.decl.lookupField(self.ast.strings.get(name)) orelse return Error.UnknownMessageField;
+        return self.env.types.import(found.types, field.ty);
     }
 
     fn checkCall(self: *Checker, index: ast.Index, call: ast.Call) Error!types.TypeRef {
@@ -930,8 +923,8 @@ const Checker = struct {
             return self.checkIterVarCall(index, call);
         }
         if (self.env.enum_mode == .strong) {
-            if (try self.env.lookupEnumScoped(self.allocator, joined_name, call.name.absolute)) |enum_decl| {
-                return self.checkEnumCtor(index, call.args, enum_decl.ty);
+            if (try self.env.findEnumScoped(self.allocator, joined_name, call.name.absolute)) |found| {
+                return self.checkEnumCtor(index, call.args, try self.env.types.import(found.types, found.decl.ty));
             }
         }
 
@@ -1049,8 +1042,8 @@ const Checker = struct {
             if (try self.joinQualifiedCallName(call.target, call.name)) |qualified| {
                 defer self.allocator.free(qualified.text);
                 if (self.env.enum_mode == .strong) {
-                    if (try self.env.lookupEnumScoped(self.allocator, qualified.text, qualified.absolute)) |enum_decl| {
-                        return self.checkEnumCtor(index, call.args, enum_decl.ty);
+                    if (try self.env.findEnumScoped(self.allocator, qualified.text, qualified.absolute)) |found| {
+                        return self.checkEnumCtor(index, call.args, try self.env.types.import(found.types, found.decl.ty));
                     }
                 }
                 try self.checkArgs(call.args, &args);
@@ -1132,7 +1125,8 @@ const Checker = struct {
         defer name_storage.deinit(self.allocator);
         var name_small: [256]u8 = undefined;
         const name = try self.joinNameRefInto(msg.name, &name_storage, name_small[0..]);
-        const desc = try self.env.lookupMessageScoped(self.allocator, name, msg.name.absolute) orelse return Error.UnknownMessageType;
+        const found = try self.env.findMessageScoped(self.allocator, name, msg.name.absolute) orelse return Error.UnknownMessageType;
+        const desc = found.decl;
 
         for (0..msg.fields.len) |i| {
             const field_init = self.ast.field_inits.items[msg.fields.start + i];
@@ -1146,7 +1140,8 @@ const Checker = struct {
                 try self.checkOptionalLiteralElement(true, field_init.value)
             else
                 try self.check(field_init.value);
-            if (!try self.isFieldAssignmentValid(field, expr_ty)) {
+            const field_ty = try self.env.types.import(found.types, field.ty);
+            if (!try self.isFieldAssignmentValid(field_ty, field.encoding, expr_ty)) {
                 return Error.InvalidMessageField;
             }
         }
@@ -1200,8 +1195,8 @@ const Checker = struct {
         return typing.isAssignableType(Error, self, expected, actual);
     }
 
-    fn isFieldAssignmentValid(self: *Checker, field: *const @import("../env/schema.zig").FieldDecl, expr_ty: types.TypeRef) Error!bool {
-        return typing.isFieldAssignmentValid(Error, self, field, expr_ty);
+    fn isFieldAssignmentValid(self: *Checker, field_ty: types.TypeRef, encoding: schema.FieldEncoding, expr_ty: types.TypeRef) Error!bool {
+        return typing.isFieldAssignmentValid(Error, self, field_ty, encoding, expr_ty);
     }
 
     fn isValidMapKey(self: *Checker, ref: types.TypeRef) bool {

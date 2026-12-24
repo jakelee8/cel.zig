@@ -174,7 +174,7 @@ fn foldNode(
             if (name_ref.segments.len == 1 and !name_ref.absolute and !bindings.binds(index)) {
                 const id = program.ast.name_segments.items[name_ref.segments.start];
                 const name = program.ast.strings.get(id);
-                if (try program.env.lookupVarScoped(allocator, name, false) != null) return false;
+                if (try program.env.findVarScoped(allocator, name, false) != null) return false;
                 if (try program.env.lookupConstScoped(allocator, name, false)) |constant| {
                     if (!static_bool.literalHasType(program.typeSpec(program.nodeType(index)), constant.value)) return false;
                     if (try valueToData(&program.ast, constant.value)) |data| {
@@ -375,7 +375,7 @@ fn namesDeclaration(
     defer buffer.deinit(allocator);
     var absolute = false;
     if (!try static_bool.appendQualifiedName(allocator, &program.ast, index, &buffer, &absolute)) return false;
-    return try program.env.lookupVarScoped(allocator, buffer.items, absolute) != null or
+    return try program.env.findVarScoped(allocator, buffer.items, absolute) != null or
         try program.env.lookupConstScoped(allocator, buffer.items, absolute) != null;
 }
 

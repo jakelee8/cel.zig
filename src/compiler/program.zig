@@ -228,11 +228,11 @@ pub const Program = struct {
     }
 
     fn declaresUint(self: *const Program, name: []const u8) bool {
-        const declared = self.env.lookupVar(name) orelse return false;
+        const found = self.env.findVar(name) orelse return false;
         const uint_type = self.env.types.builtins.uint_type;
-        return switch (self.env.types.spec(declared)) {
+        return switch (found.types.spec(found.decl)) {
             .wrapper => |inner| inner == uint_type,
-            else => declared == uint_type,
+            else => found.decl == uint_type,
         };
     }
 };

@@ -12,16 +12,22 @@ pub fn lookupQualifiedExpr(comptime ErrorType: type, self: anytype, index: ast.I
     const qualified = try joinQualifiedExpr(ErrorType, self, index);
     defer if (qualified) |name| self.allocator.free(name.text);
     const name = qualified orelse return null;
-    if (try self.env.lookupVarScoped(self.allocator, name.text, name.absolute)) |resolved| {
-        return resolved;
+    return lookupName(ErrorType, self, name.text, name.absolute);
+}
+
+/// The type of a name that no macro binds: a variable, a constant, a type or a
+/// message.
+pub fn lookupName(comptime ErrorType: type, self: anytype, name: []const u8, absolute: bool) ErrorType!?types.TypeRef {
+    if (try self.env.findVarScoped(self.allocator, name, absolute)) |found| {
+        return try self.env.types.import(found.types, found.decl);
     }
-    if (try self.env.lookupConstScoped(self.allocator, name.text, name.absolute)) |constant| {
-        return constant.ty;
+    if (try self.env.findConstScoped(self.allocator, name, absolute)) |found| {
+        return try self.env.types.import(found.types, found.decl.ty);
     }
-    if (types.isBuiltinTypeDenotation(name.text) and self.env.standsForItself(name.text, name.absolute)) {
+    if (types.isBuiltinTypeDenotation(name) and self.env.standsForItself(name, absolute)) {
         return self.env.types.builtins.type_type;
     }
-    if (try self.env.lookupMessageScoped(self.allocator, name.text, name.absolute)) |_| {
+    if (try self.env.findMessageScoped(self.allocator, name, absolute)) |_| {
         return self.env.types.builtins.type_type;
     }
     return null;
