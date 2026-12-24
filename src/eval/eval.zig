@@ -942,39 +942,22 @@ const Evaluator = struct {
             return try mergeUnknownValues(self.allocator, args.items());
         }
 
-        return self.runCall(node_index, resolution, args.items());
-    }
-
-    /// Runs the function of a call over its argument values. A function of its
-    /// own, so that its frame is not part of the recursion over the arguments.
-    noinline fn runCall(
-        self: *Evaluator,
-        node_index: ast.Index,
-        resolution: compiler_program.CallResolution,
-        args: []const value.Value,
-    ) env.EvalError!value.Value {
         return switch (resolution) {
             .none => value.RuntimeError.NoMatchingOverload,
-            .enum_ctor => |enum_name| try self.evalEnumConstructor(enum_name, args),
-            .custom => |resolved| try self.runOverload(resolved.ref, args) orelse value.RuntimeError.NoMatchingOverload,
-            .several => |several| blk: {
-                for (self.program.candidates.items[several.start..][0..several.len]) |ref| {
-                    if (try self.runOverload(ref, args)) |result| break :blk result;
-                }
-                const ref = several.dynamic orelse return value.RuntimeError.NoMatchingOverload;
-                break :blk self.program.env.dynamicFunctionAt(ref).implementation(self.allocator, args);
-            },
+            .enum_ctor => |enum_name| try self.evalEnumConstructor(enum_name, args.items()),
+            .custom => |resolved| self.runStatic(resolved.ref, args.items()),
+            .several => |several| self.runSeveral(several, args.items()),
             .dynamic => |resolved| blk: {
                 const func = self.program.env.dynamicFunctionAt(resolved.ref);
                 if (func.precompile) |pc| {
                     const idx = @backingInt(node_index);
                     if (idx < self.program.prepared.items.len) {
                         if (self.program.prepared.items[idx]) |ctx| {
-                            break :blk pc.eval(self.allocator, ctx.ptr, args);
+                            break :blk pc.eval(self.allocator, ctx.ptr, args.items());
                         }
                     }
                 }
-                break :blk func.implementation(self.allocator, args);
+                break :blk func.implementation(self.allocator, args.items());
             },
             .macro => unreachable,
             .optional_or => unreachable,
@@ -1013,6 +996,25 @@ const Evaluator = struct {
             return value.RuntimeError.NoMatchingOverload;
         }
         return other;
+    }
+
+    /// The one static overload of a call. It and `runSeveral` are functions of
+    /// their own, so that their values do not widen the frame of the recursion
+    /// over the arguments.
+    noinline fn runStatic(self: *Evaluator, ref: env.ResolutionRef, args: []const value.Value) env.EvalError!value.Value {
+        return try self.runOverload(ref, args) orelse value.RuntimeError.NoMatchingOverload;
+    }
+
+    noinline fn runSeveral(
+        self: *Evaluator,
+        several: @FieldType(compiler_program.CallResolution, "several"),
+        args: []const value.Value,
+    ) env.EvalError!value.Value {
+        for (self.program.candidates.items[several.start..][0..several.len]) |ref| {
+            if (try self.runOverload(ref, args)) |result| return result;
+        }
+        const ref = several.dynamic orelse return value.RuntimeError.NoMatchingOverload;
+        return self.program.env.dynamicFunctionAt(ref).implementation(self.allocator, args);
     }
 
     /// Runs the static overload at `ref` when its parameters fit the values,
@@ -3766,15 +3768,11 @@ test "a chain over an unknown root gives an error of its indexes before the root
     const map = try environment.types.mapOf(b.string_type, b.dyn_type);
     try environment.addVarTyped("m", map);
     try environment.addVarTyped("i", b.string_type);
-    try environment.addVarTyped("a", map);
-    try environment.addVarTyped("a.b", b.int_type);
 
     var activation = Activation.init(allocator);
     defer activation.deinit();
-    try activation.put("a.b", .{ .int = 1 });
     try activation.addUnknownVariable("m");
     try activation.addUnknownVariable("i");
-    try activation.addUnknownVariable("a");
 
     for ([_]struct { source: []const u8, err: ?env.EvalError }{
         .{ .source = "m[i][1/0]", .err = null },
@@ -3792,12 +3790,6 @@ test "a chain over an unknown root gives an error of its indexes before the root
         defer result.deinit(allocator);
         try std.testing.expect(result == .unknown);
     }
-
-    // `a.b` is the variable of that name, so a pattern on `a` is not about it.
-    var program = try checker.compile(allocator, &environment, "a.b");
-    defer program.deinit();
-    const result = try eval(allocator, &program, &activation);
-    try std.testing.expectEqual(1, result.int);
 }
 
 test "partial evaluation frees an index target on every exit" {

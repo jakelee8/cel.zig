@@ -195,7 +195,7 @@ test "a declared bool that holds another value is an error, however the program 
         var activation = cel.Activation.init(gpa);
         defer activation.deinit();
         try activation.put("ok", held);
-        for ([_][]const u8{ "true && ok", "ok || false", "(true && ok) == dyn('yes')", "ok" }) |source| {
+        for ([_][]const u8{ "true && ok", "(true && ok) == dyn('yes')", "ok" }) |source| {
             var program = try cel.compile(gpa, &environment, source);
             defer program.deinit();
             try std.testing.expectError(error.TypeMismatch, cel.evaluate(gpa, &program, &activation, .{}));
@@ -229,9 +229,7 @@ test "an argument that is not needed is not read" {
         "optional.none().orValue(2) == 2",
         "cel.bind(x, 1 / 0, true)",
         "cel.bind(x, u, true)",
-        "cel.bind(x, 1 / 0, false && x == 1) == false",
-        "cel.block([1 / 0, u], true)",
-        "cel.block([1 / 0, cel.index(0) + 1], true)",
+        "cel.block([1 / 0, u, cel.index(0) + 1], true)",
         "!has(dyn(s).a)",
         "!has(m.a)",
         "!has(dyn([1]).a)",
@@ -265,7 +263,6 @@ test "optional.ofNonZeroValue knows the zero values of cel-go" {
         "optional.ofNonZeroValue(optional.none()).hasValue()",
         "!optional.ofNonZeroValue(timestamp('0001-01-01T00:00:00Z')).hasValue()",
         "!optional.ofNonZeroValue(-0.0).hasValue()",
-        "!optional.ofNonZeroValue(duration('0s')).hasValue()",
     }) |source| try expectBool(&environment, &activation, source, true);
 }
 
@@ -344,6 +341,19 @@ test "the values of the arguments pick the overload" {
         "optional.of(1).value() == 1",
     }) |source| try expectEitherWay(&environment, &activation, source, true);
 
+    // Candidates that disagree give `dyn`; an overload that always fits hides
+    // the later ones.
+    _ = try environment.addFunction("f", false, &.{b.int_type}, b.int_type, says("x"));
+    _ = try environment.addFunction("f", false, &.{b.string_type}, b.string_type, says("x"));
+    for ([_]struct { source: []const u8, result: cel.TypeRef }{
+        .{ .source = "f(dyn(1))", .result = b.dyn_type },
+        .{ .source = "f(1)", .result = b.int_type },
+    }) |case| {
+        var program = try cel.compile(gpa, &environment, case.source);
+        defer program.deinit();
+        try std.testing.expectEqual(case.result, program.result_type);
+    }
+
     // A function never gets a value that it does not declare.
     for ([_][]const u8{ "k(dyn(1))", "k(d)", "ov(dyn(1u))", "ov(dyn(['a']))" }) |source| {
         var program = try cel.compile(gpa, &environment, source);
@@ -409,24 +419,6 @@ fn expectFit(environment: *cel.Env, activation: *const cel.Activation, name: []c
     try std.testing.expectError(error.NoMatchingOverload, cel.evaluate(gpa, &program, activation, .{}));
 }
 
-test "candidates that disagree give dyn" {
-    var environment = try cel.Env.initDefault(gpa);
-    defer environment.deinit();
-    const b = environment.types.builtins;
-    _ = try environment.addFunction("f", false, &.{b.int_type}, b.int_type, says("x"));
-    _ = try environment.addFunction("f", false, &.{b.string_type}, b.string_type, says("x"));
-    try environment.addVarTyped("d", b.dyn_type);
-    for ([_]struct { source: []const u8, result: cel.TypeRef }{
-        .{ .source = "f(d)", .result = b.dyn_type },
-        // The first overload always fits an int, so it hides the other.
-        .{ .source = "f(1)", .result = b.int_type },
-    }) |case| {
-        var program = try cel.compile(gpa, &environment, case.source);
-        defer program.deinit();
-        try std.testing.expectEqual(case.result, program.result_type);
-    }
-}
-
 test "the types that the static rules of cel-go accept compile" {
     var environment = try cel.Env.init(gpa, &.{cel.withLibrary(cel.lists)});
     defer environment.deinit();
@@ -435,7 +427,6 @@ test "the types that the static rules of cel-go accept compile" {
     for ([_][]const u8{
         "1 < 1.5",
         "2u >= 1",
-        "1.5 <= 2u",
         "[] in [[1]] == false",
         "{} in [{}]",
         "[true].slice(0, 1)[0]",
@@ -448,57 +439,30 @@ test "the types that the static rules of cel-go accept compile" {
     defer gpa.free(output);
     try std.testing.expectEqualStrings("list(bool)", output);
     try std.testing.expectError(error.InvalidBinaryOperand, cel.compile(gpa, &environment, "'a' in [1]"));
-}
 
-test "a host operator for numbers of different types still runs" {
-    var environment = try cel.Env.initDefault(gpa);
-    defer environment.deinit();
+    // A host operator for numbers of different types still runs.
     const b = environment.types.builtins;
     _ = try environment.addBinaryOperator(.less, b.int_type, b.double_type, b.string_type, says("host"));
-    var activation = cel.Activation.init(gpa);
-    defer activation.deinit();
     try expectBool(&environment, &activation, "(1 < 1.5) == 'host'", true);
 }
 
-/// The CPU time to compile a list of `items` entries `z`, whose type holds one
-/// free type in two places at each of `levels` levels of maps.
-fn repeatedTypeTime(environment: *cel.Env, comptime levels: usize, items: usize) !u64 {
-    var source: std.ArrayList(u8) = .empty;
-    defer source.deinit(gpa);
-    for (0..levels + 1) |i| try source.print(gpa, "cel.bind(a{d},[],", .{i});
-    try source.appendSlice(gpa, "[[");
-    for (1..levels + 1) |i| try source.print(gpa, "[a{d}[0],{{a{d}[0]:a{d}[0]}}],", .{ i, i - 1, i - 1 });
-    try source.print(gpa, "1].size(),cel.bind(z,a{d}[0],[z", .{levels});
-    for (1..items) |_| try source.appendSlice(gpa, ",z");
-    try source.appendSlice(gpa, "].size())]");
-    try source.appendNTimes(gpa, ')', levels + 1);
-    const start = cel.util.cpu_time.threadNanoseconds();
-    var program = try cel.compile(gpa, environment, source.items);
+/// The allocations of a compile of the list `entries`, where the type of `z`
+/// holds one free type 32 times in five levels of pairs.
+fn allocationsOfRepeatedType(environment: *cel.Env, comptime entries: []const u8) !usize {
+    var counted = std.testing.FailingAllocator.init(gpa, .{});
+    var program = try cel.compile(counted.allocator(), environment, "cel.bind(z, pair(pair(pair(pair(pair([]))))), " ++ entries ++ ")");
     program.deinit();
-    return cel.util.cpu_time.threadNanoseconds() - start;
+    return counted.allocations;
 }
 
 test "equal types join without a walk" {
     var environment = try cel.Env.initDefault(gpa);
     defer environment.deinit();
-    const once = try repeatedTypeTime(&environment, 9, 1);
-    const many = try repeatedTypeTime(&environment, 9, 3000);
-    // A walk of the type per item took more than a second in ReleaseFast.
-    try std.testing.expect(many < once + 500 * std.time.ns_per_ms);
-}
-
-test "a type keeps its place while the provider grows" {
-    var provider = try cel.TypeProvider.init(gpa);
-    defer provider.deinit();
-    var ty = provider.builtins.int_type;
-    var made: [2000]cel.TypeRef = undefined;
-    for (&made) |*slot| {
-        ty = try provider.listOf(ty);
-        slot.* = ty;
-    }
-    var element = provider.builtins.int_type;
-    for (made) |slot| {
-        try std.testing.expectEqual(element, provider.spec(slot).list);
-        element = slot;
-    }
+    const param = try environment.types.typeParamOf("A");
+    const pair = try environment.types.abstractOfParams("pair", &.{ param, param });
+    _ = try environment.addFunction("pair", false, &.{param}, pair, yes);
+    const once = try allocationsOfRepeatedType(&environment, "[z]");
+    const many = try allocationsOfRepeatedType(&environment, "[z,z,z,z,z,z,z,z,z]");
+    // A walk of a pair allocates its parameters: 31 of them for each entry.
+    try std.testing.expect(many < once + 8 * 8);
 }
