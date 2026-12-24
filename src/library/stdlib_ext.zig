@@ -261,20 +261,20 @@ fn evalIndexOfFrom(allocator: std.mem.Allocator, args: []const value.Value) cel_
 fn evalIndexOfImpl(text_val: value.Value, needle_val: value.Value, from_val: ?value.Value) cel_env.EvalError!value.Value {
     if (text_val != .string or needle_val != .string) return value.RuntimeError.TypeMismatch;
     const total = try codepointCount(text_val.string);
-    const from = try offsetArgument(from_val) orelse 0;
-    // As cel-go, the empty text is found at the offset, or at the end, and
-    // another is found nowhere from the end on.
-    if (needle_val.string.len == 0) return .{ .int = @intCast(@min(from, total)) };
-    if (from >= total) return .{ .int = -1 };
-    return .{ .int = try indexOfCodepoints(text_val.string, needle_val.string, @intCast(from)) };
+    const from = try offsetArgument(from_val, total) orelse 0;
+    // As cel-go, the empty text is found at the offset, and another is found
+    // nowhere from the end on.
+    if (needle_val.string.len == 0) return .{ .int = @intCast(from) };
+    if (from == total) return .{ .int = -1 };
+    return .{ .int = try indexOfCodepoints(text_val.string, needle_val.string, from) };
 }
 
-/// The offset of `indexOf` or `lastIndexOf`, which may not be negative.
-fn offsetArgument(from: ?value.Value) cel_env.EvalError!?u64 {
+/// The offset of `indexOf` or `lastIndexOf`. As cel-spec requires, one that is
+/// negative or beyond the end is an error, where cel-go gives -1 for the last.
+fn offsetArgument(from: ?value.Value, total: usize) cel_env.EvalError!?usize {
     const given = from orelse return null;
     if (given != .int) return value.RuntimeError.TypeMismatch;
-    if (given.int < 0) return value.RuntimeError.InvalidIndex;
-    return @intCast(given.int);
+    return try normalizeCodepointIndex(given.int, total, true);
 }
 
 fn evalLastIndexOf(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -292,11 +292,11 @@ fn evalLastIndexOfFrom(allocator: std.mem.Allocator, args: []const value.Value) 
 fn evalLastIndexOfImpl(text_val: value.Value, needle_val: value.Value, from_val: ?value.Value) cel_env.EvalError!value.Value {
     if (text_val != .string or needle_val != .string) return value.RuntimeError.TypeMismatch;
     const total = try codepointCount(text_val.string);
-    const given = try offsetArgument(from_val);
+    const given = try offsetArgument(from_val, total);
     const from = given orelse total;
-    if (needle_val.string.len == 0) return .{ .int = @intCast(@min(from, total)) };
-    if (given != null and from >= total) return .{ .int = -1 };
-    return .{ .int = try lastIndexOfCodepoints(text_val.string, needle_val.string, @intCast(from)) };
+    if (needle_val.string.len == 0) return .{ .int = @intCast(from) };
+    if (given == total) return .{ .int = -1 };
+    return .{ .int = try lastIndexOfCodepoints(text_val.string, needle_val.string, from) };
 }
 
 fn evalLowerAscii(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {

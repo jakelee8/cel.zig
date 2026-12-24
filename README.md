@@ -566,7 +566,7 @@ The types are `bool`, `int`, `uint`, `double`, `string`, `bytes`, `null_type`, `
 
 ## Strings and numbers as text
 
-The strings functions and the conversions follow cel-go. `string` of a double writes it as `%g` of Go, with an exponent below 1e-4 and from 1e6 on, and as `NaN`, `+Inf` or `-Inf`, so `double()` reads it back. `format` writes its own text, `Infinity` for one.
+The strings functions and the conversions follow cel-go. `string` of a double writes it as `%g` of Go, with an exponent below 1e-4 and from 1e6 on, and as `NaN`, `+Inf` or `-Inf`, so `double()` reads it back. `format` writes its own text, `Infinity` for one. `indexOf` and `lastIndexOf` with an offset beyond the end are an error, as cel-spec requires, where cel-go gives -1.
 
 The strings of an activation are not checked for UTF-8. `strings.quote`, the replacement of `regex.replace` and `json.parse` write U+FFFD for a byte that is no UTF-8, as cel-go does. Of the other functions, `size`, `charAt`, `indexOf`, `lastIndexOf` and `substring` reject such a string, and `lowerAscii`, `upperAscii` and `reverse` keep its bytes, where cel-go reads each as U+FFFD.
 

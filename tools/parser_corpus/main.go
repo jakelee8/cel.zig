@@ -716,6 +716,19 @@ func protobufTable() {
 	t.write("protobuf", "What cel-go gives for messages on the wire.")
 }
 
+// addSearch records indexOf and lastIndexOf with an offset. Beyond the end,
+// cel-spec requires an error, where cel-go gives -1.
+func addSearch(t *table, text, q, needle, offset string) {
+	for _, f := range []string{".indexOf(", ".lastIndexOf("} {
+		expr := q + f + needle + ", " + offset + ")"
+		if n, _ := strconv.Atoi(offset); n > utf8.RuneCountInString(text) {
+			t.errors = append(t.errors, expr)
+		} else {
+			t.add(expr)
+		}
+	}
+}
+
 func stringsTable() {
 	t := newTable(ext.Strings(), ext.Math())
 	words := []string{"", "a", "aa", "aaa", "abcabc", "é", "éaé", "日本語", "a,b,,c", "a b", "\x00\x07\x08\x0b\x0c\n\r\t\x1b\x7f", "\"\\'", "\u0085\u2028\U0001f600"}
@@ -735,15 +748,13 @@ func stringsTable() {
 			t.add(q + ".indexOf(" + n + ")")
 			t.add(q + ".lastIndexOf(" + n + ")")
 			offset := pick(offsets...)
-			t.add(q + ".indexOf(" + n + ", " + offset + ")")
-			t.add(q + ".lastIndexOf(" + n + ", " + offset + ")")
+			addSearch(t, s, q, n, offset)
 		}
 	}
 	for _, of := range []string{"", "a", "aa"} {
 		for _, needle := range []string{"", "a", "aa", "aaa"} {
 			for _, offset := range offsets {
-				t.add(quote(of) + ".indexOf(" + quote(needle) + ", " + offset + ")")
-				t.add(quote(of) + ".lastIndexOf(" + quote(needle) + ", " + offset + ")")
+				addSearch(t, of, quote(of), quote(needle), offset)
 			}
 		}
 	}
