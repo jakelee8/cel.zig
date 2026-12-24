@@ -546,8 +546,6 @@ fn tryFoldLogical(
     place: Place,
     changed: *bool,
 ) !bool {
-    // What a host's operator makes of an operand is not known here.
-    if (program.operator_resolution.items[@intFromEnum(index)] != null) return false;
     // The literal that decides the result on its own.
     const deciding = b.op == .logical_or;
     const sides = [_][2]ast.Index{ .{ b.left, b.right }, .{ b.right, b.left } };

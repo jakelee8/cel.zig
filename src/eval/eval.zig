@@ -425,10 +425,7 @@ const Evaluator = struct {
     }
 
     fn evalBinary(self: *Evaluator, index: ast.Index, binary: ast.Binary) env.EvalError!value.Value {
-        // A host's `&&` or `||` takes both operands, as any host operator does.
-        if ((binary.op == .logical_and or binary.op == .logical_or) and
-            self.program.operator_resolution.items[@intFromEnum(index)] == null)
-        {
+        if (binary.op == .logical_and or binary.op == .logical_or) {
             return self.evalLogical(binary);
         }
 

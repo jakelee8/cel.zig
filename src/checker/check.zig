@@ -641,10 +641,9 @@ const Checker = struct {
         const rhs_base_spec = self.env.types.spec(rhs_base);
 
         return switch (op) {
+            // CEL's own: no overload replaces them.
             .logical_or, .logical_and => if (self.isBoolish(lhs) and self.isBoolish(rhs))
                 self.env.types.builtins.bool_type
-            else if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
-                resolved
             else
                 Error.InvalidBinaryOperand,
             .equal, .not_equal => if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|

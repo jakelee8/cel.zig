@@ -161,8 +161,7 @@ fn overrideNode(
     // Try simplification rewrites.
     switch (node.data) {
         .binary => |binary| switch (binary.op) {
-            // A host's operator decides nothing from one operand.
-            .logical_or, .logical_and => if (ctx.program.operator_resolution.items[@intFromEnum(index)] == null) {
+            .logical_or, .logical_and => {
                 // The bool that gives the result on its own.
                 const deciding = binary.op == .logical_or;
                 for ([_][2]ast.Index{ .{ binary.left, binary.right }, .{ binary.right, binary.left } }) |side| {

@@ -313,3 +313,18 @@ test "stdlib overloads resolve for standard operations" {
         try std.testing.expectEqual(case.expected, program.result_type);
     }
 }
+
+test "a host cannot declare && or ||" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+
+    for ([_]ast.BinaryOp{ .logical_and, .logical_or }) |op| {
+        try std.testing.expectError(error.InvalidOperator, environment.addBinaryOperator(op, b.int_type, b.int_type, b.bool_type, dummyImpl));
+        // A function under the operator's name is not taken for the operator.
+        _ = try environment.addFunction(env.binaryOperatorName(op), false, &.{ b.int_type, b.int_type }, b.bool_type, dummyImpl);
+    }
+    for ([_][]const u8{ "1 && 2", "1 || 2" }) |source| {
+        try std.testing.expectError(error.InvalidBinaryOperand, checker.compile(std.testing.allocator, &environment, source));
+    }
+}
