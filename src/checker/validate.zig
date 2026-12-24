@@ -1,7 +1,9 @@
 const std = @import("std");
 const ast = @import("../parse/ast.zig");
-const cel_regex = @import("../library/cel_regex.zig");
+const cel_env = @import("../env/env.zig");
 const cel_time = @import("../library/cel_time.zig");
+const value_mod = @import("../env/value.zig");
+const optimize = @import("../compiler/optimize.zig");
 const program_mod = @import("../compiler/program.zig");
 const strings = @import("../parse/string_table.zig");
 
@@ -234,46 +236,45 @@ pub fn nodeLimitValidatorWithLimit(
     }
 }
 
-/// Validate that regex patterns in matches() calls are valid.
+/// Validate that the literal patterns of `matches` calls are valid for the
+/// engine that each call resolved to.
 pub fn regexValidator(
     allocator: std.mem.Allocator,
     program: *const Program,
     result: *ValidationResult,
 ) anyerror!void {
-    for (program.ast.nodes.items, 0..) |node, i| {
-        switch (node.data) {
-            .receiver_call => |rc| {
-                // Check if this is a matches() call.
-                const name = program.ast.strings.get(rc.name);
-                if (!std.mem.eql(u8, name, "matches")) continue;
+    for (program.call_resolution.items, program.ast.nodes.items) |resolution, node| {
+        const function = switch (resolution) {
+            .dynamic => |dynamic| program.env.dynamicFunctionAt(dynamic.ref),
+            else => continue,
+        };
+        if (!std.mem.eql(u8, function.name, "matches")) continue;
+        const precompile = function.precompile orelse continue;
 
-                // The pattern is the first argument.
-                if (rc.args.len < 1) continue;
-                const arg_idx = program.ast.expr_ranges.items[rc.args.start];
-                const arg_node = program.ast.node(arg_idx);
-                switch (arg_node.data) {
-                    .literal_string => |str_id| {
-                        const pattern = program.ast.strings.get(str_id);
-                        // Try to compile the pattern.
-                        _ = cel_regex.matches(allocator, "", pattern) catch |err| switch (err) {
-                            cel_regex.Error.InvalidPattern => {
-                                const msg = try std.fmt.allocPrint(allocator, "invalid regex pattern: \"{s}\"", .{pattern});
-                                try result.issues.append(allocator, .{
-                                    .message = msg,
-                                    .offset = program.ast.nodes.items[i].where.start,
-                                    .severity = .err,
-                                    .owned = true,
-                                });
-                                continue;
-                            },
-                            else => |other| return other,
-                        };
-                    },
-                    else => {},
-                }
-            },
-            else => {},
-        }
+        // The arguments as `precompileArguments` hands them to `prepare`. The
+        // pattern is the second one of `s.matches(p)` and `matches(s, p)`.
+        var buffer: [16]?value_mod.Value = undefined;
+        var count: usize = 0;
+        if (!optimize.gatherArgs(program, node, &buffer, &count) or count < 2) continue;
+        const pattern = switch (buffer[1] orelse continue) {
+            .string => |text| text,
+            else => continue,
+        };
+
+        const prepared = precompile.prepare(allocator, buffer[0..count]) catch |err| {
+            if (err == error.Skip) continue;
+            if (cel_env.isResourceError(err)) return err;
+            const message = try std.fmt.allocPrint(allocator, "invalid regex pattern: \"{s}\"", .{pattern});
+            errdefer allocator.free(message);
+            try result.issues.append(allocator, .{
+                .message = message,
+                .offset = node.where.start,
+                .severity = .err,
+                .owned = true,
+            });
+            continue;
+        };
+        precompile.destroy(allocator, prepared);
     }
 }
 

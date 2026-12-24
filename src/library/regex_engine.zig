@@ -1,11 +1,11 @@
-//! A regular expression engine with RE2 syntax: a parser, a compiler to a
-//! program and a Pike simulation of its NFA.
+//! The small regular expression engine, with a part of RE2 syntax: a parser,
+//! a compiler to a program and a Pike simulation of its NFA. It serves
+//! `matches` of the standard library.
 //!
 //! A search takes time O(text x program) and memory O(program), and neither
 //! the text nor the pattern drives recursion beyond `max_group_depth`.
-//! A search returns the longest match at the leftmost start, so greedy and
-//! lazy quantifiers do not differ; `Program.has_lazy` lets a caller reject
-//! the lazy ones.
+//! A search says whether the text holds a match, so greedy and lazy
+//! quantifiers do not differ.
 //!
 //! Every construct that the parser does not implement is `InvalidPattern`, so
 //! that no pattern silently means literal text. Differences from RE2:
@@ -23,14 +23,14 @@ pub const Error = std.mem.Allocator.Error || error{
     InvalidPattern,
 };
 
-/// Deepest nesting of groups. It bounds the recursion of the parser and of the
-/// code generator.
-const max_group_depth = 250;
+/// Deepest nesting of groups, and highest syntax tree of the `cel.re2` engine.
+/// It bounds the recursion of the parsers and of the code generators.
+pub const max_group_depth = 250;
 /// Largest count of one `{n,m}` repeat, as in RE2.
 const max_repeat = 1000;
-/// Largest program. It bounds the memory of a search and what nested counted
-/// repeats expand to.
-const max_instructions = 10_000;
+/// Largest program, also of the `cel.re2` engine. It bounds the memory of a
+/// search and what nested counted repeats expand to.
+pub const max_instructions = 10_000;
 
 /// An inclusive range of code points.
 const Range = struct { lo: u21, hi: u21 };
@@ -54,8 +54,6 @@ const Inst = union(enum) {
 pub const Program = struct {
     insts: []const Inst,
     ranges: []const Range,
-    /// The pattern has a quantifier that prefers the shorter match.
-    has_lazy: bool,
 
     pub fn compile(allocator: std.mem.Allocator, pattern: []const u8) Error!Program {
         if (!std.unicode.utf8ValidateSlice(pattern)) return error.InvalidPattern;
@@ -87,8 +85,27 @@ pub const Program = struct {
         return .{
             .insts = try insts.toOwnedSlice(allocator),
             .ranges = owned_ranges,
-            .has_lazy = parser.has_lazy,
         };
+    }
+
+    /// Whether there is a match anywhere in `text`, which must be valid
+    /// UTF-8, or the result is `InvalidPattern`.
+    pub fn matches(self: *const Program, allocator: std.mem.Allocator, text: []const u8) Error!bool {
+        if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidPattern;
+        const n = self.insts.len;
+        const seen = try allocator.alloc(usize, n);
+        defer allocator.free(seen);
+        @memset(seen, 0);
+        // Each visited instruction pushes at most two.
+        const stack = try allocator.alloc(u32, 2 * n + 1);
+        defer allocator.free(stack);
+        // Two lists of one thread per instruction: the threads at this
+        // position and at the next one. A thread is an instruction that
+        // consumes a character.
+        const threads = try allocator.alloc(u32, 2 * n);
+        defer allocator.free(threads);
+        var search: Search = .{ .program = self, .text = text, .seen = seen, .stack = stack };
+        return search.run(allocator, threads);
     }
 
     pub fn deinit(self: *Program, allocator: std.mem.Allocator) void {
@@ -132,7 +149,6 @@ const Flags = struct {
     fold: bool = false,
     multiline: bool = false,
     dot_all: bool = false,
-    ungreedy: bool = false,
 };
 
 const Counts = struct { min: u32, max: ?u32 };
@@ -170,9 +186,11 @@ const foldable = [_]Range{
     .{ .lo = 0x1f300, .hi = 0x1faff }, // Emoji
 };
 
-fn reachesUnknownFold(range: Range) bool {
+/// Whether `lo..hi` holds a character with a case fold that flag `i` does not
+/// handle without the Unicode tables.
+pub fn reachesUnknownFold(lo: u21, hi: u21) bool {
     for (foldable) |safe| {
-        if (range.lo >= safe.lo and range.hi <= safe.hi) return false;
+        if (lo >= safe.lo and hi <= safe.hi) return false;
     }
     return true;
 }
@@ -188,7 +206,6 @@ const Parser = struct {
     pos: usize = 0,
     flags: Flags = .{},
     depth: u32 = 0,
-    has_lazy: bool = false,
 
     fn peek(self: *const Parser) ?u8 {
         return if (self.pos < self.pattern.len) self.pattern[self.pos] else null;
@@ -259,7 +276,8 @@ const Parser = struct {
 
             if (counts) |repeat| {
                 if (items.items.len == 0 or after_repeat) return error.InvalidPattern;
-                if (self.eat("?") != self.flags.ungreedy) self.has_lazy = true;
+                // A lazy quantifier.
+                _ = self.eat("?");
                 const last = &items.items[items.items.len - 1];
                 last.* = try self.repeatNode(last.*, repeat);
                 after_repeat = true;
@@ -405,7 +423,8 @@ const Parser = struct {
                 'i' => self.flags.fold = on,
                 'm' => self.flags.multiline = on,
                 's' => self.flags.dot_all = on,
-                'U' => self.flags.ungreedy = on,
+                // Ungreedy quantifiers find the same texts.
+                'U' => {},
                 '-' => {
                     if (!on) return error.InvalidPattern;
                     on = false;
@@ -458,7 +477,7 @@ const Parser = struct {
     fn literal(self: *Parser, rune: u21) Error!*const Node {
         if (self.flags.fold) {
             const range = Range{ .lo = rune, .hi = rune };
-            if (reachesUnknownFold(range)) return error.InvalidPattern;
+            if (reachesUnknownFold(rune, rune)) return error.InvalidPattern;
             if (rune == 0x17f or rune == 0x212a or (rune < 0x80 and std.ascii.isAlphabetic(@intCast(rune)))) {
                 var set: std.ArrayList(Range) = .empty;
                 try set.append(self.arena, range);
@@ -492,7 +511,7 @@ const Parser = struct {
                 if (hi < lo) return error.InvalidPattern;
             }
             const range = Range{ .lo = lo, .hi = hi };
-            if (self.flags.fold and reachesUnknownFold(range)) return error.InvalidPattern;
+            if (self.flags.fold and reachesUnknownFold(lo, hi)) return error.InvalidPattern;
             try set.append(self.arena, range);
         }
         return self.classNode(&set, negated);
@@ -658,124 +677,62 @@ fn emit(insts: *std.ArrayList(Inst), node: *const Node) void {
 // Simulation
 // ---------------------------------------------------------------------------
 
-/// A match span in byte offsets.
-pub const Match = struct {
-    start: usize,
-    end: usize,
-};
-
-const Thread = struct {
-    /// An instruction that consumes a character.
-    pc: u32,
-    /// Where the match of this thread starts.
-    start: usize,
-};
-
 fn decode(text: []const u8, pos: usize) struct { u21, usize } {
     const len = std.unicode.utf8ByteSequenceLength(text[pos]) catch unreachable;
     return .{ std.unicode.utf8Decode(text[pos..][0..len]) catch unreachable, len };
 }
 
-/// The state of the searches of one program in one text.
-pub const Searcher = struct {
+/// The state of one search.
+const Search = struct {
     program: *const Program,
     text: []const u8,
     /// `seen[pc] == generation` when a thread reached `pc` at this position.
     seen: []usize,
-    generation: usize = 0,
+    generation: usize = 1,
     /// Instructions still to visit in `addThread`.
     stack: []u32,
-    /// Two lists of one thread per instruction: the threads at this position
-    /// and at the next one, each with the earliest start first.
-    threads: []Thread,
-    best: ?Match = null,
-    /// Carries the meter that the steps of a search are charged to.
-    allocator: std.mem.Allocator,
+    matched: bool = false,
     /// Steps that are not charged yet.
     steps: u32 = 0,
 
-    /// `text` must be valid UTF-8, or the result is `InvalidPattern`.
-    pub fn init(allocator: std.mem.Allocator, program: *const Program, text: []const u8) Error!Searcher {
-        if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidPattern;
-        const n = program.insts.len;
-        const seen = try allocator.alloc(usize, n);
-        errdefer allocator.free(seen);
-        @memset(seen, 0);
-        // Each visited instruction pushes at most two.
-        const stack = try allocator.alloc(u32, 2 * n + 1);
-        errdefer allocator.free(stack);
-        const threads = try allocator.alloc(Thread, 2 * n);
-        return .{
-            .program = program,
-            .text = text,
-            .seen = seen,
-            .stack = stack,
-            .threads = threads,
-            .allocator = allocator,
-        };
-    }
-
-    pub fn deinit(self: *Searcher, allocator: std.mem.Allocator) void {
-        allocator.free(self.seen);
-        allocator.free(self.stack);
-        allocator.free(self.threads);
-    }
-
-    /// Whether there is a match anywhere in the text.
-    pub fn exists(self: *Searcher) Error!bool {
-        return try self.search(0, .first) != null;
-    }
-
-    /// The longest match at the leftmost start at or after `from`.
-    pub fn find(self: *Searcher, from: usize) Error!?Match {
-        return self.search(from, .longest);
-    }
-
-    /// A refused charge reads as a refused allocation: the meter keeps the
-    /// error that says which limit it was.
-    fn search(self: *Searcher, from: usize, mode: enum { first, longest }) Error!?Match {
-        self.best = null;
-        self.generation += 1;
+    /// A refused charge reads as a refused allocation: the meter behind
+    /// `allocator` keeps the error that says which limit it was.
+    fn run(self: *Search, allocator: std.mem.Allocator, threads: []u32) Error!bool {
         const n = self.program.insts.len;
-        var current = self.threads[0..n];
-        var next = self.threads[n..];
+        var current = threads[0..n];
+        var next = threads[n..];
         var count: usize = 0;
-        var pos = from;
+        var pos: usize = 0;
         while (true) {
-            // A match may start here until one is found. It comes last, so
-            // that an earlier start keeps each instruction it reached.
-            if (self.best == null) self.addThread(current, &count, 0, pos, pos);
+            // A match may start at every position.
+            self.addThread(current, &count, 0, pos);
             // One position takes at most one step per instruction.
-            limits.charge(self.allocator, self.steps) catch return error.OutOfMemory;
+            limits.charge(allocator, self.steps) catch return error.OutOfMemory;
             self.steps = 0;
-            if (mode == .first and self.best != null) break;
-            if (pos == self.text.len or (count == 0 and self.best != null)) break;
+            if (self.matched or pos == self.text.len) return self.matched;
 
             const rune, const len = decode(self.text, pos);
             self.generation += 1;
             var next_count: usize = 0;
-            for (current[0..count]) |thread| {
-                // Threads after this one start later than the best match.
-                if (self.best) |best| if (thread.start > best.start) break;
-                const consumes = switch (self.program.insts[thread.pc]) {
+            for (current[0..count]) |pc| {
+                const consumes = switch (self.program.insts[pc]) {
                     .char => |c| c == rune,
                     .class => |class| self.program.classContains(class, rune),
                     .any => true,
                     .any_but_newline => rune != '\n',
                     .assert, .split, .jmp, .match => unreachable,
                 };
-                if (consumes) self.addThread(next, &next_count, thread.pc + 1, thread.start, pos + len);
+                if (consumes) self.addThread(next, &next_count, pc + 1, pos + len);
             }
-            std.mem.swap([]Thread, &current, &next);
+            std.mem.swap([]u32, &current, &next);
             count = next_count;
             pos += len;
         }
-        return self.best;
     }
 
     /// Follows the instructions from `first_pc` that consume nothing, adds the
     /// consuming ones to `list` and records a match.
-    fn addThread(self: *Searcher, list: []Thread, count: *usize, first_pc: u32, start: usize, pos: usize) void {
+    fn addThread(self: *Search, list: []u32, count: *usize, first_pc: u32, pos: usize) void {
         self.stack[0] = first_pc;
         var depth: usize = 1;
         while (depth != 0) {
@@ -799,22 +756,16 @@ pub const Searcher = struct {
                     self.stack[depth] = pc + 1;
                     depth += 1;
                 },
-                .match => {
-                    const better = if (self.best) |best|
-                        start < best.start or (start == best.start and pos > best.end)
-                    else
-                        true;
-                    if (better) self.best = .{ .start = start, .end = pos };
-                },
+                .match => self.matched = true,
                 .char, .class, .any, .any_but_newline => {
-                    list[count.*] = .{ .pc = pc, .start = start };
+                    list[count.*] = pc;
                     count.* += 1;
                 },
             }
         }
     }
 
-    fn holds(self: *const Searcher, assertion: Assertion, pos: usize) bool {
+    fn holds(self: *const Search, assertion: Assertion, pos: usize) bool {
         const text = self.text;
         return switch (assertion) {
             .text_start => pos == 0,
@@ -826,12 +777,12 @@ pub const Searcher = struct {
         };
     }
 
-    fn isWordBoundary(self: *const Searcher, pos: usize) bool {
+    fn isWordBoundary(self: *const Search, pos: usize) bool {
         return self.isWordAt(pos) != (pos != 0 and self.isWordAt(pos - 1));
     }
 
     /// Word characters are ASCII, so one byte decides.
-    fn isWordAt(self: *const Searcher, pos: usize) bool {
+    fn isWordAt(self: *const Search, pos: usize) bool {
         if (pos >= self.text.len) return false;
         return std.ascii.isAlphanumeric(self.text[pos]) or self.text[pos] == '_';
     }

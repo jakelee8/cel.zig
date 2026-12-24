@@ -389,7 +389,7 @@ test "a collector keeps the first of each cause, in order" {
 
 test "eval-limits-ignore-work-size: the sort of causes charges the bytes it compares" {
     const allocator = std.testing.allocator;
-    var meter = limits.Meter.init(allocator, 1 << 30, null).?;
+    var meter = limits.Meter.init(allocator, .{ .budget = 1 << 30 }).?;
     const metered = meter.allocator();
     var collector: UnknownCollector = .{};
     defer collector.deinit(metered);

@@ -35,7 +35,10 @@ pub fn installStandardLibrary(environment: *cel_env.Env) !void {
     _ = try environment.addDynamicFunction("startsWith", true, matchStringBinaryReceiver, evalStartsWith);
     _ = try environment.addDynamicFunction("endsWith", true, matchStringBinaryReceiver, evalEndsWith);
     _ = try environment.addDynamicFunction("contains", true, matchStringBinaryReceiver, evalContains);
-    _ = try environment.addDynamicFunctionEx("matches", true, matchStringBinaryReceiver, evalMatches, cel_regex.matches_precompile);
+    // The small engine. `cel.re2` comes before it.
+    for ([_]bool{ true, false }) |receiver_style| {
+        _ = try environment.addFallbackFunction("matches", receiver_style, matchStringBinaryReceiver, evalMatches, cel_regex.matches_precompile, .default);
+    }
 
     _ = try environment.addDynamicFunction("base64.encode", false, matchBase64Encode, evalBase64Encode);
     _ = try environment.addDynamicFunction("base64.decode", false, matchBase64Decode, evalBase64Decode);
@@ -116,7 +119,7 @@ fn matchSize(environment: *const cel_env.Env, params: []const types.TypeRef) ?ty
     };
 }
 
-fn matchStringBinaryReceiver(environment: *const cel_env.Env, params: []const types.TypeRef) ?types.TypeRef {
+pub fn matchStringBinaryReceiver(environment: *const cel_env.Env, params: []const types.TypeRef) ?types.TypeRef {
     if (params.len != 2) return null;
     const t = environment.types.builtins;
     if (!isTypeOrDyn(environment, params[0], t.string_type)) return null;

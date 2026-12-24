@@ -20,7 +20,7 @@ This implementation brings CEL to Zig with explicit allocator control, zero hidd
 - Explicit allocator control with zero hidden allocations
 - Immutable compiled programs safe for concurrent evaluation
 - Reusable `EvalScratch` for allocation-free steady-state evaluation
-- Cost budget and deadline enforcement
+- Cost budget, deadline and cancellation
 - Partial evaluation with residualization and expression unparsing
 - Constant folding optimizer
 - Exhaustive evaluation mode with decorator hooks
@@ -37,7 +37,8 @@ Beyond the CEL standard library:
 | **math** | abs, ceil, floor, round, sign, sqrt, trunc, greatest, least, isNaN, isInf, isFinite, bitAnd/Or/Xor/Not, bitShiftLeft/Right |
 | **lists** | sort, sortBy, flatten, slice, distinct, reverse, range, zip, first, last, sum, min, max, indexOf, lastIndexOf, isSorted |
 | **sets** | contains, equivalent, intersects |
-| **regex** | find, findAll, replace, replaceN, extract |
+| **regex** | find, findAll, `regex.replace`, `regex.replaceN`, `regex.extract`, `regex.extractAll`; includes **re2** |
+| **re2** | [RE2 syntax for `matches`](#regular-expressions) |
 | **json** | marshal, unmarshal |
 | **maps** | merge |
 | **format** | named and positional format strings |
@@ -120,6 +121,11 @@ var result = try program.evaluate(allocator, &activation, .{
     .budget = 1000,
     .deadline_ns = 5_000_000_000,
 });
+
+// The units that an evaluation spent, and a flag that another thread sets
+var cost: u64 = 0;
+var cancel: std.atomic.Value(bool) = .init(false);
+var result = try program.evaluate(allocator, &activation, .{ .cost = &cost, .cancel = &cancel });
 ```
 
 ### Scratch Evaluation
@@ -197,9 +203,13 @@ const TypeRef = cel.types.TypeRef;
 
 ## Limits
 
-### Budget and deadline
+### Budget, deadline, cost and cancel
 
 `EvalOptions.budget` is a number of units, and `deadline_ns` a time from the start of the evaluation. `compileOptimized` folds constants under a budget of its own, and leaves what does not fit in it as it is.
+
+`EvalOptions.cost` receives the units that the evaluation spent, rounded up, also when it ends in an error. It needs no budget.
+
+When another thread stores true in the flag of `EvalOptions.cancel`, the evaluation ends with `error.Cancelled`. It reads the flag at least once for each 64 units that it spends, so one linear function over its arguments can pass the flag.
 
 | Work | Units |
 |------|------:|
@@ -210,13 +220,13 @@ const TypeRef = cel.types.TypeRef;
 
 So a budget of 1000 also allows about 1 MiB of allocation. `estimateCost` counts nodes only: the size of the data is not in the estimate.
 
-Out of memory, budget and deadline errors are returned even where `||`, `&&` or a macro would absorb an error.
+Out of memory, budget, deadline and cancel errors are returned even where `||`, `&&` or a macro would absorb an error.
 
 Every registered function, of a host too, gets an allocator that charges the limits and is valid only during the call. A function that keeps an allocator in state of its own must use one that it was given at setup. Work that grows faster than the size of the arguments is charged with `cel.eval.limits.charge(allocator, steps)`, on the allocator that the function got: an allocator that wraps it hides the meter.
 
 A deadline can be passed by one linear function over its arguments. With only a deadline, memory is bounded by time alone: pass a limited allocator for a hard cap. Two things are not charged by their size: a host value whose `clone` copies only a handle, and a value that a `before_eval` hook returns. A host value that `evaluateTracked` keeps counts as its handle.
 
-A `wasm32-freestanding` build has no clock and enforces the budget only.
+A `wasm32-freestanding` build has no clock and no deadline. The budget, the cost and the cancel flag work there.
 
 ### Sizes
 
@@ -229,13 +239,69 @@ A `wasm32-freestanding` build has no clock and enforces the budget only.
 | `json.marshal` and `json.unmarshal` | 250 levels | error |
 | Protobuf decoding | 100 levels | error |
 | Precision in `format` | 1000 | error |
-| Regular expression | groups nest to 250, a repeat count to 1000, 10,000 instructions | `TypeMismatch` |
+| Regular expression, small engine | groups nest to 250, a repeat count to 1000, 10,000 instructions | `TypeMismatch` |
+| Regular expression, `cel.re2` | a syntax tree 250 high, repeat counts whose product is 1000, 10,000 instructions, 200,000 class ranges | `TypeMismatch` |
 
 ### Regular expressions
 
-Regular expressions use RE2 syntax: anchors, word boundaries, classes, Perl and POSIX classes, groups, counted repeats and the flags `i`, `m`, `s` and `U`. `matches` finds a match anywhere in the text. `find`, `findAll`, `extract` and `replace` return the longest match at the leftmost start, reject lazy quantifiers, and keep an empty match that directly follows a match.
+`matches(s, p)` and `s.matches(p)` find a match anywhere in the text. The standard library runs them on a small engine with a part of RE2 syntax. The `cel.re2` library runs them on [zoptia0regex](https://github.com/zoptia/zoptia0regex), a port of Go's `regexp` package, in the `Env` that installs it. `cel.regex` includes `cel.re2`, because its functions need captures.
 
-Differences from RE2: `\pL`-style classes and octal escapes are rejected; `a{` and `a{}` are invalid; `a{01}` is a count; under `(?i)` only ASCII folds (plus U+017F and U+212A), and most other non-ASCII characters are rejected.
+```zig
+try env.addLibrary(cel.re2);
+```
+
+A host function named `matches` is in front of both engines. A program keeps the engine that it was compiled with.
+
+| | Small engine (default) | `cel.re2` |
+|---|---|---|
+| Syntax | anchors, `\b`, classes, Perl and POSIX classes, groups, counted repeats, flags `i m s U` | RE2, as Go accepts it up to the limits below |
+| `\pL`, `\p{Greek}`, octal escapes | invalid | accepted |
+| `a{`, `a{,3}`, `a{x}` | invalid | literal text |
+| `(?i)` | ASCII, U+017F and U+212A; most other non-ASCII characters are invalid | all of Unicode |
+| Text that is not valid UTF-8 | `TypeMismatch` | each bad byte reads as U+FFFD |
+| `find`, `findAll`, `regex.*` | not available | available |
+
+`cel.re2` has three limits of its own. A pattern is invalid when its syntax tree is higher than 250 (Go allows 1000), when its program needs more than 10,000 instructions, or when its classes append more than 200,000 ranges. In the tree, a capture group, a repeat, a concatenation and an alternation are one level each. The height limit bounds the stack: the deepest pattern compiles and matches within 1 MiB, also in a Debug build.
+
+The small engine takes two things otherwise than RE2:
+
+- It accepts a repeat of a repeated group whose counts multiply to more than 1000, such as `(?:a{40}){30}`, up to the 10,000 instructions.
+- It reads `a{01}` as a count, where RE2 reads literal text.
+
+`find`, `findAll` and the `regex` functions return leftmost-first matches, as RE2 does, and leave out an empty match that directly follows a match. `find` returns `""` when nothing matches.
+
+The `regex` functions follow [cel-go](https://github.com/google/cel-go/tree/master/ext#regex):
+
+- `regex.replace(target, pattern, replacement)` replaces every match. A fourth argument replaces at most that many, and all when it is negative. `regex.replaceN` is a second name for this form.
+- In a replacement, `\0` to `\9` insert a group and `\\` a backslash. Another backslash, or a group that the pattern does not have, is an error when something matches.
+- `regex.extract` returns an optional of the capture group, or of the match when there is no group. It is none when nothing matches or the group is empty. More than one group is an error.
+- `regex.extractAll` returns the groups or matches, without empty groups. More than one group is an error.
+
+The Unicode tables of `cel.re2` follow Unicode 17. A Go release with older tables differs on the characters that changed since.
+
+Code that used `cel.regex` before these engines has to expect these changes: `matches` runs on `cel.re2`; `regex.replace` changes every match and reads backslashes; `regex.replaceN` with a negative count replaces all matches in place of an error; `regex.extract` returns an optional; `find` can return a shorter match, as for `a|ab`; an empty match directly after a match is not found; invalid UTF-8 in a text is no error.
+
+#### Size and Unicode tables
+
+A program without `cel.regex` and `cel.re2` holds nothing of the second engine. These are the sizes of a program that matches one pattern that it gets at run time, built with `zig build regex-sizes -Dtarget=TARGET` (`ReleaseSmall`, stripped):
+
+| Build | x86_64-linux | wasm32-freestanding |
+|-------|-------------:|--------------------:|
+| Small engine | 373,016 B | 308,855 B |
+| With `cel.re2` | 571,400 B | 497,623 B |
+| With `cel.re2`, without Unicode tables | 453,400 B | 386,841 B |
+
+To leave out the tables, declare this in the root file of the program:
+
+```zig
+pub const cel_options: cel.Options = .{ .regex_unicode = false };
+```
+
+`(?i)` then folds the ASCII letters, with `k` and `s` also U+212A and U+017F. A pattern with another non-ASCII letter under `(?i)`, a class that reaches one, or `\p` and `\P` is invalid, so that a deny rule does not silently fail to match.
+
+#### Foreign code
+
+`src/library/re2/` is zoptia0regex, under the Apache license 2.0, with its `LICENSE` and `NOTICE`. It derives from Go's `regexp`, under a BSD license, and holds Unicode data. [CHANGES.md](src/library/re2/CHANGES.md) lists each change.
 
 ### Addresses
 
@@ -288,6 +354,7 @@ zig build test         # run all tests including fuzz and perf regression
 zig build test-conformance  # run upstream CEL conformance suite (requires git, Go and protoc)
 zig build test-conformance -Dsuite=parse  # one suite
 zig build perf         # run benchmarks
+zig build regex-sizes  # build a program with each regex engine
 ```
 
 ### Examples

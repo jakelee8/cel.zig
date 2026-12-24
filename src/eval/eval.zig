@@ -37,8 +37,23 @@ pub const TrackedResult = scratch_mod.TrackedResult;
 pub const EvalOptions = struct {
     budget: ?u64 = null,
     deadline_ns: ?u64 = null,
+    /// Receives the units that the evaluation spent, rounded up, when it ends,
+    /// also in an error. It needs no budget.
+    cost: ?*u64 = null,
+    /// Another thread stores true, and the evaluation ends with
+    /// `error.Cancelled`.
+    cancel: ?*const std.atomic.Value(bool) = null,
     exhaustive: bool = false,
     decorators: []const Decorator = &.{},
+
+    fn meter(self: EvalOptions, child: std.mem.Allocator) ?limits.Meter {
+        return limits.Meter.init(child, .{
+            .budget = self.budget,
+            .deadline_ns = self.deadline_ns,
+            .cost = self.cost,
+            .cancel = self.cancel,
+        });
+    }
 };
 
 pub fn eval(
@@ -134,7 +149,7 @@ inline fn evalInScratch(
     result_allocator: ?std.mem.Allocator,
 ) env.EvalError!value.Value {
     scratch.prepareBindings(true);
-    var meter = limits.Meter.init(scratch.transientAllocator(), options.budget, options.deadline_ns);
+    var meter = options.meter(scratch.transientAllocator());
     var evaluator: Evaluator = .create(scratch.transientAllocator(), program, activation, options);
     evaluator.useScratch(scratch);
     defer scratch.scope = evaluator.scope;
@@ -276,7 +291,7 @@ const Evaluator = struct {
     /// are built through its meter, so the result is then a copy that the
     /// evaluator's own allocator made, which outlives the meter.
     inline fn runWithOptions(self: *Evaluator, options: EvalOptions) env.EvalError!value.Value {
-        var meter = limits.Meter.init(self.allocator, options.budget, options.deadline_ns);
+        var meter = options.meter(self.allocator);
         const result_allocator = if (meter != null) self.allocator else null;
         return self.run(if (meter) |*m| m else null, result_allocator);
     }
@@ -290,6 +305,7 @@ const Evaluator = struct {
             self.meter = m;
             self.allocator = m.allocator();
         }
+        defer if (meter) |m| m.report();
         defer self.deinit();
         var out = self.evalNode(self.program.ast.root.?) catch |err| {
             if (meter) |m| if (m.err) |limit| return limit;
@@ -4171,8 +4187,10 @@ const library_calls = [_][]const u8{
     // maps
     "{'a': ['x'], 'b': ['y']}.merge({'a': ['z'], 'c': ['w']})",
     // regex
+    "['abab'.matches('a(b)'), matches('abab', 'ab'), 'abab'.matches('(?i)' + 'AB'), matches('abab', '^' + 'a')]",
     "['abab'.find('ab'), 'abab'.findAll('ab'), 'abab'.findAll('ab', 1), regex.extract('abab', 'ab')]",
     "[regex.extractAll('abab', 'ab'), regex.replace('abab', 'ab', 'c'), regex.replaceN('abab', 'ab', 'c', 1)]",
+    "[regex.extractAll('abab', 'a(b)'), [regex.extract('abab', 'a(b)').value()], [regex.replace('abab', 'a(b)', 'x\\\\1\\\\\\\\', 2)]]",
     // json, hash, jsonpatch
     "[json.unmarshal('{\"a\": [1, \"b\", null]}'), json.marshal({'a': [1, b'x', duration('1s'), timestamp(1)]})]",
     "[hash.fnv64a('a'), hash.sha256('a'), hash.md5('a')]",
@@ -4262,6 +4280,8 @@ test "every allocation failure in each library function is returned and leaves n
         missing = true;
     }
     for (environment.dynamic_functions.items, 0..) |function, i| {
+        // `cel.re2` comes before these, and cel_regex.zig calls them.
+        if (function.rank == .default) continue;
         if (called.contains(.{ true, @intCast(i) })) continue;
         std.debug.print("no call of {s}\n", .{function.name});
         missing = true;
@@ -4504,6 +4524,91 @@ test "eval-limits-ignore-work-size: every entry point has the limits" {
     var partly = try residual.partialEvaluateWithOptions(allocator, &program, &activation, enough);
     defer partly.deinit();
     try std.testing.expectEqualStrings("1000", partly.residual);
+}
+
+test "every entry point reports its cost and ends when it is cancelled" {
+    const allocator = std.testing.allocator;
+    var environment = try libraryEnvironment();
+    defer environment.deinit();
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+    var program = try checker.compile(allocator, &environment, "lists.range(1000).map(i, i).size()");
+    defer program.deinit();
+    var scratch = EvalScratch.init(allocator);
+    defer scratch.deinit();
+    const residual = @import("residual.zig");
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var cost: u64 = 0;
+    const counted: EvalOptions = .{ .cost = &cost, .cancel = &cancel };
+
+    try std.testing.expectEqual(1000, (try evalWithOptions(allocator, &program, &activation, counted)).int);
+    const units = cost;
+    // At least one unit for each node that the macro evaluates.
+    try std.testing.expect(units > 1000);
+    // The same units pass as the budget, and one less does not.
+    _ = try evalWithBudget(allocator, &program, &activation, units);
+    cost = 0;
+    try std.testing.expectError(error.CostBudgetExceeded, evalWithOptions(allocator, &program, &activation, .{ .budget = units / 2, .cost = &cost }));
+    try std.testing.expect(cost > units / 2 and cost <= units);
+
+    for ([_]bool{ false, true }) |cancelled| {
+        cancel.store(cancelled, .monotonic);
+        inline for (0..6) |entry| {
+            cost = 0;
+            const outcome: env.EvalError!void = switch (entry) {
+                0 => if (evalWithOptions(allocator, &program, &activation, counted)) |_| {} else |err| err,
+                1 => if (evalWithScratchOptions(&scratch, &program, &activation, counted)) |_| {} else |err| err,
+                2 => if (evalBorrowedWithScratchOptions(&scratch, &program, &activation, counted)) |_| {} else |err| err,
+                3 => if (evalTrackedWithOptions(allocator, &program, &activation, counted)) |result| {
+                    var tracked = result;
+                    tracked.deinit();
+                } else |err| err,
+                4 => if (evalTrackedWithScratchOptions(&scratch, &program, &activation, counted)) |result| {
+                    var tracked = result;
+                    tracked.deinit();
+                } else |err| err,
+                else => if (residual.partialEvaluateWithOptions(allocator, &program, &activation, counted)) |result| {
+                    var partly = result;
+                    partly.deinit();
+                } else |err| err,
+            };
+            if (cancelled) {
+                try std.testing.expectError(error.Cancelled, outcome);
+                // The first node already sees the flag.
+                try std.testing.expectEqual(1, cost);
+            } else {
+                try outcome;
+                try std.testing.expect(cost >= units);
+            }
+        }
+    }
+}
+
+test "a flag that is set during an evaluation ends it, and nothing absorbs that" {
+    const Host = struct {
+        var cancel: std.atomic.Value(bool) = .init(false);
+        fn stop(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            cancel.store(true, .monotonic);
+            return .{ .bool = false };
+        }
+    };
+    const allocator = std.testing.allocator;
+    var environment = try libraryEnvironment();
+    defer environment.deinit();
+    _ = try environment.addFunction("stop", false, &.{}, environment.types.builtins.bool_type, Host.stop);
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+
+    for ([_][]const u8{
+        "stop() || lists.range(1000).all(i, i >= 0) || true",
+        "[1].all(i, stop() || lists.range(1000).size() > 0) || true",
+    }) |source| {
+        Host.cancel.store(false, .monotonic);
+        var program = try checker.compile(allocator, &environment, source);
+        defer program.deinit();
+        try std.testing.expectError(error.Cancelled, evalWithOptions(allocator, &program, &activation, .{ .cancel = &Host.cancel }));
+    }
 }
 
 test "eval-limits-ignore-work-size: a captured value is charged at each node" {
