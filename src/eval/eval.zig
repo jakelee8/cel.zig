@@ -1537,7 +1537,9 @@ const Evaluator = struct {
         if (try self.program.env.lookupConstScoped(self.allocator, name, absolute)) |constant| {
             return try self.cloneValue(constant.value);
         }
-        if (types.isBuiltinTypeDenotation(name)) return try value.typeNameValue(self.allocator, name);
+        if (types.isBuiltinTypeDenotation(name) and self.program.env.standsForItself(name, absolute)) {
+            return try value.typeNameValue(self.allocator, name);
+        }
         const message = try self.program.env.lookupMessageScoped(self.allocator, name, absolute) orelse return null;
         return try value.typeNameValue(self.allocator, message.name);
     }
@@ -1566,24 +1568,12 @@ const Evaluator = struct {
     }
 
     fn lookupActivationScoped(self: *Evaluator, name: []const u8, absolute: bool) env.EvalError!?value.Value {
-        if (!absolute and self.program.env.container != null and self.program.env.container.?.len != 0) {
-            var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-            defer candidate_storage.deinit(self.allocator);
-            var small_buffer: [256]u8 = undefined;
-            var prefix_len = self.program.env.container.?.len;
-            while (true) {
-                const candidate = try buildScopedName(
-                    self.allocator,
-                    &candidate_storage,
-                    small_buffer[0..],
-                    self.program.env.container.?[0..prefix_len],
-                    name,
-                );
-                if (self.activation.get(candidate)) |resolved| return resolved;
-                prefix_len = std.mem.lastIndexOfScalar(u8, self.program.env.container.?[0..prefix_len], '.') orelse break;
-            }
+        var names = self.program.env.candidates(name, absolute);
+        defer names.deinit(self.allocator);
+        while (try names.next(self.allocator)) |candidate| {
+            if (self.activation.get(candidate)) |resolved| return resolved;
         }
-        return self.activation.get(name);
+        return null;
     }
 
     /// The attribute of a root name, before any qualifier.
@@ -1598,17 +1588,20 @@ const Evaluator = struct {
     }
 
     /// The unknown that the patterns make of the first `len` qualifiers of
-    /// `attribute`, if any. The variable of a pattern is the root name, in the
-    /// container or one of its parents, and the fields of leading selects.
+    /// `attribute`, if any. The variable of a pattern is the root name, under
+    /// one of its prefixes, and the fields of leading selects.
     fn matchUnknown(self: *Evaluator, attribute: *const CapturedAttribute, len: usize) env.EvalError!?value.Value {
         var unknowns: partial.UnknownSet = .{};
         errdefer unknowns.deinit(self.allocator);
-        const container: []const u8 = if (attribute.absolute) "" else self.program.env.container orelse "";
-        var matched = try self.collectUnknownMatches(&unknowns, attribute, len, "");
-        var prefix_len = container.len;
-        while (prefix_len != 0) {
-            if (try self.collectUnknownMatches(&unknowns, attribute, len, container[0..prefix_len])) matched = true;
-            prefix_len = std.mem.lastIndexOfScalar(u8, container[0..prefix_len], '.') orelse 0;
+        var matched = false;
+        // The set keeps the order of the causes: those of the name as it is
+        // written come first.
+        for ([_]bool{ true, false }) |as_written| {
+            var prefixes = self.program.env.prefixes(attribute.root_name, attribute.absolute);
+            while (prefixes.next()) |prefix| {
+                if ((prefix.len == 0) != as_written) continue;
+                if (try self.collectUnknownMatches(&unknowns, attribute, len, prefix)) matched = true;
+            }
         }
         // Without a match the set holds nothing.
         return if (matched) value.unknownFromSet(unknowns) else null;
@@ -1829,28 +1822,6 @@ fn finishUnknown(allocator: std.mem.Allocator, unknowns: *?partial.UnknownCollec
 fn takeValue(slot: *?value.Value) ?value.Value {
     defer slot.* = null;
     return slot.*;
-}
-
-fn buildScopedName(
-    allocator: std.mem.Allocator,
-    dynamic: *std.ArrayListUnmanaged(u8),
-    fixed: []u8,
-    prefix: []const u8,
-    name: []const u8,
-) std.mem.Allocator.Error![]const u8 {
-    const needed = prefix.len + 1 + name.len;
-    if (needed <= fixed.len) {
-        @memcpy(fixed[0..prefix.len], prefix);
-        fixed[prefix.len] = '.';
-        @memcpy(fixed[prefix.len + 1 .. needed], name);
-        return fixed[0..needed];
-    }
-
-    try dynamic.resize(allocator, needed);
-    @memcpy(dynamic.items[0..prefix.len], prefix);
-    dynamic.items[prefix.len] = '.';
-    @memcpy(dynamic.items[prefix.len + 1 .. needed], name);
-    return dynamic.items[0..needed];
 }
 
 fn joinedNameRefLen(tree: *const ast.Ast, name_ref: ast.NameRef) usize {

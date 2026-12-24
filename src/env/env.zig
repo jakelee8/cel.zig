@@ -130,6 +130,53 @@ pub const EnvOption = union(enum) {
         fields: []const types.ObjectField,
     },
     custom_types: *types.TypeProvider,
+    /// A qualified name whose last segment then stands for it.
+    abbreviation: []const u8,
+};
+
+/// The prefixes to try for a name, most qualified first. The empty one stands
+/// for the name as it is written.
+pub const Prefixes = struct {
+    at: ?[]const u8,
+    /// Whether the parents of `at` follow it, down to the empty prefix.
+    parents: bool = false,
+
+    pub fn next(self: *Prefixes) ?[]const u8 {
+        const prefix = self.at orelse return null;
+        self.at = if (self.parents and prefix.len != 0)
+            prefix[0 .. std.mem.lastIndexOfScalar(u8, prefix, '.') orelse 0]
+        else
+            null;
+        return prefix;
+    }
+};
+
+/// The full names to look up for a name: each prefix joined with it.
+pub const Candidates = struct {
+    prefixes: Prefixes,
+    name: []const u8,
+    short: [256]u8 = undefined,
+    long: std.ArrayListUnmanaged(u8) = .empty,
+
+    pub fn deinit(self: *Candidates, allocator: std.mem.Allocator) void {
+        self.long.deinit(allocator);
+    }
+
+    /// The next full name, which is valid until the next call. Only a name
+    /// above 256 bytes uses `allocator`.
+    pub fn next(self: *Candidates, allocator: std.mem.Allocator) std.mem.Allocator.Error!?[]const u8 {
+        const prefix = self.prefixes.next() orelse return null;
+        if (prefix.len == 0) return self.name;
+        const len = prefix.len + 1 + self.name.len;
+        const out = if (len <= self.short.len) self.short[0..len] else blk: {
+            try self.long.resize(allocator, len);
+            break :blk self.long.items;
+        };
+        @memcpy(out[0..prefix.len], prefix);
+        out[prefix.len] = '.';
+        @memcpy(out[prefix.len + 1 ..], self.name);
+        return out;
+    }
 };
 
 pub const Env = struct {
@@ -144,6 +191,8 @@ pub const Env = struct {
     overloads: std.ArrayListUnmanaged(Overload) = .empty,
     dynamic_functions: std.ArrayListUnmanaged(DynamicFunction) = .empty,
     libraries: std.StringHashMapUnmanaged(void) = .empty,
+    /// The qualified name of each abbreviation, under its last segment.
+    abbreviations: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     pub fn initDefault(allocator: std.mem.Allocator) !Env {
         return init(allocator, &.{});
@@ -188,6 +237,7 @@ pub const Env = struct {
                 .container => |scope| try environment.setContainer(scope),
                 .enum_mode => |mode| environment.setEnumMode(mode),
                 .custom_types => {},
+                .abbreviation => |qualified| try environment.addAbbreviation(qualified),
             }
         }
 
@@ -255,6 +305,9 @@ pub const Env = struct {
             self.allocator.free(entry.key_ptr.*);
         }
         self.libraries.deinit(self.allocator);
+        var abbreviations_it = self.abbreviations.valueIterator();
+        while (abbreviations_it.next()) |qualified| self.allocator.free(qualified.*);
+        self.abbreviations.deinit(self.allocator);
         if (self.owns_types) {
             self.types.deinit();
             self.allocator.destroy(self.types);
@@ -266,6 +319,9 @@ pub const Env = struct {
     }
 
     pub fn setContainer(self: *Env, scope: ?[]const u8) !void {
+        if (scope) |name| {
+            if (self.expansionOf(name) != null) return error.InvalidAbbreviation;
+        }
         if (self.container) |existing| {
             self.allocator.free(existing);
             self.container = null;
@@ -273,6 +329,71 @@ pub const Env = struct {
         if (scope) |name| {
             self.container = try self.allocator.dupe(u8, name);
         }
+    }
+
+    /// Makes the last segment of `qualified` stand for it: a relative name
+    /// that starts with that segment is looked up under the rest only.
+    pub fn addAbbreviation(self: *Env, qualified: []const u8) !void {
+        var segments = std.mem.splitScalar(u8, qualified, '.');
+        var count: usize = 0;
+        var short: []const u8 = "";
+        while (segments.next()) |segment| : (count += 1) {
+            if (segment.len == 0) return error.InvalidAbbreviation;
+            short = segment;
+        }
+        if (count < 2) return error.InvalidAbbreviation;
+        if (self.container) |scope| {
+            if (std.mem.eql(u8, firstSegment(scope), short)) return error.InvalidAbbreviation;
+        }
+        if (self.abbreviations.get(short)) |existing| {
+            if (std.mem.eql(u8, existing, qualified)) return;
+            return error.AbbreviationExists;
+        }
+        const owned = try self.allocator.dupe(u8, qualified);
+        errdefer self.allocator.free(owned);
+        try self.abbreviations.put(self.allocator, owned[owned.len - short.len ..], owned);
+    }
+
+    /// The prefix that an abbreviation gives `name`, if its first segment is
+    /// one. This environment's own come before its parent's.
+    fn expansionOf(self: *const Env, name: []const u8) ?[]const u8 {
+        var scope: ?*const Env = self;
+        while (scope) |current| : (scope = current.parent) {
+            if (current.abbreviations.count() == 0) continue;
+            const first = firstSegment(name);
+            if (current.abbreviations.get(first)) |qualified| return qualified[0 .. qualified.len - first.len - 1];
+        }
+        return null;
+    }
+
+    /// The prefixes that a lookup of `name` tries. A name with a leading dot
+    /// is absolute and stands for itself.
+    pub fn prefixes(self: *const Env, name: []const u8, absolute: bool) Prefixes {
+        if (absolute) return .{ .at = "" };
+        if (self.expansionOf(name)) |prefix| return .{ .at = prefix };
+        return .{ .at = self.container orelse "", .parents = true };
+    }
+
+    pub fn candidates(self: *const Env, name: []const u8, absolute: bool) Candidates {
+        return .{ .prefixes = self.prefixes(name, absolute), .name = name };
+    }
+
+    /// Whether a relative `name` stands for itself where nothing declares it:
+    /// an abbreviated one never does.
+    pub fn standsForItself(self: *const Env, name: []const u8, absolute: bool) bool {
+        return absolute or self.expansionOf(name) == null;
+    }
+
+    /// Whether a relative name can mean more than itself here.
+    pub fn qualifiesNames(self: *const Env) bool {
+        var scope: ?*const Env = self;
+        while (scope) |current| : (scope = current.parent) {
+            if (current.abbreviations.count() != 0) return true;
+            if (current.container) |name| {
+                if (name.len != 0) return true;
+            }
+        }
+        return false;
     }
 
     pub fn addHostType(self: *Env, name: []const u8) !types.TypeRef {
@@ -358,26 +479,12 @@ pub const Env = struct {
         name: []const u8,
         absolute: bool,
     ) !?types.TypeRef {
-        var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer candidate_storage.deinit(allocator);
-        var small_buffer: [256]u8 = undefined;
-
-        if (!absolute and self.container != null and self.container.?.len != 0) {
-            var prefix_len = self.container.?.len;
-            while (true) {
-                const candidate = try buildScopedName(
-                    allocator,
-                    &candidate_storage,
-                    small_buffer[0..],
-                    self.container.?[0..prefix_len],
-                    name,
-                );
-                if (self.lookupVar(candidate)) |resolved| return resolved;
-
-                prefix_len = std.mem.lastIndexOfScalar(u8, self.container.?[0..prefix_len], '.') orelse break;
-            }
+        var names = self.candidates(name, absolute);
+        defer names.deinit(allocator);
+        while (try names.next(allocator)) |candidate| {
+            if (self.lookupVar(candidate)) |resolved| return resolved;
         }
-        return self.lookupVar(name);
+        return null;
     }
 
     pub fn lookupConstScoped(
@@ -386,26 +493,12 @@ pub const Env = struct {
         name: []const u8,
         absolute: bool,
     ) !?Constant {
-        var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer candidate_storage.deinit(allocator);
-        var small_buffer: [256]u8 = undefined;
-
-        if (!absolute and self.container != null and self.container.?.len != 0) {
-            var prefix_len = self.container.?.len;
-            while (true) {
-                const candidate = try buildScopedName(
-                    allocator,
-                    &candidate_storage,
-                    small_buffer[0..],
-                    self.container.?[0..prefix_len],
-                    name,
-                );
-                if (self.lookupConst(candidate)) |resolved| return resolved;
-
-                prefix_len = std.mem.lastIndexOfScalar(u8, self.container.?[0..prefix_len], '.') orelse break;
-            }
+        var names = self.candidates(name, absolute);
+        defer names.deinit(allocator);
+        while (try names.next(allocator)) |candidate| {
+            if (self.lookupConst(candidate)) |resolved| return resolved;
         }
-        return self.lookupConst(name);
+        return null;
     }
 
     pub fn lookupEnumScoped(
@@ -414,26 +507,12 @@ pub const Env = struct {
         name: []const u8,
         absolute: bool,
     ) !?*const EnumDecl {
-        var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer candidate_storage.deinit(allocator);
-        var small_buffer: [256]u8 = undefined;
-
-        if (!absolute and self.container != null and self.container.?.len != 0) {
-            var prefix_len = self.container.?.len;
-            while (true) {
-                const candidate = try buildScopedName(
-                    allocator,
-                    &candidate_storage,
-                    small_buffer[0..],
-                    self.container.?[0..prefix_len],
-                    name,
-                );
-                if (self.lookupEnum(candidate)) |resolved| return resolved;
-
-                prefix_len = std.mem.lastIndexOfScalar(u8, self.container.?[0..prefix_len], '.') orelse break;
-            }
+        var names = self.candidates(name, absolute);
+        defer names.deinit(allocator);
+        while (try names.next(allocator)) |candidate| {
+            if (self.lookupEnum(candidate)) |resolved| return resolved;
         }
-        return self.lookupEnum(name);
+        return null;
     }
 
     pub fn addFunction(
@@ -618,26 +697,12 @@ pub const Env = struct {
         receiver_style: bool,
         params: []const types.TypeRef,
     ) !?ResolutionRef {
-        var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer candidate_storage.deinit(allocator);
-        var small_buffer: [256]u8 = undefined;
-
-        if (!absolute and self.container != null and self.container.?.len != 0) {
-            var prefix_len = self.container.?.len;
-            while (true) {
-                const candidate = try buildScopedName(
-                    allocator,
-                    &candidate_storage,
-                    small_buffer[0..],
-                    self.container.?[0..prefix_len],
-                    name,
-                );
-                if (self.findOverload(candidate, receiver_style, params)) |resolved| return resolved;
-
-                prefix_len = std.mem.lastIndexOfScalar(u8, self.container.?[0..prefix_len], '.') orelse break;
-            }
+        var names = self.candidates(name, absolute);
+        defer names.deinit(allocator);
+        while (try names.next(allocator)) |candidate| {
+            if (self.findOverload(candidate, receiver_style, params)) |resolved| return resolved;
         }
-        return self.findOverload(name, receiver_style, params);
+        return null;
     }
 
     pub fn findDynamicFunctionScoped(
@@ -648,28 +713,13 @@ pub const Env = struct {
         receiver_style: bool,
         params: []const types.TypeRef,
     ) !?DynamicResolution {
-        var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer candidate_storage.deinit(allocator);
-        var small_buffer: [256]u8 = undefined;
-
         // All prefixes of one rank come before the next rank.
         for (std.enums.values(Rank)) |rank| {
-            if (!absolute and self.container != null and self.container.?.len != 0) {
-                var prefix_len = self.container.?.len;
-                while (true) {
-                    const candidate = try buildScopedName(
-                        allocator,
-                        &candidate_storage,
-                        small_buffer[0..],
-                        self.container.?[0..prefix_len],
-                        name,
-                    );
-                    if (self.findDynamicFunctionIn(self, 0, rank, candidate, receiver_style, params)) |resolved| return resolved;
-
-                    prefix_len = std.mem.lastIndexOfScalar(u8, self.container.?[0..prefix_len], '.') orelse break;
-                }
+            var names = self.candidates(name, absolute);
+            defer names.deinit(allocator);
+            while (try names.next(allocator)) |candidate| {
+                if (self.findDynamicFunctionIn(self, 0, rank, candidate, receiver_style, params)) |resolved| return resolved;
             }
-            if (self.findDynamicFunctionIn(self, 0, rank, name, receiver_style, params)) |resolved| return resolved;
         }
         return null;
     }
@@ -732,26 +782,12 @@ pub const Env = struct {
         name: []const u8,
         absolute: bool,
     ) !?*const schema.MessageDecl {
-        var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer candidate_storage.deinit(allocator);
-        var small_buffer: [256]u8 = undefined;
-
-        if (!absolute and self.container != null and self.container.?.len != 0) {
-            var prefix_len = self.container.?.len;
-            while (true) {
-                const candidate = try buildScopedName(
-                    allocator,
-                    &candidate_storage,
-                    small_buffer[0..],
-                    self.container.?[0..prefix_len],
-                    name,
-                );
-                if (self.lookupMessage(candidate)) |resolved| return resolved;
-
-                prefix_len = std.mem.lastIndexOfScalar(u8, self.container.?[0..prefix_len], '.') orelse break;
-            }
+        var names = self.candidates(name, absolute);
+        defer names.deinit(allocator);
+        while (try names.next(allocator)) |candidate| {
+            if (self.lookupMessage(candidate)) |resolved| return resolved;
         }
-        return self.lookupMessage(name);
+        return null;
     }
 
     pub fn overloadAt(self: *const Env, ref: ResolutionRef) *const Overload {
@@ -802,26 +838,8 @@ pub fn binaryOperatorName(op: ast.BinaryOp) []const u8 {
     };
 }
 
-fn buildScopedName(
-    allocator: std.mem.Allocator,
-    dynamic: *std.ArrayListUnmanaged(u8),
-    fixed: []u8,
-    prefix: []const u8,
-    name: []const u8,
-) std.mem.Allocator.Error![]const u8 {
-    const needed = prefix.len + 1 + name.len;
-    if (needed <= fixed.len) {
-        @memcpy(fixed[0..prefix.len], prefix);
-        fixed[prefix.len] = '.';
-        @memcpy(fixed[prefix.len + 1 .. needed], name);
-        return fixed[0..needed];
-    }
-
-    try dynamic.resize(allocator, needed);
-    @memcpy(dynamic.items[0..prefix.len], prefix);
-    dynamic.items[prefix.len] = '.';
-    @memcpy(dynamic.items[prefix.len + 1 .. needed], name);
-    return dynamic.items[0..needed];
+fn firstSegment(name: []const u8) []const u8 {
+    return name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
 }
 
 fn registerWellKnownTypes(environment: *Env) !void {

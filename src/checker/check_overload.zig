@@ -2,7 +2,6 @@ const std = @import("std");
 const ast = @import("../parse/ast.zig");
 const env = @import("../env/env.zig");
 const InlineList = @import("../util/inline_list.zig").InlineList;
-const resolve = @import("resolve.zig");
 const types = @import("../env/types.zig");
 
 pub fn StaticResolution() type {
@@ -13,26 +12,12 @@ pub fn StaticResolution() type {
 }
 
 pub fn resolveStaticOverloadScoped(comptime ErrorType: type, self: anytype, name: []const u8, absolute: bool, receiver_style: bool, params: []const types.TypeRef) ErrorType!?StaticResolution() {
-    var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-    defer candidate_storage.deinit(self.allocator);
-    var small_buffer: [256]u8 = undefined;
-
-    if (!absolute and self.env.container != null and self.env.container.?.len != 0) {
-        var prefix_len = self.env.container.?.len;
-        while (true) {
-            const candidate = try resolve.buildScopedName(
-                self.allocator,
-                &candidate_storage,
-                small_buffer[0..],
-                self.env.container.?[0..prefix_len],
-                name,
-            );
-            if (try resolveStaticOverload(ErrorType, self, candidate, receiver_style, params)) |resolved| return resolved;
-
-            prefix_len = std.mem.lastIndexOfScalar(u8, self.env.container.?[0..prefix_len], '.') orelse break;
-        }
+    var names = self.env.candidates(name, absolute);
+    defer names.deinit(self.allocator);
+    while (try names.next(self.allocator)) |candidate| {
+        if (try resolveStaticOverload(ErrorType, self, candidate, receiver_style, params)) |resolved| return resolved;
     }
-    return resolveStaticOverload(ErrorType, self, name, receiver_style, params);
+    return null;
 }
 
 pub fn resolveStaticOverload(comptime ErrorType: type, self: anytype, name: []const u8, receiver_style: bool, params: []const types.TypeRef) ErrorType!?StaticResolution() {

@@ -105,6 +105,22 @@ var program = try env.compile(source);
 defer program.deinit();
 ```
 
+`cel.container("acme.v1")` makes a name be looked up under `acme.v1`, then under `acme`, then as it is written. A name with a leading dot is only the name as it is written. A child made with `env.extend` has the options of its parent and takes more through the methods of `Env`.
+
+### Abbreviations
+
+```zig
+var env = try cel.Env.init(allocator, &.{
+    cel.abbreviation("acme.types.User"),
+    cel.variable("acme.types.User", cel.IntType),
+});
+var program = try env.compile("User > 0"); // reads acme.types.User
+```
+
+A name whose first segment is an abbreviation is looked up with its qualifier only, without the container. A name that a macro binds comes first. A child sees the abbreviations of its parent, and its own come first. `error.InvalidAbbreviation` rejects a name without a dot, with an empty segment, or whose last segment is the first segment of the container, and `error.AbbreviationExists` a second meaning for one abbreviation.
+
+A name with a leading dot is not expanded, which differs from cel-go: here the dot means the root, and the text that the unparser and partial evaluation write depends on that.
+
 ### Evaluation
 
 ```zig

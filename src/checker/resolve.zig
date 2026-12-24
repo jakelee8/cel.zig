@@ -18,7 +18,7 @@ pub fn lookupQualifiedExpr(comptime ErrorType: type, self: anytype, index: ast.I
     if (try self.env.lookupConstScoped(self.allocator, name.text, name.absolute)) |constant| {
         return constant.ty;
     }
-    if (types.isBuiltinTypeDenotation(name.text)) {
+    if (types.isBuiltinTypeDenotation(name.text) and self.env.standsForItself(name.text, name.absolute)) {
         return self.env.types.builtins.type_type;
     }
     if (try self.env.lookupMessageScoped(self.allocator, name.text, name.absolute)) |_| {
@@ -104,28 +104,6 @@ pub fn qualifiedExprShadowedByLocal(self: anytype, index: ast.Index) bool {
     };
 }
 
-pub fn buildScopedName(
-    allocator: std.mem.Allocator,
-    dynamic: *std.ArrayListUnmanaged(u8),
-    fixed: []u8,
-    prefix: []const u8,
-    name: []const u8,
-) std.mem.Allocator.Error![]const u8 {
-    const needed = prefix.len + 1 + name.len;
-    if (needed <= fixed.len) {
-        @memcpy(fixed[0..prefix.len], prefix);
-        fixed[prefix.len] = '.';
-        @memcpy(fixed[prefix.len + 1 .. needed], name);
-        return fixed[0..needed];
-    }
-
-    try dynamic.resize(allocator, needed);
-    @memcpy(dynamic.items[0..prefix.len], prefix);
-    dynamic.items[prefix.len] = '.';
-    @memcpy(dynamic.items[prefix.len + 1 .. needed], name);
-    return dynamic.items[0..needed];
-}
-
 pub fn joinedNameRefLen(tree: *const ast.Ast, name_ref: ast.NameRef) usize {
     var total: usize = 0;
     for (0..name_ref.segments.len) |i| {
@@ -154,33 +132,6 @@ pub fn writeJoinedNameRef(tree: *const ast.Ast, name_ref: ast.NameRef, out: []u8
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-
-test "buildScopedName fits in fixed buffer" {
-    var dynamic: std.ArrayListUnmanaged(u8) = .empty;
-    defer dynamic.deinit(std.testing.allocator);
-    var fixed: [256]u8 = undefined;
-    const result = try buildScopedName(std.testing.allocator, &dynamic, fixed[0..], "com.example", "Foo");
-    try std.testing.expectEqualStrings("com.example.Foo", result);
-    // Should have used fixed buffer, so dynamic should still be empty
-    try std.testing.expectEqual(@as(usize, 0), dynamic.items.len);
-}
-
-test "buildScopedName spills to dynamic when fixed is too small" {
-    var dynamic: std.ArrayListUnmanaged(u8) = .empty;
-    defer dynamic.deinit(std.testing.allocator);
-    var fixed: [4]u8 = undefined;
-    const result = try buildScopedName(std.testing.allocator, &dynamic, fixed[0..], "com.example", "Foo");
-    try std.testing.expectEqualStrings("com.example.Foo", result);
-    try std.testing.expect(dynamic.items.len > 0);
-}
-
-test "buildScopedName concatenates prefix dot name" {
-    var dynamic: std.ArrayListUnmanaged(u8) = .empty;
-    defer dynamic.deinit(std.testing.allocator);
-    var fixed: [256]u8 = undefined;
-    const result = try buildScopedName(std.testing.allocator, &dynamic, fixed[0..], "a.b", "c");
-    try std.testing.expectEqualStrings("a.b.c", result);
-}
 
 test "joinedNameRefLen single segment" {
     var tree = ast.Ast.init(std.testing.allocator);

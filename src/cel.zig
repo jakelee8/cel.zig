@@ -78,6 +78,11 @@ pub fn container(scope: []const u8) EnvOption {
     return .{ .container = scope };
 }
 
+/// Makes the last segment of `qualified` stand for it.
+pub fn abbreviation(qualified: []const u8) EnvOption {
+    return .{ .abbreviation = qualified };
+}
+
 // ---------------------------------------------------------------------------
 // CEL type constants (mirrors cel-go's cel.StringType, cel.IntType, etc.)
 // ---------------------------------------------------------------------------
@@ -394,6 +399,8 @@ test {
     _ = eval;
     _ = library;
     _ = util;
+    _ = @import("options_test.zig");
+    _ = @import("prefix_order_test.zig");
 }
 
 test "Type resolves builtins correctly" {

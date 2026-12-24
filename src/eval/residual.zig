@@ -39,7 +39,7 @@ pub fn residualize(
         .tree = &program.ast,
         .override = overrideNode,
         .override_ctx = @ptrCast(&ctx),
-        .absolute_names = program.env.container != null and program.env.container.?.len != 0,
+        .absolute_names = program.env.qualifiesNames(),
     };
     errdefer writer.buffer.deinit(allocator);
     try writer.writeNode(program.ast.root.?, 0, .none);

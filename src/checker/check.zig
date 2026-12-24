@@ -589,7 +589,7 @@ const Checker = struct {
         if (try self.env.lookupConstScoped(self.allocator, name, name_ref.absolute)) |constant| {
             return constant.ty;
         }
-        if (types.isBuiltinTypeDenotation(name)) {
+        if (types.isBuiltinTypeDenotation(name) and self.env.standsForItself(name, name_ref.absolute)) {
             return self.env.types.builtins.type_type;
         }
         if (try self.env.lookupMessageScoped(self.allocator, name, name_ref.absolute)) |_| {
