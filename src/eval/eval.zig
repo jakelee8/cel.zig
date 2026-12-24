@@ -3489,7 +3489,7 @@ test "eval-limits-ignore-work-size: a budget counts the bytes that are allocated
     try std.testing.expectError(error.CostBudgetExceeded, evalWithBudget(buffer.allocator(), &program, &activation, 200));
 }
 
-test "eval-limits-ignore-work-size: superlinear work ends at the deadline" {
+test "eval-limits-ignore-work-size: superlinear work ends at the budget and at the deadline" {
     const allocator = std.testing.allocator;
     var environment = try libraryEnvironment();
     defer environment.deinit();

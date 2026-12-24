@@ -732,7 +732,7 @@ test "a clone is equal, has the same type name and owns its memory" {
     }
 }
 
-test "numbers have one exact equality" {
+test "values are equal by content, and numbers by one exact equality" {
     const nan = std.math.nan(f64);
     const inf = std.math.inf(f64);
     const max_int = std.math.maxInt(i64);

@@ -1017,7 +1017,7 @@ test "a named or composite type is interned and keeps its parts" {
     try std.testing.expectEqual(null, arena.optionalInner(b.int_type));
 }
 
-test "displayName returns human-readable names" {
+test "a type has a display name, and some names denote one without a declaration" {
     var arena = try TypeProvider.init(std.testing.allocator);
     defer arena.deinit();
     const b = arena.builtins;
