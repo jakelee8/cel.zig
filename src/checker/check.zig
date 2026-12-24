@@ -7,6 +7,7 @@ const compiler_program = @import("../compiler/program.zig");
 const env = @import("../env/env.zig");
 const InlineList = @import("../util/inline_list.zig").InlineList;
 const parser = @import("../parse/parser.zig");
+const repeated = @import("../parse/test_source.zig").repeated;
 const resolve = @import("resolve.zig");
 const stdlib = @import("../library/stdlib.zig");
 const strings = @import("../parse/string_table.zig");
@@ -471,18 +472,11 @@ const UncheckedCompiler = struct {
     }
 
     fn receiverTargetIsNamespace(self: *UncheckedCompiler, target: ast.Index, namespace: []const u8) bool {
-        const ident_id = self.extractSimpleIdent(target) orelse return false;
-        return std.mem.eql(u8, self.ast.strings.get(ident_id), namespace);
+        return check_macro.receiverTargetIsNamespace(self, target, namespace);
     }
 
-    fn extractSimpleIdent(self: *UncheckedCompiler, index: ast.Index) ?strings.StringTable.Id {
-        const node = self.ast.node(index);
-        const name_ref = switch (node.data) {
-            .ident => |name| name,
-            else => return null,
-        };
-        if (name_ref.absolute or name_ref.segments.len != 1) return null;
-        return self.ast.name_segments.items[name_ref.segments.start];
+    pub fn extractSimpleIdent(self: *UncheckedCompiler, index: ast.Index) ?strings.StringTable.Id {
+        return resolve.extractSimpleIdent(self, index);
     }
 
     fn joinNameRefInto(
@@ -491,15 +485,7 @@ const UncheckedCompiler = struct {
         dynamic: *std.ArrayListUnmanaged(u8),
         fixed: []u8,
     ) parser.Error![]const u8 {
-        const needed = resolve.joinedNameRefLen(self.ast, name_ref);
-        const out = if (needed <= fixed.len)
-            fixed[0..needed]
-        else blk: {
-            try dynamic.resize(self.allocator, needed);
-            break :blk dynamic.items[0..needed];
-        };
-        resolve.writeJoinedNameRef(self.ast, name_ref, out);
-        return out;
+        return resolve.joinNameRefInto(parser.Error, self, name_ref, dynamic, fixed);
     }
 };
 
@@ -1197,14 +1183,7 @@ const Checker = struct {
     }
 
     pub fn extractSimpleIdent(self: *Checker, index: ast.Index) ?strings.StringTable.Id {
-        const node = self.ast.node(index);
-        return switch (node.data) {
-            .ident => |name_ref| blk: {
-                if (name_ref.absolute or name_ref.segments.len != 1) break :blk null;
-                break :blk self.ast.name_segments.items[name_ref.segments.start];
-            },
-            else => null,
-        };
+        return resolve.extractSimpleIdent(self, index);
     }
 
     fn nameRefText(self: *Checker, name_ref: ast.NameRef) ?[]const u8 {
@@ -1721,22 +1700,6 @@ fn unusedImpl(_: std.mem.Allocator, _: []const @import("../env/value.zig").Value
     return .null;
 }
 
-/// `levels` of `open` and `close` around `core`.
-const Nest = struct {
-    open: []const u8,
-    core: []const u8,
-    close: []const u8,
-
-    fn repeated(self: Nest, levels: usize) ![]u8 {
-        var out: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer out.deinit(std.testing.allocator);
-        for (0..levels) |_| try out.appendSlice(std.testing.allocator, self.open);
-        try out.appendSlice(std.testing.allocator, self.core);
-        for (0..levels) |_| try out.appendSlice(std.testing.allocator, self.close);
-        return out.toOwnedSlice(std.testing.allocator);
-    }
-};
-
 test "checker checks each node of nested has and receiver calls once" {
     var environment = try env.Env.initDefault(std.testing.allocator);
     defer environment.deinit();
@@ -1744,13 +1707,13 @@ test "checker checks each node of nested has and receiver calls once" {
     _ = try environment.addDynamicFunction("counted", false, countedMatch, unusedImpl);
 
     const levels = 80;
-    const nests = [_]Nest{
-        .{ .open = "has({'a': counted(", .core = "true", .close = ")}.a)" },
-        .{ .open = "has([counted(", .core = "true", .close = ")][0])" },
-        .{ .open = "s.contains(counted(", .core = "true", .close = ") ? 'a' : 'b')" },
+    const nests = [_][3][]const u8{
+        .{ "has({'a': counted(", "true", ")}.a)" },
+        .{ "has([counted(", "true", ")][0])" },
+        .{ "s.contains(counted(", "true", ") ? 'a' : 'b')" },
     };
     for (nests) |nest| {
-        const source = try nest.repeated(levels);
+        const source = try repeated(nest[0], nest[1], nest[2], levels);
         defer std.testing.allocator.free(source);
 
         counted_matches = 0;
@@ -1760,12 +1723,12 @@ test "checker checks each node of nested has and receiver calls once" {
     }
 
     // The expressions that the doubled checks made exponential.
-    const triggers = [_]Nest{
-        .{ .open = "has({'a': ", .core = "true", .close = "}.a)" },
-        .{ .open = "s.contains(", .core = "true", .close = " ? 'a' : 'b')" },
+    const triggers = [_][3][]const u8{
+        .{ "has({'a': ", "true", "}.a)" },
+        .{ "s.contains(", "true", " ? 'a' : 'b')" },
     };
     for (triggers) |trigger| {
-        const source = try trigger.repeated(100);
+        const source = try repeated(trigger[0], trigger[1], trigger[2], 100);
         defer std.testing.allocator.free(source);
 
         const start = nanoseconds();

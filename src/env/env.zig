@@ -312,17 +312,22 @@ pub const Env = struct {
         return self.variables.get(name) orelse if (self.parent) |parent| parent.lookupVar(name) else null;
     }
 
+    /// Takes ownership of `constant`, also when it fails. It replaces a
+    /// constant that this environment holds under `name`.
     pub fn addConst(self: *Env, name: []const u8, ty: types.TypeRef, constant: value.Value) !void {
         errdefer {
             var temp = constant;
             temp.deinit(self.allocator);
         }
-        const owned = try self.allocator.dupe(u8, name);
-        errdefer self.allocator.free(owned);
-        try self.constants.put(self.allocator, owned, .{
-            .ty = ty,
-            .value = constant,
-        });
+        const gop = try self.constants.getOrPut(self.allocator, name);
+        if (gop.found_existing) {
+            gop.value_ptr.value.deinit(self.allocator);
+        } else {
+            // Until it has its own key, the entry borrows `name`.
+            errdefer self.constants.removeByPtr(gop.key_ptr);
+            gop.key_ptr.* = try self.allocator.dupe(u8, name);
+        }
+        gop.value_ptr.* = .{ .ty = ty, .value = constant };
     }
 
     pub fn lookupConst(self: *const Env, name: []const u8) ?Constant {
@@ -1477,6 +1482,9 @@ fn buildEnvAndDeinit(allocator: std.mem.Allocator) !void {
     try environment.addVarTyped("x", environment.types.builtins.int_type);
     const name = try value.typeNameValue(allocator, "test.Account");
     try environment.addConst("account_type", environment.types.builtins.type_type, name);
+    // A second definition replaces the value and keeps the name.
+    const renamed = try value.typeNameValue(allocator, "test.User");
+    try environment.addConst("account_type", environment.types.builtins.type_type, renamed);
     var child = try environment.extend(allocator);
     child.deinit();
 }
