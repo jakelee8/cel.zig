@@ -9,13 +9,14 @@ pub const EvalError = std.mem.Allocator.Error || value.RuntimeError || error{
     UndefinedVariable,
     CostBudgetExceeded,
     DeadlineExceeded,
+    Cancelled,
 };
 
 /// Whether `err` says that the host could not compute, not that the expression
 /// is wrong. Such an error never becomes a value or a CEL error.
 pub fn isResourceError(err: anyerror) bool {
     return switch (err) {
-        error.OutOfMemory, error.CostBudgetExceeded, error.DeadlineExceeded => true,
+        error.OutOfMemory, error.CostBudgetExceeded, error.DeadlineExceeded, error.Cancelled => true,
         else => false,
     };
 }

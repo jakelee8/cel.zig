@@ -486,7 +486,7 @@ test "nested repeats of nullable groups finish on long text" {
     // The meter counts the steps of the searches. The four take under 16 steps
     // for each character of the text, and a search that tries the ways to
     // repeat one by one runs out of the budget.
-    var meter = limits.Meter.init(std.testing.allocator, 4 * text.len, null).?;
+    var meter = limits.Meter.init(std.testing.allocator, .{ .budget = 4 * text.len }).?;
     const gpa = meter.allocator();
     try std.testing.expect(try matches(gpa, text, "(a*)*"));
     try std.testing.expect(!try matches(gpa, text, "(a|a)*b"));

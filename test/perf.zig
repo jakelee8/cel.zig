@@ -291,6 +291,8 @@ const CostCase = struct {
     /// Leaves the result in the scratch arena, so that the time is not that of
     /// a page allocation for its copy.
     borrowed: bool = false,
+    /// Runs `matches` on the engine of `cel.re2`.
+    re2: bool = false,
 };
 
 const cost_cases = [_]CostCase{
@@ -310,6 +312,12 @@ const cost_cases = [_]CostCase{
     .{ .name = "copy_l", .source = "size(l)", .iterations = 5_000, .needs_vars = true, .borrowed = true },
     .{ .name = "copy_l_and_compare_1000", .source = "-1 in l", .iterations = 5_000, .needs_vars = true, .borrowed = true },
     .{ .name = "regex_64KiB", .source = "s.matches('(a|b)c')", .iterations = 50, .needs_vars = true, .borrowed = true },
+    // One search loop of `cel.re2` each: the Pike VM takes a long text, the
+    // backtracker a short one (`u` is 8 KiB) and the one-pass engine an
+    // anchored pattern.
+    .{ .name = "re2_pike_64KiB", .source = "s.matches('(a|b)c')", .iterations = 50, .needs_vars = true, .borrowed = true, .re2 = true },
+    .{ .name = "re2_backtrack_8KiB", .source = "u.matches('(a|b)c')", .iterations = 500, .needs_vars = true, .borrowed = true, .re2 = true },
+    .{ .name = "re2_one_pass_64KiB", .source = "s.matches('^a*$')", .iterations = 200, .needs_vars = true, .borrowed = true, .re2 = true },
     .{ .name = "offset_time_zone", .source = "t.getHours('+01:00')", .needs_vars = true, .borrowed = true },
     .{ .name = "named_time_zone", .source = "t.getHours('Europe/London')", .needs_vars = true, .borrowed = true },
 };
@@ -320,7 +328,7 @@ fn runCostCalibration(writer: anytype) !void {
 
 fn runCostCalibrationCases(writer: anytype, cases: []const CostCase) !void {
     writer.writeAll("\n=== cost calibration ===\n") catch {};
-    writer.writeAll("operation ns_per_eval static_min static_max ratio\n") catch {};
+    writer.writeAll("operation ns_per_eval static_min static_max ratio units\n") catch {};
 
     var environment = try cel.Env.initDefault(std.heap.page_allocator);
     defer environment.deinit();
@@ -338,6 +346,11 @@ fn runCostCalibrationCases(writer: anytype, cases: []const CostCase) !void {
     try environment.addVarTyped("l", try environment.types.listOf(b.int_type));
     const text: [64 << 10]u8 = @splat('a');
     try activation.putString("s", &text);
+    try environment.addVarTyped("u", b.string_type);
+    try activation.putString("u", text[0 .. 8 << 10]);
+    var re2_environment = try environment.extend(std.heap.page_allocator);
+    defer re2_environment.deinit();
+    try re2_environment.addLibrary(cel.re2);
     try activation.put("t", .{ .timestamp = .{ .seconds = 1_700_000_000, .nanos = 0 } });
     var numbers: [1000]cel.Value = @splat(.{ .int = 1 });
     try activation.put("l", .{ .list = .fromOwnedSlice(&numbers) });
@@ -346,7 +359,7 @@ fn runCostCalibrationCases(writer: anytype, cases: []const CostCase) !void {
     var baseline_ns: u64 = 1; // fallback
 
     for (cases, 0..) |case, case_idx| {
-        var program = try cel.compile(std.heap.page_allocator, &environment, case.source);
+        var program = try cel.compile(std.heap.page_allocator, if (case.re2) &re2_environment else &environment, case.source);
         defer program.deinit();
 
         const estimate = cel.estimateCost(&program);
@@ -379,13 +392,18 @@ fn runCostCalibrationCases(writer: anytype, cases: []const CostCase) !void {
             const ratio_whole = @divTrunc(ratio_x10, 10);
             const ratio_frac = ratio_x10 % 10;
 
-            try writer.print("{s} {d} {d} {d} {d}.{d}x\n", .{
+            // What a budget counts for one evaluation.
+            var units: u64 = 0;
+            std.mem.doNotOptimizeAway(try cel.evaluateBorrowedWithScratchOptions(&scratch, &program, &activation, .{ .cost = &units }));
+
+            try writer.print("{s} {d} {d} {d} {d}.{d}x {d}\n", .{
                 case.name,
                 ns_per_eval,
                 estimate.min,
                 estimate.max,
                 ratio_whole,
                 ratio_frac,
+                units,
             });
         }
     }

@@ -130,7 +130,7 @@ pub fn constantFolding(
     const root = program.ast.root orelse return;
     var bindings = try static_bool.Bindings.init(allocator, program, true);
     defer bindings.deinit(allocator);
-    var meter = limits.Meter.init(allocator, folding_budget, null).?;
+    var meter = limits.Meter.init(allocator, .{ .budget = folding_budget }).?;
     var iterations: u32 = 0;
     while (iterations < 100) : (iterations += 1) {
         var changed = false;

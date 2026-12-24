@@ -213,7 +213,7 @@ test "a host matches is in front of both engines in every order" {
 
 test "the attack patterns of the small engine finish on cel.re2" {
     const text = repeated("a", 10_000);
-    var meter = limits.Meter.init(gpa, 1 << 20, null).?;
+    var meter = limits.Meter.init(gpa, .{ .budget = 1 << 20 }).?;
     const allocator = meter.allocator();
     var scratch = re2.Scratch.init(allocator);
     defer scratch.deinit();
@@ -287,7 +287,8 @@ test "a pattern of many `[:` without `:]` compiles in linear time" {
     try std.testing.expect(times[1] < 30 * times[0]);
 }
 
-test "budget and deadline stop each search loop of cel.re2" {
+test "budget, deadline and cancel stop each search loop of cel.re2" {
+    var cancelled: std.atomic.Value(bool) = .init(true);
     const long = try gpa.alloc(u8, 1 << 20);
     defer gpa.free(long);
     @memset(long, 'a');
@@ -304,7 +305,7 @@ test "budget and deadline stop each search loop of cel.re2" {
         defer regexp.deinit();
         try std.testing.expectEqual(loop.one_pass, regexp.onepass != null);
 
-        var meter = limits.Meter.init(gpa, std.math.maxInt(u64), null).?;
+        var meter = limits.Meter.init(gpa, .{ .budget = std.math.maxInt(u64) }).?;
         var scratch = re2.Scratch.init(meter.allocator());
         defer scratch.deinit();
         // The first search allocates the storage of the engine, so that the
@@ -319,8 +320,11 @@ test "budget and deadline stop each search loop of cel.re2" {
         meter.check_at = 0;
         try std.testing.expectError(error.CostBudgetExceeded, regexp.matchScratch(&scratch, loop.text));
 
-        meter = limits.Meter.init(meter.child, null, 0).?;
+        meter = limits.Meter.init(meter.child, .{ .deadline_ns = 0 }).?;
         try std.testing.expectError(error.DeadlineExceeded, regexp.matchScratch(&scratch, loop.text));
+
+        meter = limits.Meter.init(meter.child, .{ .cancel = &cancelled }).?;
+        try std.testing.expectError(error.Cancelled, regexp.matchScratch(&scratch, loop.text));
     }
 }
 
