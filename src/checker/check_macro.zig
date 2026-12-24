@@ -93,6 +93,16 @@ pub fn checkIterVarCall(comptime ErrorType: type, self: anytype, index: ast.Inde
     return binding_ty;
 }
 
+/// The type of the range of a macro. A range whose type nothing has fixed, such
+/// as the element of `[]`, is bound to `dyn`.
+fn rangeType(comptime ErrorType: type, self: anytype, ty: types.TypeRef) ErrorType!types.TypeRef {
+    const end = try self.type_mappings.resolve(self.allocator, ty);
+    if (self.env.types.spec(end) != .type_param) return end;
+    const dyn = self.env.types.builtins.dyn_type;
+    try self.type_mappings.set(self.allocator, end, dyn);
+    return dyn;
+}
+
 pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.Index, call: ast.ReceiverCall) ErrorType!?types.TypeRef {
     const BindingPair = struct {
         first: types.TypeRef,
@@ -117,7 +127,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
         return null;
     }
 
-    const target_ty = try self.check(call.target);
+    const target_ty = try rangeType(ErrorType, self, try self.check(call.target));
     const target_optional_inner = self.optionalInnerType(target_ty);
     const target_spec = self.env.types.spec(target_ty);
 
@@ -125,7 +135,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
         if (call.args.len != 2) return ErrorType.InvalidMacro;
         const binding_name = scope_mod.bindingRefOf(self.ast, self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
         const binding_ty = target_optional_inner orelse switch (target_spec) {
-            .dyn, .type_param => self.env.types.builtins.dyn_type,
+            .dyn => self.env.types.builtins.dyn_type,
             else => return ErrorType.InvalidMacro,
         };
 
@@ -157,9 +167,10 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
         try self.scope.pushName(self.allocator, iter_name, element_ty);
         defer _ = self.scope.popName();
 
-        const key_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
-        if (!self.env.types.isSimpleComparable(key_ty) and self.env.types.spec(key_ty) != .dyn) {
-            return ErrorType.InvalidMacro;
+        const key_ty = try self.type_mappings.resolve(self.allocator, try self.check(self.ast.expr_ranges.items[call.args.start + 1]));
+        switch (self.env.types.spec(key_ty)) {
+            .dyn, .type_param => {},
+            else => if (!self.env.types.isSimpleComparable(key_ty)) return ErrorType.InvalidMacro,
         }
 
         self.resolutions[@intFromEnum(index)] = .{ .macro = .sort_by };
@@ -569,6 +580,27 @@ test "sortBy returns same list type when lists library is installed" {
     var program = try checker.compile(std.testing.allocator, &environment, "xs.sortBy(x, -x)");
     defer program.deinit();
     try std.testing.expectEqual(list_int, program.result_type);
+}
+
+test "a macro over a range of a free type binds the type to dyn" {
+    var environment = try env_mod.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    try environment.addLibrary(list_ext.list_library);
+    try environment.addLibrary(comprehensions_ext.two_var_comprehensions_library);
+    for ([_][]const u8{
+        "[].map(x, x.map(y, y))",
+        "{}.map(k, k.map(y, y))",
+        "[].all(x, x.all(y, y == 1) && x == 1)",
+        "[].map(x, x.filter(y, y > 1))",
+        "[].map(x, x.sortBy(y, y))",
+        "[].map(x, x.transformList(i, v, v))",
+        "[].map(x, x.optMap(y, y))",
+        "[].sortBy(e, e) == []",
+    }) |source| {
+        errdefer std.debug.print("expression: {s}\n", .{source});
+        var program = try checker.compile(std.testing.allocator, &environment, source);
+        program.deinit();
+    }
 }
 
 test "transformMapEntry infers map result when two-var library is installed" {
