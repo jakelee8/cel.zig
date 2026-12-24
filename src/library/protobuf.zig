@@ -115,7 +115,8 @@ fn buildPlainMessageLiteral(
 
 const SecondsNanos = struct { seconds: i64 = 0, nanos: i64 = 0 };
 
-/// The fields of a Timestamp or Duration literal.
+/// The fields of a Timestamp or Duration literal, as they stand: `nanos`
+/// outside its range is an error and is not carried into the seconds.
 fn secondsNanos(inits: []const MessageFieldInit) env.EvalError!SecondsNanos {
     var out: SecondsNanos = .{};
     for (inits) |init| {
@@ -132,9 +133,6 @@ fn secondsNanos(inits: []const MessageFieldInit) env.EvalError!SecondsNanos {
     }
     return out;
 }
-
-// A literal states the fields of its message, so `nanos` outside its range is
-// an error and is not carried into the seconds.
 
 fn buildTimestampLiteral(inits: []const MessageFieldInit) env.EvalError!value.Value {
     const fields = try secondsNanos(inits);

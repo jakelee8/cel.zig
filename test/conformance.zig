@@ -365,10 +365,11 @@ fn assertExpected(
 }
 
 fn expectTypeName(environment: *env.Env, actual: types.TypeRef, expected_name: []const u8) !void {
-    var buffer: [256]u8 = undefined;
-    const actual_name = try formatType(environment, actual, buffer[0..]);
-    if (!std.mem.eql(u8, actual_name, expected_name)) {
-        std.debug.print("expected type {s}, got {s}\n", .{ expected_name, actual_name });
+    var actual_name: std.ArrayListUnmanaged(u8) = .empty;
+    defer actual_name.deinit(environment.allocator);
+    try writeType(environment, &actual_name, actual);
+    if (!std.mem.eql(u8, actual_name.items, expected_name)) {
+        std.debug.print("expected type {s}, got {s}\n", .{ expected_name, actual_name.items });
         return error.DeducedTypeMismatch;
     }
 }
@@ -488,7 +489,7 @@ fn parseAbstractType(environment: *env.Env, text: []const u8) anyerror!types.Typ
 
     var start: usize = 0;
     while (start <= inner.len) {
-        const next = splitTopLevelGenericArgs(inner[start..]) orelse inner.len - start;
+        const next = splitTopLevelTypeArgs(inner[start..]) orelse inner.len - start;
         const part = std.mem.trim(u8, inner[start .. start + next], " ");
         if (part.len == 0) return error.InvalidType;
         try params.append(environment.allocator, try parseType(environment, part));
@@ -754,19 +755,6 @@ fn splitTopLevelTypeArgs(text: []const u8) ?usize {
         }
     }
     return null;
-}
-
-fn splitTopLevelGenericArgs(text: []const u8) ?usize {
-    return splitTopLevelTypeArgs(text);
-}
-
-fn formatType(environment: *env.Env, ty: types.TypeRef, buffer: []u8) ![]const u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
-    defer list.deinit(environment.allocator);
-    try writeType(environment, &list, ty);
-    if (list.items.len > buffer.len) return error.NoSpaceLeft;
-    @memcpy(buffer[0..list.items.len], list.items);
-    return buffer[0..list.items.len];
 }
 
 fn writeType(environment: *env.Env, out: *std.ArrayListUnmanaged(u8), ty: types.TypeRef) !void {
