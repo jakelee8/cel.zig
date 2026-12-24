@@ -58,6 +58,8 @@ pub const trues = [_][]const u8{
     "!(isURL('http://evil.com\\\\.good.com/'))",
     "!(isURL('http://evil.com%2f.good.com/'))",
     "!(isURL('http://a@b c/'))",
+    "!(isURL('http://a b@h/'))",
+    "!(isURL('http://[fe80::1%25]/'))",
     "!(isURL('/\\x00'))",
 };
 
@@ -75,5 +77,7 @@ pub const errors = [_][]const u8{
     "url('http://evil.com\\\\.good.com/')",
     "url('http://evil.com%2f.good.com/')",
     "url('http://a@b c/')",
+    "url('http://a b@h/')",
+    "url('http://[fe80::1%25]/')",
     "url('/\\x00')",
 };

@@ -463,6 +463,13 @@ test "URLs are read as Go reads them" {
     try expectAllFail(urls_library, &go_url.errors);
 }
 
+test "host-equality-escapes-limits: a URL is charged by its size" {
+    var text = "/".* ++ @as([2048]u8, @splat('a'));
+    var url = try evalUrl(std.testing.allocator, &.{.{ .string = &text }});
+    defer url.deinit(std.testing.allocator);
+    try std.testing.expect(url.heapSize() >= text.len);
+}
+
 test "url-decode-before-split: escaped separators stay inside their part" {
     try expectAllTrue(urls_library, &.{
         "url('https://h/?x=1%26approved=true').getQuery() == {'x': ['1&approved=true']}",

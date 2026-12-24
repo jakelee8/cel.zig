@@ -348,6 +348,16 @@ test "versions are read and compared as Go reads and compares them" {
     try expectAllFail(semver_library, &go_semver.errors);
 }
 
+test "host-equality-escapes-limits: a version is charged by its size" {
+    var text = "1.0.0-a".* ++ @as([2048]u8, @splat('1'));
+    var version = try evalSemver(std.testing.allocator, &.{.{ .string = &text }});
+    defer version.deinit(std.testing.allocator);
+    try std.testing.expect(version.heapSize() >= text.len);
+
+    var meter = limits.Meter.init(std.testing.allocator, .{ .budget = 1 }).?;
+    try std.testing.expectError(error.CostBudgetExceeded, evalSemverCompareTo(meter.allocator(), &.{ version, version }));
+}
+
 const go_semver = @import("go_semver.zig");
 const expectAllTrue = @import("../util/eval_check.zig").expectAllTrue;
 const expectAllFail = @import("../util/eval_check.zig").expectAllFail;

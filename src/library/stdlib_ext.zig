@@ -1822,7 +1822,9 @@ test "a byte that is no UTF-8 is U+FFFD in a quoted string, a replacement and pa
     _ = try environment.addVarTyped("s", environment.types.builtins.string_type);
     var activation = Activation.init(std.testing.allocator);
     defer activation.deinit();
-    // A byte that starts nothing, and a sequence that is cut off.
+    _ = try environment.addVarTyped("b", environment.types.builtins.string_type);
+    // A byte that starts nothing, alone and before a sequence that is cut off.
+    try activation.putString("b", "\xff");
     try activation.putString("s", "\xff\xe2\x82");
 
     for ([_][]const u8{
@@ -1830,7 +1832,7 @@ test "a byte that is no UTF-8 is U+FFFD in a quoted string, a replacement and pa
         "regex.replace('a', 'a', s) == '\\ufffd\\ufffd\\ufffd'",
         "json.parse('\"' + s + '\"') == optional.of('\\ufffd\\ufffd\\ufffd')",
         "json.parseStrict('\"' + s + '\"') == optional.none()",
-        "('a' + s).replace('', '-', 3) == '-a-\\xff' || size(('a' + s).split('')) == 4",
+        "('a' + b).replace('', '-') == '-a-' + b + '-'",
     }) |expr| {
         errdefer std.debug.print("expression: {s}\n", .{expr});
         var program = try compile_mod.compile(std.testing.allocator, &environment, expr);

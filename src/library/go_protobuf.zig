@@ -41,4 +41,5 @@ pub const errors = [_][]const u8{
     "dyn(google.protobuf.Any{type_url: 'type.googleapis.com/google.protobuf.BoolValue', value: b'\\x08\\x01\\xff\\xff'})",
     "dyn(google.protobuf.Any{type_url: 'type.googleapis.com/google.protobuf.Value', value: b'\\x1a\\x01a\\xff'})",
     "dyn(google.protobuf.Any{type_url: 'type.googleapis.com/google.protobuf.Value', value: b'*\\x01\\x08\\x1a\\x01a'})",
+    "dyn(google.protobuf.Any{type_url: 'type.googleapis.com/google.protobuf.Any', value: b'\\x0a\\x01\\xff'})",
 };

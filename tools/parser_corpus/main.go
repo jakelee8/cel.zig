@@ -266,7 +266,7 @@ func urlTable() {
 		"/path?q=a+b", "//h/p", "///h", "*", "mailto:a@b", "x:", "http:///x", "http://h?", "http://héllo.com/%C3%A9",
 		"https://h/a b/\"c\"", "/p?role=user#x", "http://h/a#b?role=admin", "/a%2Fb", "/?k=1&k=2&e&s=;",
 		"a/b", "1http://x", "*#x", "//a b", "/p?x#%zz", "/%zz", "http://[1.2.3.4]/", "http://h:8_0/", "http://h:+80/",
-		"http://a.com:8:80/", "http://evil.com\\.good.com/", "http://evil.com%2f.good.com/", "http://a@b c/", "/\x00",
+		"http://a.com:8:80/", "http://evil.com\\.good.com/", "http://evil.com%2f.good.com/", "http://a@b c/", "http://a b@h/", "http://[fe80::1%25]/", "/\x00",
 	} {
 		q := quote(s)
 		t.add("isURL(" + q + ")")
@@ -359,7 +359,7 @@ func zigBytes(data []byte) string {
 func zonesTable() {
 	footers := []string{
 		"EST5EDT,M3.2.0,M11.1.0", "EST5EDT", "IST-1GMT0,M10.5.0,M3.5.0/1", "<+0330>-3:30<+0430>,J79/24,J263/24",
-		"XXX3YYY,59,300", "XXX-3:30:15",
+		"XXX3YYY,59,300", "XXX-3:30:15", "XXX3,junk",
 	}
 	bad := []string{
 		"garbage", "XXX", "XXX3YY", "XXX3YYY,1", "XXX3YYY,M13.1.0,M1.1.0", "XXX3:60", "XXX169",
@@ -377,8 +377,6 @@ func zonesTable() {
 		}
 		zones = append(zones, zone{footer, tzif([]zoneType{{0, false}}, nil, nil, footer)})
 	}
-	// Transitions, then a footer or none, and a first transition into
-	// daylight saving.
 	times := []int64{-2717650800, -1633280400, -1615140000, 1143961200, 2000000000}
 	// A footer and none after the transitions, and a first transition into
 	// daylight saving.
@@ -400,7 +398,8 @@ func zonesTable() {
 			at = append(at, t-1, t, t+1)
 		}
 		// Around each change of the rule.
-		for _, year := range []int{1969, 2045} {
+		// 2044 is a leap year.
+		for _, year := range []int{1969, 2044, 2045} {
 			t := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
 			for n := 0; n < 2; n++ {
 				_, end := t.In(loc).ZoneBounds()
@@ -541,6 +540,7 @@ func protobufTable() {
 		{"Struct", "\x0a\x0e\x0a\x04role\x12\x06\x1a\x04user\x0a\x0f\x0a\x04role\x12\x07\x1a\x05admin"},
 		{"Struct", "\x0a\x03\x0a\x01k"},
 		{"ListValue", "\x0a\x02\x20\x01\x10\x05\x0a\x00"},
+		{"Any", "\x0a\x01\xff"},
 	} {
 		t.add(packed(g+c[0], []byte(c[1])))
 	}
