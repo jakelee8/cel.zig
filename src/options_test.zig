@@ -326,6 +326,17 @@ test "homogeneous literals, the cases of cel-go" {
 // Parse limits
 // ---------------------------------------------------------------------------
 
+const many_selects = 200;
+/// The receiver under `many_selects` selects.
+const selects = blk: {
+    var chain: Template = .target;
+    for (0..many_selects) |_| {
+        const inner = chain;
+        chain = .{ .select = .{ .target = &inner, .field = "a" } };
+    }
+    break :blk chain;
+};
+
 fn expectLimit(limits: cel.ParseLimits, expected: ?anyerror, source: []const u8) !void {
     if (cel.parse.parseWithOptions(gpa, source, .{ .limits = limits })) |parsed| {
         var tree = parsed;
@@ -345,10 +356,19 @@ test "each parse limit at its bound and one beyond" {
     const two_additions = 2 * cel.parse.parser.stackWeight(.arithmetic);
     try expectLimit(.{ .stack_bytes = two_additions }, null, "1 + 1 + 1");
     try expectLimit(.{ .stack_bytes = two_additions - 1 }, error.ExpressionNestingExceeded, "1 + 1 + 1");
-    // No limit: a weight above u32 saturates.
-    const endless = try repeated("1 + ", "1", "", 500_000);
-    defer gpa.free(endless);
-    try expectLimit(.{ .stack_bytes = std.math.maxInt(u32) }, null, endless);
+    // No limit: a weight above u32 saturates. A macro makes the selects that
+    // get there, so that the source, which takes most of the memory, is short.
+    const calls = std.math.maxInt(u32) / cel.parse.parser.stackWeight(.select) / many_selects + 1;
+    {
+        const endless = try repeated("", "x", ".m()", calls);
+        defer gpa.free(endless);
+        const unlimited = std.math.maxInt(u32);
+        var tree = try cel.parse.parseWithOptions(gpa, endless, .{
+            .limits = .{ .stack_bytes = unlimited, .macro_nodes = unlimited },
+            .macros = &.{.{ .name = "m", .receiver = true, .args = 0, .expand = gives(&selects) }},
+        });
+        tree.deinit();
+    }
 
     // The defaults, and limits above them.
     const parens = try repeated("(", "1", ")", 250);
@@ -689,8 +709,51 @@ test "which macro takes a call" {
     }
 }
 
+fn echo(allocator: std.mem.Allocator, args: []const cel.Value) cel.env.EvalError!cel.Value {
+    return args[0].clone(allocator);
+}
+
+test "compileExpanded reads written text without expanding it once more" {
+    // `check(x)` becomes `!check(x)`, a call of the function `check`.
+    const call: Template = .{ .call = .{ .name = "check", .args = &.{&arg0} } };
+    const negated: Template = .{ .unary = .{ .op = .logical_not, .expr = &call } };
+    var environment = try cel.Env.init(gpa, &.{
+        cel.variable("b", cel.BoolType),
+        cel.variable("u", cel.BoolType),
+        cel.macro(.{ .name = "check", .args = 1, .expand = gives(&negated) }),
+    });
+    defer environment.deinit();
+    _ = try environment.addFunction("check", false, &.{environment.types.builtins.bool_type}, environment.types.builtins.bool_type, echo);
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try activation.put("b", .{ .bool = true });
+    try activation.addUnknownVariable("u");
+
+    var program = try cel.compile(gpa, &environment, "check(b) || u");
+    defer program.deinit();
+    var partial = try cel.eval.residual.partialEvaluate(gpa, &program, &activation);
+    defer partial.deinit();
+    const unparsed = try cel.unparseProgram(gpa, &program);
+    defer gpa.free(unparsed);
+    try std.testing.expectEqualStrings("!check(b) || u", unparsed);
+
+    var full = cel.Activation.init(gpa);
+    defer full.deinit();
+    try full.put("b", .{ .bool = true });
+    try full.put("u", .{ .bool = false });
+    for ([_][]const u8{ partial.residual, unparsed }) |text| {
+        var again = try cel.compileExpanded(gpa, &environment, text);
+        defer again.deinit();
+        var result = try cel.evaluate(gpa, &again, &full, .{});
+        defer result.deinit(gpa);
+        try std.testing.expect(!result.bool);
+    }
+}
+
 test "what a template can and cannot say" {
     const missing: Template = .{ .arg = 3 };
+    const nan: Template = .{ .double = std.math.nan(f64) };
+    const not_text: Template = .{ .string = "\xff" };
     const again: Template = .{ .call = .{ .name = "again", .args = &.{&arg0} } };
     const root_name: Template = .{ .ident = ".x" };
     const deep = comptime blk: {
@@ -713,6 +776,8 @@ test "what a template can and cannot say" {
         cel.variable("ns.x", cel.IntType),
         cel.macro(.{ .name = "missing", .args = 1, .expand = gives(&missing) }),
         cel.macro(.{ .name = "noTarget", .args = 0, .expand = gives(&target) }),
+        cel.macro(.{ .name = "nan", .args = 0, .expand = gives(&nan) }),
+        cel.macro(.{ .name = "notText", .args = 0, .expand = gives(&not_text) }),
         cel.macro(.{ .name = "again", .args = 1, .expand = gives(&again) }),
         cel.macro(.{ .name = "rootX", .args = 0, .expand = gives(&root_name) }),
         cel.macro(.{ .name = "deep", .args = 0, .expand = gives(&deep) }),
@@ -728,6 +793,8 @@ test "what a template can and cannot say" {
 
     try expectCompileError(error.InvalidMacro, &environment, "missing(1)");
     try expectCompileError(error.InvalidMacro, &environment, "noTarget()");
+    try expectCompileError(error.InvalidMacro, &environment, "nan()");
+    try expectCompileError(error.InvalidMacro, &environment, "notText()");
     try expectCompileError(error.ExpressionNestingExceeded, &environment, "deep()");
     // A call of a template is not expanded again.
     try expectCompileError(error.InvalidCall, &environment, "again(1)");
@@ -850,4 +917,24 @@ fn exerciseOptions(allocator: std.mem.Allocator) !void {
 
 test "allocation failures in the options and in an expansion" {
     try std.testing.checkAllAllocationFailures(gpa, exerciseOptions, .{});
+}
+
+fn restore(allocator: std.mem.Allocator, environment: *cel.Env, data: []const u8) !void {
+    var program = try cel.restoreFromSource(allocator, environment, data);
+    program.deinit();
+}
+
+test "restoreFromSource passes a resource failure and a validator's rejection on" {
+    var environment = try cel.Env.init(gpa, &.{cel.validators(&.{cel.checker.validate.nodeLimit(3)})});
+    defer environment.deinit();
+    try cel.prepareEnvironment(&environment);
+    const small = try cel.cacheSource(gpa, "1 + 2");
+    defer gpa.free(small);
+    try std.testing.checkAllAllocationFailures(gpa, restore, .{ &environment, small });
+    const large = try cel.cacheSource(gpa, "1 + 2 + 3");
+    defer gpa.free(large);
+    try std.testing.expectError(error.ValidationFailed, restore(gpa, &environment, large));
+    const broken = try cel.cacheSource(gpa, "1 +");
+    defer gpa.free(broken);
+    try std.testing.expectError(error.InvalidData, restore(gpa, &environment, broken));
 }

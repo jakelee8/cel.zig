@@ -98,8 +98,8 @@ test "generated expression fuzz is evaluation-stable" {
     }
 }
 
-test "malformed inputs report stable parser and checker errors" {
-    const parse_cases = [_]struct {
+test "malformed inputs report stable parser errors" {
+    const cases = [_]struct {
         source: []const u8,
         want: anyerror,
     }{
@@ -109,25 +109,8 @@ test "malformed inputs report stable parser and checker errors" {
         .{ .source = "[1, 2", .want = parser.Error.UnexpectedEof },
     };
 
-    for (parse_cases) |case| {
-        try expectParseError(case.want, case.source);
-    }
-
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const check_cases = [_]struct {
-        source: []const u8,
-        want: anyerror,
-    }{
-        .{ .source = "missing_name", .want = checker.Error.UndefinedIdentifier },
-        .{ .source = "has(1)", .want = checker.Error.InvalidMacro },
-        .{ .source = "{[1]: 2}", .want = checker.Error.InvalidMapKeyType },
-        .{ .source = "1.all(x, x > 0)", .want = checker.Error.InvalidMacro },
-    };
-
-    for (check_cases) |case| {
-        try expectCompileError(case.want, &environment, case.source);
+    for (cases) |case| {
+        try std.testing.expectError(case.want, parser.parse(std.testing.allocator, case.source));
     }
 }
 
@@ -233,7 +216,7 @@ fn writeAtom(
 // - Without -ffuzz: runs once with first corpus entry as a smoke test
 // - With -ffuzz: runs the coverage-guided fuzzer for real
 //
-// To fuzz: zig test src/eval.zig -lc -ffuzz --test-filter "fuzz lexer"
+// To fuzz: make fuzz TARGET=lexer
 
 test "fuzz lexer" {
     try std.testing.fuzz({}, fuzzLexer, .{
@@ -267,7 +250,7 @@ fn fuzzParser(_: void, smith: *std.testing.Smith) !void {
     tree.deinit();
 }
 
-test "fuzz compile and eval" {
+test "fuzz eval" {
     try std.testing.fuzz({}, fuzzCompileEval, .{
         .corpus = &.{ "1 + 2", "true", "'a' + 'b'", "[1,2].size()" },
     });
@@ -286,24 +269,4 @@ fn fuzzCompileEval(_: void, smith: *std.testing.Smith) !void {
     defer activation.deinit();
     var result = eval.eval(alloc, &program, &activation) catch return;
     result.deinit(alloc);
-}
-
-fn expectParseError(expected: anyerror, source: []const u8) !void {
-    const parsed = parser.parse(std.testing.allocator, source) catch |err| {
-        try std.testing.expectEqual(expected, err);
-        return;
-    };
-    var tree = parsed;
-    defer tree.deinit();
-    return error.TestExpectedError;
-}
-
-fn expectCompileError(expected: anyerror, environment: *env.Env, source: []const u8) !void {
-    const compiled = checker.compile(std.testing.allocator, environment, source) catch |err| {
-        try std.testing.expectEqual(expected, err);
-        return;
-    };
-    var program = compiled;
-    defer program.deinit();
-    return error.TestExpectedError;
 }

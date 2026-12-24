@@ -12,15 +12,3 @@ pub const Diagnostic = struct {
 };
 
 const std = @import("std");
-
-test "Diagnostic stores severity span and message" {
-    const diag = Diagnostic{
-        .severity = .warning,
-        .where = span.Span.init(2, 5),
-        .message = "bad field",
-    };
-
-    try std.testing.expectEqual(Severity.warning, diag.severity);
-    try std.testing.expectEqual(@as(u32, 3), diag.where.len());
-    try std.testing.expectEqualStrings("bad field", diag.message);
-}

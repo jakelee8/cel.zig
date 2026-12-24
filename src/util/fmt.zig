@@ -32,18 +32,12 @@ test "appendFormat" {
         .{ "{s}", .{long_x[0..]}, long_x[0..] }, // exceeds 256-byte stack buffer
     };
     inline for (cases) |case| {
+        // The text is appended after what the list holds.
         var list: std.ArrayListUnmanaged(u8) = .empty;
         defer list.deinit(std.testing.allocator);
+        try list.append(std.testing.allocator, ':');
         try appendFormat(&list, std.testing.allocator, case[0], case[1]);
-        try std.testing.expectEqualStrings(case[2], list.items);
+        try std.testing.expectEqualStrings(":", list.items[0..1]);
+        try std.testing.expectEqualStrings(case[2], list.items[1..]);
     }
-}
-
-test "appendFormat accumulates across calls" {
-    var list: std.ArrayListUnmanaged(u8) = .empty;
-    defer list.deinit(std.testing.allocator);
-    try list.appendSlice(std.testing.allocator, "prefix:");
-    try appendFormat(&list, std.testing.allocator, "{d}+{d}", .{ 1, 2 });
-    try appendFormat(&list, std.testing.allocator, "={d}", .{3});
-    try std.testing.expectEqualStrings("prefix:1+2=3", list.items);
 }

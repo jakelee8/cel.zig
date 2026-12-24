@@ -1,3 +1,5 @@
+// Changed for cel.zig, see CHANGES.md: tests that the corpus or another test
+// covers are gone or merged.
 //! The regular-expression syntax tree (AST), mirroring Go's
 //! `regexp/syntax.Regexp` node, its `Op` enum, and the `Flags` bitset.
 //!
@@ -120,10 +122,3 @@ pub const Regexp = struct {
         for (re.sub) |sub| sub.capNamesInto(names);
     }
 };
-
-test "Op precedence ordering matches Go" {
-    try std.testing.expect(@backingInt(Op.literal) < @backingInt(Op.capture));
-    try std.testing.expect(!Op.alternate.isPseudo());
-    try std.testing.expect(Op.left_paren.isPseudo());
-    try std.testing.expect(Op.vertical_bar.isPseudo());
-}

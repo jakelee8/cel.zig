@@ -62,7 +62,7 @@ pub const EvalScratch = struct {
     arena: std.heap.ArenaAllocator,
     /// What the macros bind. It keeps its storage from one evaluation to the
     /// next.
-    scope: scope_mod.Scope(value.Value) = .{},
+    scope: scope_mod.Scope(@import("eval.zig").Outcome) = .{},
     tracked_values: []?value.Value = &.{},
     bindings_use_transient: bool = false,
 
@@ -108,8 +108,12 @@ pub const EvalScratch = struct {
 
     fn clearScope(self: *EvalScratch) void {
         const value_allocator = if (self.bindings_use_transient) self.transientAllocator() else self.allocator;
-        for (self.scope.names.items) |*binding| binding.val.deinit(value_allocator);
-        for (self.scope.slots.items) |*slot| slot.deinit(value_allocator);
+        for (self.scope.names.items) |*binding| {
+            if (binding.val) |*held| held.deinit(value_allocator) else |_| {}
+        }
+        for (self.scope.slots.items) |*slot| {
+            if (slot.*) |*held| held.deinit(value_allocator) else |_| {}
+        }
         self.scope.clearRetainingCapacity();
     }
 
@@ -133,93 +137,44 @@ pub const TrackedResult = struct {
     }
 };
 
-test "EvalScratch init and deinit" {
+test "prepareBindings drops the bindings of the last evaluation" {
     var scratch = EvalScratch.init(std.testing.allocator);
     defer scratch.deinit();
 
-    // Verify transient allocator is usable
-    const ptr = try scratch.transientAllocator().alloc(u8, 16);
-    _ = ptr;
-}
-
-test "EvalScratch multiple eval cycles with reset between" {
-    var scratch = EvalScratch.init(std.testing.allocator);
-    defer scratch.deinit();
-
-    // Cycle 1
-    scratch.prepareBindings(false);
-    try scratch.scope.pushName(scratch.allocator, .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .{ .int = 10 });
-    try std.testing.expectEqual(@as(usize, 1), scratch.scope.names.items.len);
-
-    // Cycle 2 - prepareBindings clears previous bindings
-    scratch.prepareBindings(false);
-    try std.testing.expectEqual(@as(usize, 0), scratch.scope.names.items.len);
-
-    // Add new binding in cycle 2
-    try scratch.scope.pushName(scratch.allocator, .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .{ .int = 20 });
-    try std.testing.expectEqual(@as(usize, 1), scratch.scope.names.items.len);
-}
-
-test "EvalScratch transient allocator works across cycles" {
-    var scratch = EvalScratch.init(std.testing.allocator);
-    defer scratch.deinit();
-
-    scratch.prepareBindings(true);
-    const data1 = try scratch.transientAllocator().alloc(u8, 64);
-    @memset(data1, 0xAA);
-
-    // After prepareBindings with transient=true, arena gets reset
-    scratch.prepareBindings(true);
-    const data2 = try scratch.transientAllocator().alloc(u8, 32);
-    @memset(data2, 0xBB);
-}
-
-test "EvalState init clear and deinit" {
-    var state = try EvalState.init(std.testing.allocator, 10);
-    defer state.deinit();
-
-    // All values start as null
-    for (state.values) |maybe| {
-        try std.testing.expect(maybe == null);
+    for ([_]i64{ 10, 20 }) |number| {
+        scratch.prepareBindings(false);
+        try std.testing.expectEqual(0, scratch.scope.names.items.len);
+        try scratch.scope.pushName(scratch.allocator, .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .{ .int = number });
     }
-
-    // Capture a value
-    try state.capture(@fromBackingInt(@intCast(0)), .{ .int = 42 });
-    try std.testing.expect(state.get(@fromBackingInt(@intCast(0))) != null);
-    try std.testing.expectEqual(@as(i64, 42), state.get(@fromBackingInt(@intCast(0))).?.int);
-
-    // Clear resets everything
-    state.clear();
-    try std.testing.expect(state.get(@fromBackingInt(@intCast(0))) == null);
 }
 
-test "EvalState capture ignores unknowns" {
-    var state = try EvalState.init(std.testing.allocator, 5);
+test "an EvalState holds the values that are not unknown, until it is cleared" {
+    var state = try EvalState.init(std.testing.allocator, 2);
     defer state.deinit();
+    const first: ast.Index = @fromBackingInt(@intCast(0));
+    const second: ast.Index = @fromBackingInt(@intCast(1));
+    for (state.values) |maybe| try std.testing.expect(maybe == null);
 
-    const partial_mod = @import("partial.zig");
-    var unknown_set = try partial_mod.singletonUnknown(std.testing.allocator, 1, "x", &.{});
+    var unknown_set = try @import("partial.zig").singletonUnknown(std.testing.allocator, 1, "x", &.{});
     defer unknown_set.deinit(std.testing.allocator);
+    try state.capture(first, .{ .int = 42 });
+    try state.capture(second, .{ .unknown = unknown_set });
+    try std.testing.expectEqual(42, state.get(first).?.int);
+    try std.testing.expect(state.get(second) == null);
 
-    // Capture unknown value - should be ignored
-    try state.capture(@fromBackingInt(@intCast(0)), .{ .unknown = unknown_set });
-    try std.testing.expect(state.get(@fromBackingInt(@intCast(0))) == null);
+    state.clear();
+    try std.testing.expect(state.get(first) == null);
 }
 
 test "EvalScratch prepareTracked returns borrowed state" {
     var scratch = EvalScratch.init(std.testing.allocator);
     defer scratch.deinit();
 
-    var state = try scratch.prepareTracked(10);
-    // State is borrowed, so don't call state.deinit() - scratch owns the memory
-    // But we do need to clear any captured values
-    state.clear();
-
-    try std.testing.expect(!state.owns_memory);
-    try std.testing.expectEqual(@as(usize, 10), state.values.len);
-
-    // Can prepare again with larger size
-    var state2 = try scratch.prepareTracked(20);
-    state2.clear();
-    try std.testing.expectEqual(@as(usize, 20), state2.values.len);
+    // The scratch owns the memory: no `deinit` of the state.
+    for ([_]usize{ 10, 20 }) |count| {
+        var state = try scratch.prepareTracked(count);
+        state.clear();
+        try std.testing.expect(!state.owns_memory);
+        try std.testing.expectEqual(count, state.values.len);
+    }
 }

@@ -58,7 +58,7 @@ pub const Program = struct {
     pub fn compile(allocator: std.mem.Allocator, pattern: []const u8) Error!Program {
         if (!std.unicode.utf8ValidateSlice(pattern)) return error.InvalidPattern;
 
-        var arena = std.heap.ArenaAllocator.init(allocator);
+        var arena = std.heap.ArenaAllocator.init(limits.arenaChild(allocator));
         defer arena.deinit();
         var ranges: std.ArrayList(Range) = .empty;
         defer ranges.deinit(allocator);

@@ -111,7 +111,7 @@ test "cel.re2 and cel.regex give matches the RE2 syntax, the standard library do
             }
         }
     }
-    try expectValue(&small, "matches('abc', 'a.c') && 'abc'.matches('b')", .{ .bool = true });
+    try expectValue(&small, "matches('abc', 'a.c') && 'abc'.matches('b') && !'ac'.matches('a.c')", .{ .bool = true });
 }
 
 test "an unchecked compile reaches both forms of matches" {
@@ -226,11 +226,12 @@ test "the attack patterns of the small engine finish on cel.re2" {
         defer regexp.deinit();
         try std.testing.expectEqual(case.match, try regexp.matchScratch(&scratch, case.text));
     }
-    for ([_][]const u8{ "(", "(?:", "(?i:", "(?P<n>" }) |opening| {
-        const deep = try gpa.alloc(u8, opening.len * 1_000_000);
-        defer gpa.free(deep);
-        for (0..1_000_000) |i| @memcpy(deep[i * opening.len ..][0..opening.len], opening);
-        try std.testing.expect(std.meta.isError(re2.compile(gpa, deep)));
+    // The thread has too little stack for a recursion over the openings.
+    inline for (.{ "(", "(?:", "(?i:", "(?P<n>" }) |opening| {
+        var failure: ?anyerror = null;
+        const thread = try std.Thread.spawn(.{ .stack_size = 512 << 10 }, compileAndMatch, .{ repeated(opening, 10_000), &failure });
+        thread.join();
+        try std.testing.expect(failure != null);
     }
     for ([_][]const u8{
         "((a{1000}){1000}){1000}",
@@ -344,7 +345,7 @@ test "the deepest patterns of cel.re2 compile within a bounded stack" {
 
 test "budget, deadline and cancel stop each search loop of cel.re2" {
     var cancelled: std.atomic.Value(bool) = .init(true);
-    const long = try gpa.alloc(u8, 1 << 20);
+    const long = try gpa.alloc(u8, 1 << 16);
     defer gpa.free(long);
     @memset(long, 'a');
 

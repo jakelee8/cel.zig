@@ -1,3 +1,5 @@
+// Changed for cel.zig, see CHANGES.md: tests that the corpus or another test
+// covers are gone or merged.
 //! The compiled program: a list of NFA instructions, mirroring Go's
 //! `regexp/syntax.Prog` / `Inst`. The engines in `exec.zig` and
 //! `backtrack.zig` interpret this.
@@ -181,26 +183,4 @@ pub fn mergedOp(op: InstOp) InstOp {
         .rune1, .rune_any, .rune_any_not_nl => .rune,
         else => op,
     };
-}
-
-test "appendRune writes U+FFFD for unencodable runes" {
-    const a = std.testing.allocator;
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(a);
-    try std.testing.expect(!try appendRune(a, &buf, 'a'));
-    try std.testing.expect(try appendRune(a, &buf, 0xD800));
-    try std.testing.expect(!try appendRune(a, &buf, 0x10FFFF));
-    try std.testing.expect(try appendRune(a, &buf, 0x110000));
-    try std.testing.expectEqualStrings("a\u{FFFD}\u{10FFFF}\u{FFFD}", buf.items);
-}
-
-test "matchRune single, range, fold" {
-    const i = Inst{ .op = .rune, .runes = &[_]u21{ 'a', 'z' } };
-    try std.testing.expect(i.matchRune('m'));
-    try std.testing.expect(!i.matchRune('Z'));
-
-    const lit = Inst{ .op = .rune, .arg = ast.FoldCase, .runes = &[_]u21{'A'} };
-    try std.testing.expect(lit.matchRune('a'));
-    try std.testing.expect(lit.matchRune('A'));
-    try std.testing.expect(!lit.matchRune('b'));
 }

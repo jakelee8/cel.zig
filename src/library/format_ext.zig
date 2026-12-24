@@ -2,6 +2,7 @@ const std = @import("std");
 const cel_time = @import("cel_time.zig");
 const cel_env = @import("../env/env.zig");
 const value = @import("../env/value.zig");
+const url_ext = @import("url_ext.zig");
 const go_number = @import("../util/go_number.zig");
 const compile_mod = @import("../compiler/compile.zig");
 const eval_impl = @import("../eval/eval.zig");
@@ -9,6 +10,7 @@ const Activation = @import("../eval/activation.zig").Activation;
 
 pub const format_library = cel_env.Library{
     .name = "cel.lib.ext.format",
+    .pure = true,
     .install = installFormatLibrary,
 };
 
@@ -17,6 +19,7 @@ const format_vtable = value.HostValueVTable{
     .clone = cloneFormatValue,
     .deinit = deinitFormatValue,
     .eql = eqlFormatValue,
+    .size = sizeFormatValue,
 };
 
 const FormatKind = enum(u8) {
@@ -123,6 +126,10 @@ fn eqlFormatValue(lhs: *const anyopaque, rhs: *const anyopaque) bool {
     return left.kind == right.kind;
 }
 
+fn sizeFormatValue(_: *const anyopaque) usize {
+    return @sizeOf(FormatValue);
+}
+
 fn formatKindByName(name: []const u8) ?FormatKind {
     const entries = [_]struct { name: []const u8, kind: FormatKind }{
         .{ .name = "dns1123Label", .kind = .dns1123_label },
@@ -166,7 +173,7 @@ fn validateFormat(allocator: std.mem.Allocator, kind: FormatKind, text: []const 
         .dns1123_subdomain_prefix => if (!isDns1123SubdomainPrefix(text)) try addError(&out.list, allocator, "must be a DNS-1123 subdomain prefix"),
         .dns1035_label_prefix => if (!isDns1035LabelPrefix(text)) try addError(&out.list, allocator, "must be a DNS-1035 label prefix"),
         .label_value => if (!isLabelValue(text)) try addError(&out.list, allocator, "must be a valid label value"),
-        .uri => if (!isUri(text)) try addError(&out.list, allocator, "invalid URI"),
+        .uri => if (!try url_ext.isUrl(allocator, text)) try addError(&out.list, allocator, "invalid URI"),
         .uuid => if (!isUuid(text)) try addError(&out.list, allocator, "does not match the UUID format"),
         .byte => if (!try isBase64(allocator, text)) try addError(&out.list, allocator, "invalid base64"),
         .date => if (!isDate(text)) try addError(&out.list, allocator, "invalid date"),
@@ -239,16 +246,6 @@ fn isLabelName(text: []const u8) bool {
     if (!isAsciiAlnum(text[0]) or !isAsciiAlnum(text[text.len - 1])) return false;
     for (text) |ch| {
         if (!isAsciiAlnum(ch) and ch != '-' and ch != '_' and ch != '.') return false;
-    }
-    return true;
-}
-
-fn isUri(text: []const u8) bool {
-    if (text.len == 0) return false;
-    if (std.mem.startsWith(u8, text, "/") and !std.mem.startsWith(u8, text, "//")) return true;
-    const parsed = std.Uri.parse(text) catch return false;
-    if (parsed.scheme.len == 0) {
-        return std.mem.startsWith(u8, text, "/") and !std.mem.startsWith(u8, text, "//");
     }
     return true;
 }
@@ -328,6 +325,8 @@ test "format library supports validation" {
     const cases = [_][]const u8{
         "!format.dns1123Label().validate('my-name').hasValue()",
         "format.named('uuid').hasValue()",
+        "format.named('date').hasValue()",
+        "!format.named('missing').hasValue()",
         "format.named('dns1123Label').value().validate('UPPER').hasValue()",
     };
     for (cases) |expr| {
@@ -337,24 +336,6 @@ test "format library supports validation" {
         defer result.deinit(std.testing.allocator);
         try std.testing.expect(result.bool);
     }
-}
-
-test "format named lookup returns optional some or none" {
-    var known_name = try value.string(std.testing.allocator, "date");
-    defer known_name.deinit(std.testing.allocator);
-    var known = try evalFormatNamed(std.testing.allocator, &.{known_name});
-    defer known.deinit(std.testing.allocator);
-    try std.testing.expect(known == .optional);
-    try std.testing.expect(known.optional.value != null);
-
-    var unknown_name = try value.string(std.testing.allocator, "missing");
-    defer unknown_name.deinit(std.testing.allocator);
-    var unknown = try evalFormatNamed(std.testing.allocator, &.{unknown_name});
-    defer unknown.deinit(std.testing.allocator);
-    try std.testing.expect(unknown == .optional);
-    try std.testing.expect(unknown.optional.value == null);
-    try std.testing.expect(formatKindByName("dns1123Label") != null);
-    try std.testing.expect(formatKindByName("missing") == null);
 }
 
 test "format validation covers leap dates uri paths and base64" {
@@ -371,14 +352,12 @@ test "format validation covers leap dates uri paths and base64" {
     defer relative_uri.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), relative_uri.list.items.len);
 
-    var protocol_relative = try validateFormat(std.testing.allocator, .uri, "//example.com");
-    defer protocol_relative.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 1), protocol_relative.list.items.len);
-    try std.testing.expectEqualStrings("invalid URI", protocol_relative.list.items[0].string);
+    var escape = try validateFormat(std.testing.allocator, .uri, "http://a%2f.example.com/");
+    defer escape.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("invalid URI", escape.list.items[0].string);
 
     var invalid_base64 = try validateFormat(std.testing.allocator, .byte, "%");
     defer invalid_base64.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 1), invalid_base64.list.items.len);
     try std.testing.expectEqualStrings("invalid base64", invalid_base64.list.items[0].string);
 }
 

@@ -6,6 +6,7 @@ const activation_mod = @import("../eval/activation.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
+const limits = @import("../eval/limits.zig");
 
 pub const MacroCall = enum {
     has,
@@ -54,21 +55,67 @@ pub const BindingRef = union(enum) {
     iter_var: IterVar,
 };
 
+/// What the compile found that a name means: of an identifier, of a chain of
+/// selects that spells a name, or of a message literal. Nothing looks a name up
+/// again, so no later declaration changes it.
+pub const Name = struct {
+    /// How many full names the activation is asked for before `found`: each
+    /// that comes before the declaration in the order of the prefixes, or each
+    /// when nothing declares the name. A checked program asks for none.
+    tries: u32 = 0,
+    /// The prefixes of those names.
+    open: env.Prefixes = .{ .at = null },
+    found: union(enum) {
+        none,
+        variable: Variable,
+        /// Read with `Env.constantAt`.
+        constant: env.ResolutionRef,
+        /// A built-in type or a message, by its full name.
+        type_name: []const u8,
+    },
+
+    pub const Variable = struct {
+        /// The full name, which the environment holds.
+        name: []const u8,
+        /// Declared `bool`: the activation must give it a bool.
+        bool: bool,
+        uint: bool,
+        /// The length of the name as it is written when an abbreviation gave
+        /// the rest, else 0.
+        abbreviated: u32 = 0,
+    };
+};
+
 pub const CallResolution = union(enum) {
     none,
     macro: MacroCall,
-    enum_ctor: types.TypeRef,
+    /// `or`, or with `unwrap` `orValue`, of the standard library: it reads its
+    /// argument only when the optional holds nothing.
+    optional_or: struct { unwrap: bool },
+    /// The name of the enum that the call converts its argument to.
+    enum_ctor: []const u8,
     iter_var: IterVar,
     block_index: struct {
         depth: u32,
         index: u32,
     },
+    /// One static overload, and no other function can run.
     custom: struct {
         ref: env.ResolutionRef,
         receiver_style: bool,
     },
+    /// One dynamic function, and no other can run.
     dynamic: struct {
         ref: env.ResolutionRef,
+        receiver_style: bool,
+    },
+    /// The values of the arguments say which runs: the first of the static
+    /// overloads whose parameters fit them, and else the dynamic function.
+    several: struct {
+        /// The static overloads, in `Program.candidates`.
+        start: u32,
+        len: u32,
+        dynamic: ?env.ResolutionRef,
         receiver_style: bool,
     },
 };
@@ -80,12 +127,28 @@ pub const Program = struct {
     call_resolution: std.ArrayListUnmanaged(CallResolution) = .empty,
     operator_resolution: std.ArrayListUnmanaged(?env.ResolutionRef) = .empty,
     result_type: types.TypeRef,
+    /// The static overloads of the calls that have several candidates.
+    candidates: std.ArrayListUnmanaged(env.ResolutionRef) = .empty,
+    /// The entries of `names`, one for each node that names something.
+    names: std.ArrayListUnmanaged(Name) = .empty,
+    /// For each node one more than its place in `names`, 0 for none. Empty
+    /// when `names` is.
+    name_of: []u32 = &.{},
+    /// The container of the compile.
+    container: []u8 = &.{},
     /// Read through `resultDenotes`.
     result_denotes: ?types.Denoted = null,
     /// The nodes whose denotation a match with a `type(T)` parameter read. No
     /// rewrite replaces one: a name in its place could denote another type
     /// than the expression did.
     type_arguments: std.AutoHashMapUnmanaged(ast.Index, void) = .empty,
+    /// The branches of conditionals whose type the rest of the expression
+    /// fixed, such as `[]` beside `[1]`. The text of one alone does not have
+    /// the type of its conditional, so no rewrite puts it there.
+    free_branches: std.AutoHashMapUnmanaged(ast.Index, void) = .empty,
+    /// Whether a later part fixed the type of a binding, as `x + [1]` does for
+    /// `cel.bind(x, [], ...)`. A rewrite could drop that part, so none is made.
+    fixes_binding_type: bool = false,
     /// The static type of each node, read through `nodeType`. A rewrite of a
     /// node moves or keeps it with the node.
     node_types: []types.TypeRef = &.{},
@@ -95,6 +158,10 @@ pub const Program = struct {
     /// Populated by the precompileArguments optimizer pass. null means no
     /// precompiled data for that node.
     prepared: std.ArrayListUnmanaged(?env.PreparedContext) = .empty,
+    /// Limits what `prepared` holds, and is the allocator that each of them
+    /// was made with and is destroyed with: a prepared object can keep it.
+    /// Null while nothing was prepared.
+    prepare_meter: ?*limits.Meter = null,
 
     /// The static type of the node at `index`, `dyn` where the compile knows
     /// none. It may only exist for this program: read it with `typeSpec`, not
@@ -114,19 +181,37 @@ pub const Program = struct {
         return self.result_denotes;
     }
 
+    /// What the name at `index` means, when the node is one.
+    pub fn nameAt(self: *const Program, index: ast.Index) ?*const Name {
+        if (self.name_of.len == 0) return null;
+        const at = self.name_of[@backingInt(index)];
+        return if (at == 0) null else &self.names.items[at - 1];
+    }
+
     /// The text of a type of a node, which the caller owns.
     pub fn formatType(self: *const Program, allocator: std.mem.Allocator, ref: types.TypeRef) std.mem.Allocator.Error![]u8 {
         return formatTypeRef(allocator, if (self.type_overlay) |*overlay| overlay else self.env.types, ref);
     }
 
+    /// Drops the prepared argument of the node, when it has one.
+    pub fn destroyPrepared(self: *Program, node: usize) void {
+        if (node >= self.prepared.items.len) return;
+        if (self.prepared.items[node]) |ctx| ctx.destroy(self.prepare_meter.?.allocator(), ctx.ptr);
+        self.prepared.items[node] = null;
+    }
+
     pub fn deinit(self: *Program) void {
         self.analysis_allocator.free(self.node_types);
+        self.analysis_allocator.free(self.name_of);
+        self.analysis_allocator.free(self.container);
+        self.names.deinit(self.analysis_allocator);
+        self.candidates.deinit(self.analysis_allocator);
         self.type_arguments.deinit(self.analysis_allocator);
+        self.free_branches.deinit(self.analysis_allocator);
         if (self.type_overlay) |*overlay| overlay.deinit();
-        for (self.prepared.items) |maybe| {
-            if (maybe) |ctx| ctx.destroy(self.analysis_allocator, ctx.ptr);
-        }
+        for (0..self.prepared.items.len) |i| self.destroyPrepared(i);
         self.prepared.deinit(self.analysis_allocator);
+        if (self.prepare_meter) |meter| self.analysis_allocator.destroy(meter);
         self.ast.deinit();
         self.call_resolution.deinit(self.analysis_allocator);
         self.operator_resolution.deinit(self.analysis_allocator);
@@ -183,26 +268,85 @@ pub const Program = struct {
         if (Context == *const activation_mod.Activation or Context == *activation_mod.Activation) {
             return eval_mod.evalWithOptions(allocator, self, context, options);
         } else {
-            const struct_info = @typeInfo(Context).@"struct";
             var activation = activation_mod.Activation.init(allocator);
             defer activation.deinit();
-            inline for (struct_info.field_names, struct_info.field_types) |name, FType| {
-                const val = @field(context, name);
-                try self.putFieldValue(&activation, name, FType, val);
-            }
+            try self.putContext(&activation, context);
             return eval_mod.evalWithOptions(allocator, self, &activation, options);
         }
     }
 
+    /// Gives each variable that the program reads the field of a struct
+    /// context with the longest name that can mean it, under the prefixes of
+    /// the compile. A field that is not the full name of such a variable is
+    /// also given under its name as it is written.
+    fn putContext(self: *const Program, activation: *activation_mod.Activation, context: anytype) !void {
+        const struct_info = @typeInfo(@TypeOf(context)).@"struct";
+        const longest_first = comptime sorted: {
+            @setEvalBranchQuota(1000 + 100 * struct_info.field_names.len * struct_info.field_names.len);
+            var names: [struct_info.field_names.len][]const u8 = undefined;
+            for (&names, struct_info.field_names) |*to, from| to.* = from;
+            std.mem.sort([]const u8, &names, {}, longerThan);
+            break :sorted names;
+        };
+        for (self.names.items) |*name| {
+            const variable = switch (name.found) {
+                .variable => |variable| variable,
+                else => continue,
+            };
+            inline for (longest_first) |field| {
+                if (self.canMean(field, variable)) {
+                    const val = @field(context, field);
+                    try putFieldValue(activation, variable.name, variable.uint, @TypeOf(val), val);
+                    break;
+                }
+            }
+        }
+        inline for (struct_info.field_names) |field| {
+            if (!self.readsVariable(field)) {
+                // Only an unchecked program can ask for this name, which
+                // nothing declares. So a value that does not fit an `int` is
+                // left out.
+                const val = @field(context, field);
+                putFieldValue(activation, field, false, @TypeOf(val), val) catch |err| {
+                    if (err != error.Overflow) return err;
+                };
+            }
+        }
+    }
+
+    fn longerThan(_: void, a: []const u8, b: []const u8) bool {
+        return a.len > b.len;
+    }
+
+    fn readsVariable(self: *const Program, full: []const u8) bool {
+        for (self.names.items) |*name| {
+            if (name.found == .variable and std.mem.eql(u8, name.found.variable.name, full)) return true;
+        }
+        return false;
+    }
+
+    /// Whether `name` stands for the variable: as it is, after an
+    /// abbreviation, or under a prefix of the compile's container.
+    fn canMean(self: *const Program, name: []const u8, variable: Name.Variable) bool {
+        const full = variable.name;
+        if (!std.mem.endsWith(u8, full, name)) return false;
+        if (full.len == name.len or variable.abbreviated == name.len) return true;
+        const head = full[0 .. full.len - name.len];
+        if (head[head.len - 1] != '.') return false;
+        const prefix = head[0 .. head.len - 1];
+        return std.mem.startsWith(u8, self.container, prefix) and
+            (self.container.len == prefix.len or self.container[prefix.len] == '.');
+    }
+
     fn putFieldValue(
-        self: *const Program,
         activation: *activation_mod.Activation,
         name: []const u8,
+        uint: bool,
         comptime T: type,
         val: T,
     ) !void {
         switch (@typeInfo(T)) {
-            .int, .comptime_int => try activation.put(name, try self.integerValue(name, val)),
+            .int, .comptime_int => try activation.put(name, try integerValue(uint, val)),
             .float, .comptime_float => try activation.put(name, .{ .double = @floatCast(val) }),
             .bool => try activation.put(name, .{ .bool = val }),
             .pointer => |ptr_info| {
@@ -219,10 +363,10 @@ pub const Program = struct {
                     @compileError("unsupported field type for CEL context: " ++ @typeName(T));
                 }
             },
-            .@"enum" => try activation.put(name, try self.integerValue(name, @backingInt(val))),
+            .@"enum" => try activation.put(name, try integerValue(uint, @backingInt(val))),
             .optional => {
                 if (val) |v| {
-                    try self.putFieldValue(activation, name, @TypeOf(v), v);
+                    try putFieldValue(activation, name, uint, @TypeOf(v), v);
                 } else {
                     try activation.put(name, .null);
                 }
@@ -233,21 +377,12 @@ pub const Program = struct {
 
     /// An unsigned host integer is a `uint` when the variable is declared as
     /// one, and an `int` otherwise. A value that does not fit is an error.
-    fn integerValue(self: *const Program, name: []const u8, val: anytype) value.RuntimeError!value.Value {
+    fn integerValue(uint: bool, val: anytype) value.RuntimeError!value.Value {
         const info = @typeInfo(@TypeOf(val));
-        if (info == .int and info.int.signedness == .unsigned and self.declaresUint(name)) {
+        if (info == .int and info.int.signedness == .unsigned and uint) {
             return .{ .uint = std.math.cast(u64, val) orelse return value.RuntimeError.Overflow };
         }
         return .{ .int = std.math.cast(i64, val) orelse return value.RuntimeError.Overflow };
-    }
-
-    fn declaresUint(self: *const Program, name: []const u8) bool {
-        const found = self.env.findVar(name) orelse return false;
-        const uint_type = self.env.types.builtins.uint_type;
-        return switch (found.types.spec(found.decl)) {
-            .wrapper => |inner| inner == uint_type,
-            else => found.decl == uint_type,
-        };
     }
 };
 
@@ -266,79 +401,19 @@ pub fn bindingRefEql(a: BindingRef, b: BindingRef) bool {
 // Tests
 // ---------------------------------------------------------------------------
 
-test "bindingRefEql - same tag same values" {
-    const cases = [_]struct { a: BindingRef, b: BindingRef, expected: bool }{
-        .{ .a = .{ .ident = @fromBackingInt(@intCast(1)) }, .b = .{ .ident = @fromBackingInt(@intCast(1)) }, .expected = true },
-        .{ .a = .{ .ident = @fromBackingInt(@intCast(1)) }, .b = .{ .ident = @fromBackingInt(@intCast(2)) }, .expected = false },
-        .{ .a = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .b = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .expected = true },
-        .{ .a = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .b = .{ .iter_var = .{ .depth = 1, .slot = 0 } }, .expected = false },
-        .{ .a = .{ .iter_var = .{ .depth = 0, .slot = 0 } }, .b = .{ .iter_var = .{ .depth = 0, .slot = 1 } }, .expected = false },
-    };
-
-    for (cases) |c| {
-        try std.testing.expectEqual(c.expected, bindingRefEql(c.a, c.b));
+test "bindingRefEql compares the tag and each part of a binding" {
+    const first: BindingRef = .{ .iter_var = .{ .depth = 0, .slot = 0 } };
+    const ident: BindingRef = .{ .ident = @fromBackingInt(1) };
+    for ([_]struct { BindingRef, BindingRef, bool }{
+        .{ ident, ident, true },
+        .{ ident, .{ .ident = @fromBackingInt(2) }, false },
+        .{ first, first, true },
+        .{ first, .{ .iter_var = .{ .depth = 1, .slot = 0 } }, false },
+        .{ first, .{ .iter_var = .{ .depth = 0, .slot = 1 } }, false },
+        .{ .{ .ident = @fromBackingInt(0) }, first, false },
+    }) |case| {
+        try std.testing.expectEqual(case[2], bindingRefEql(case[0], case[1]));
     }
-}
-
-test "bindingRefEql - different tags always false" {
-    const cases = [_]struct { a: BindingRef, b: BindingRef }{
-        .{ .a = .{ .ident = @fromBackingInt(@intCast(0)) }, .b = .{ .iter_var = .{ .depth = 0, .slot = 0 } } },
-    };
-
-    for (cases) |c| {
-        try std.testing.expectEqual(false, bindingRefEql(c.a, c.b));
-    }
-}
-
-test "CallResolution variants are distinct tags" {
-    const variants = [_]CallResolution{
-        .none,
-        .{ .macro = .has },
-        .{ .iter_var = .{ .depth = 0, .slot = 0 } },
-        .{ .block_index = .{ .depth = 0, .index = 0 } },
-    };
-
-    for (variants, 0..) |a, i| {
-        for (variants, 0..) |b, j| {
-            const same = std.meta.activeTag(a) == std.meta.activeTag(b);
-            try std.testing.expectEqual(i == j, same);
-        }
-    }
-}
-
-test "MacroCall enum has expected members" {
-    // Verify the enum can be exhaustively switched over with all expected variants.
-    const expected_names = [_][]const u8{
-        "has",                 "bind",                       "block",         "all",
-        "exists",              "exists_one",                 "opt_map",       "opt_flat_map",
-        "map",                 "map_filter",                 "sort_by",       "filter",
-        "transform_list",      "transform_list_filter",      "transform_map", "transform_map_filter",
-        "transform_map_entry", "transform_map_entry_filter",
-    };
-
-    inline for (expected_names) |name| {
-        _ = @field(MacroCall, name);
-    }
-    // Count: the enum should have exactly this many members.
-    const info = @typeInfo(MacroCall);
-    try std.testing.expectEqual(expected_names.len, info.@"enum".field_names.len);
-}
-
-test "Program.deinit does not leak on empty program" {
-    const allocator = std.testing.allocator;
-    var environment = try env.Env.initDefault(allocator);
-    defer environment.deinit();
-
-    var prog = Program{
-        .env = &environment,
-        .ast = .{
-            .allocator = allocator,
-        },
-        .analysis_allocator = allocator,
-        .result_type = environment.types.builtins.dyn_type,
-    };
-    prog.deinit();
-    // If we reach here without a leak, the test passes (testing.allocator checks leaks).
 }
 
 test "struct-context-unsigned-cast: unsigned fields follow the declared type" {

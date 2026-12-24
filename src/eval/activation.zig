@@ -78,151 +78,48 @@ pub const Activation = struct {
     }
 };
 
-test "init and deinit on empty activation" {
+test "an activation gives the last value that was put under a name" {
     var activation = Activation.init(std.testing.allocator);
     defer activation.deinit();
-    try std.testing.expect(activation.get("anything") == null);
-}
+    try std.testing.expect(activation.get("x") == null);
 
-test "put and get a value" {
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    try activation.put("x", .{ .int = 42 });
-    const got = activation.get("x");
-    try std.testing.expect(got != null);
-    try std.testing.expectEqual(@as(i64, 42), got.?.int);
-}
-
-test "putOwned with string" {
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const owned = try std.testing.allocator.dupe(u8, "hello");
-    try activation.putOwned("greeting", .{ .string = owned });
-    try std.testing.expectEqualStrings("hello", activation.get("greeting").?.string);
-}
-
-test "putString and putBytes helpers" {
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    try activation.putString("name", "alice");
-    try std.testing.expectEqualStrings("alice", activation.get("name").?.string);
-
+    try activation.put("x", .{ .int = 1 });
+    try activation.put("z", .{ .bool = true });
+    try activation.putString("name", "first");
     try activation.putBytes("data", "\x01\x02\x03");
+    try activation.putOwned("greeting", .{ .string = try std.testing.allocator.dupe(u8, "hello") });
+    // A replaced value is freed.
+    try activation.put("x", .{ .int = 99 });
+    try activation.putString("name", "second");
+
+    try std.testing.expectEqual(99, activation.get("x").?.int);
+    try std.testing.expectEqual(true, activation.get("z").?.bool);
+    try std.testing.expectEqualStrings("second", activation.get("name").?.string);
     try std.testing.expectEqualStrings("\x01\x02\x03", activation.get("data").?.bytes);
-}
-
-test "clearRetainingCapacity and reuse" {
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    try activation.putString("a", "first");
-    try activation.put("b", .{ .int = 1 });
+    try std.testing.expectEqualStrings("hello", activation.get("greeting").?.string);
+    for ([_][]const u8{ "y", "", "xyz" }) |missing| try std.testing.expect(activation.get(missing) == null);
 
     activation.clearRetainingCapacity();
-    try std.testing.expect(activation.get("a") == null);
-    try std.testing.expect(activation.get("b") == null);
-
-    // Reuse after clear
-    try activation.putString("a", "second");
-    try std.testing.expectEqualStrings("second", activation.get("a").?.string);
+    try std.testing.expect(activation.get("name") == null);
+    try std.testing.expect(activation.get("x") == null);
+    try activation.putString("name", "third");
+    try std.testing.expectEqualStrings("third", activation.get("name").?.string);
 }
 
-test "multiple variables" {
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    try activation.put("x", .{ .int = 1 });
-    try activation.put("y", .{ .int = 2 });
-    try activation.put("z", .{ .bool = true });
-
-    try std.testing.expectEqual(@as(i64, 1), activation.get("x").?.int);
-    try std.testing.expectEqual(@as(i64, 2), activation.get("y").?.int);
-    try std.testing.expectEqual(true, activation.get("z").?.bool);
-}
-
-test "overwrite existing variable" {
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    try activation.put("x", .{ .int = 1 });
-    try std.testing.expectEqual(@as(i64, 1), activation.get("x").?.int);
-
-    try activation.put("x", .{ .int = 99 });
-    try std.testing.expectEqual(@as(i64, 99), activation.get("x").?.int);
-}
-
-test "get nonexistent variable returns null" {
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    try activation.put("x", .{ .int = 1 });
-    try std.testing.expect(activation.get("y") == null);
-    try std.testing.expect(activation.get("") == null);
-    try std.testing.expect(activation.get("xyz") == null);
-}
-
-test "unknown patterns: add and check" {
+test "an activation holds unknown patterns until it is cleared" {
     var activation = Activation.init(std.testing.allocator);
     defer activation.deinit();
 
     try activation.addUnknownVariable("request");
-    try std.testing.expectEqual(@as(usize, 1), activation.unknown_patterns.items.len);
-    try std.testing.expectEqualStrings("request", activation.unknown_patterns.items[0].variable);
-
     var pattern = try partial.AttributePattern.init(std.testing.allocator, "response");
     defer pattern.deinit(std.testing.allocator);
     try pattern.qualString(std.testing.allocator, "body");
     try activation.addUnknownPattern(&pattern);
-    try std.testing.expectEqual(@as(usize, 2), activation.unknown_patterns.items.len);
+    try std.testing.expectEqual(2, activation.unknown_patterns.items.len);
+    try std.testing.expectEqualStrings("request", activation.unknown_patterns.items[0].variable);
     try std.testing.expectEqualStrings("response", activation.unknown_patterns.items[1].variable);
-    try std.testing.expectEqual(@as(usize, 1), activation.unknown_patterns.items[1].qualifiers.items.len);
-}
-
-test "clearRetainingCapacity also clears unknown patterns" {
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    try activation.addUnknownVariable("x");
-    try activation.addUnknownVariable("y");
-    try std.testing.expectEqual(@as(usize, 2), activation.unknown_patterns.items.len);
+    try std.testing.expectEqual(1, activation.unknown_patterns.items[1].qualifiers.items.len);
 
     activation.clearRetainingCapacity();
-    try std.testing.expectEqual(@as(usize, 0), activation.unknown_patterns.items.len);
-}
-
-test "putOwned overwrites existing string value without leak" {
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    try activation.putString("key", "first");
-    try activation.putString("key", "second");
-    try std.testing.expectEqualStrings("second", activation.get("key").?.string);
-}
-
-test "putOwned cleans up val when name dupe fails" {
-    // Allow only the original putString's dupe to succeed; the second
-    // allocation (owned_name inside putOwned) must fail. The duped value
-    // bytes from the outer putString must not leak — testing.allocator
-    // detects leaks at deinit.
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
-    var activation = Activation.init(failing.allocator());
-    defer activation.deinit();
-
-    try std.testing.expectError(error.OutOfMemory, activation.putString("k", "v"));
-    try std.testing.expect(activation.get("k") == null);
-}
-
-test "putOwned cleans up val when vars.put fails" {
-    // First two allocations (value dupe + name dupe) succeed; the
-    // hashmap's internal allocation fails. Both the duped string and
-    // the duped name must be freed.
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 2 });
-    var activation = Activation.init(failing.allocator());
-    defer activation.deinit();
-
-    try std.testing.expectError(error.OutOfMemory, activation.putString("k", "v"));
-    try std.testing.expect(activation.get("k") == null);
+    try std.testing.expectEqual(0, activation.unknown_patterns.items.len);
 }

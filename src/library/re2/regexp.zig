@@ -30,6 +30,7 @@ const search = @import("search.zig");
 const unicode = @import("unicode.zig");
 const onepass = @import("onepass.zig");
 const max_instructions = @import("../regex_engine.zig").max_instructions;
+const limits = @import("../../eval/limits.zig");
 
 pub const ParseError = parse.ParseError;
 pub const ExecError = exec.Error;
@@ -385,7 +386,7 @@ fn compileInternal(gpa: std.mem.Allocator, expr: []const u8, mode: ast.Flags, lo
 /// `Error.Expr` as a sub-slice of `expr`.
 fn build(gpa: std.mem.Allocator, expr: []const u8, mode: ast.Flags, longest: bool, frag: *?[]const u8) ParseError!Regexp {
     const arena = try gpa.create(std.heap.ArenaAllocator);
-    arena.* = std.heap.ArenaAllocator.init(gpa);
+    arena.* = std.heap.ArenaAllocator.init(limits.arenaChild(gpa));
     errdefer {
         arena.deinit();
         gpa.destroy(arena);
@@ -816,22 +817,17 @@ test "Diagnostic: Go's Error() text, a fragment of the caller's pattern" {
     try std.testing.expectEqualStrings("out of memory", try std.fmt.bufPrint(&buf, "{f}", .{diag}));
 }
 
-test "deinit poisons the Regexp against a second deinit" {
-    var re = try compile(std.testing.allocator, "a+b");
-    try std.testing.expect(!re.isDeinitialized());
-    re.deinit();
-    try std.testing.expect(re.isDeinitialized());
-}
-
-test "Matches.deinit poisons the iterator against reuse" {
+test "deinit poisons a Regexp and an iterator against reuse" {
     var re = try compile(std.testing.allocator, "a");
-    defer re.deinit();
     var scratch = Scratch.init(std.testing.allocator);
     defer scratch.deinit();
     var it = try re.matchesScratch(&scratch, "aa", -1);
     try std.testing.expect(!it.isDeinitialized());
     it.deinit();
     try std.testing.expect(it.isDeinitialized());
+    try std.testing.expect(!re.isDeinitialized());
+    re.deinit();
+    try std.testing.expect(re.isDeinitialized());
 }
 
 fn minInputLen(re: *const ast.Regexp) usize {

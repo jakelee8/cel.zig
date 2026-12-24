@@ -28,78 +28,96 @@ pub const Arguments = struct {
     }
 };
 
-pub fn resolveStaticOverloadScoped(comptime ErrorType: type, self: anytype, name: []const u8, absolute: bool, receiver_style: bool, params: []const types.TypeRef, arguments: Arguments) ErrorType!?StaticResolution() {
-    var names = self.env.candidates(name, absolute);
+/// The static overloads that accept the arguments, over all prefixes and
+/// parents, in the order in which they run. Returns true when the fit can never
+/// refuse the last one for these arguments, so that every later one is hidden.
+/// Each overload is matched from the same state of the type mappings, which is
+/// the state on return.
+pub fn collectStaticOverloads(comptime ErrorType: type, self: anytype, name: []const u8, absolute: bool, receiver_style: bool, params: []const types.TypeRef, arguments: Arguments, out: *InlineList(StaticResolution(), 4)) ErrorType!bool {
+    // A receiver function has no container scope.
+    var names = self.env.candidates(name, absolute or receiver_style);
     defer names.deinit(self.allocator);
-    while (try names.next(self.allocator)) |candidate| {
-        if (try resolveStaticOverload(ErrorType, self, candidate, receiver_style, params, arguments)) |resolved| return resolved;
+    while (try names.next(self.allocator)) |full| {
+        var scope: ?*const env.Env = self.env;
+        var depth: u32 = 0;
+        while (scope) |current| : ({
+            scope = current.parent;
+            depth += 1;
+        }) {
+            for (current.overloads.items, 0..) |*overload, i| {
+                if (overload.receiver_style != receiver_style) continue;
+                if (overload.params.len != params.len) continue;
+                if (!std.mem.eql(u8, overload.name, full)) continue;
+                if (!self.env.admitsOverload(current.types, overload)) continue;
+                // Asked in the state of the mappings on entry: the match
+                // binds a free type to that of the parameter.
+                const fits = try alwaysFits(ErrorType, self, current, overload, params);
+                const mark = self.type_mappings.mark();
+                defer self.type_mappings.rollback(mark);
+                const ref: env.ResolutionRef = .{ .depth = depth, .index = @intCast(i) };
+                const resolved = try matchOverload(ErrorType, self, ref, params, arguments) orelse continue;
+                try out.append(resolved);
+                if (fits) return true;
+            }
+        }
     }
-    return null;
+    return false;
 }
 
-pub fn resolveStaticOverload(comptime ErrorType: type, self: anytype, name: []const u8, receiver_style: bool, params: []const types.TypeRef, arguments: Arguments) ErrorType!?StaticResolution() {
-    return resolveStaticOverloadIn(ErrorType, self, self.env, 0, name, receiver_style, params, arguments);
-}
+/// Matches the overload at `ref`, of the name and the arity of the call, with
+/// the argument types. The mappings of a match stay.
+pub fn matchOverload(comptime ErrorType: type, self: anytype, ref: env.ResolutionRef, params: []const types.TypeRef, arguments: Arguments) ErrorType!?StaticResolution() {
+    const found = self.env.declaredOverload(ref);
+    const overload = found.decl;
 
-pub fn resolveStaticOverloadIn(comptime ErrorType: type, self: anytype, scope: *const env.Env, depth: u32, name: []const u8, receiver_style: bool, params: []const types.TypeRef, arguments: Arguments) ErrorType!?StaticResolution() {
-    for (scope.overloads.items, 0..) |*overload, i| {
-        if (overload.receiver_style != receiver_style) continue;
-        if (!std.mem.eql(u8, overload.name, name)) continue;
-        if (overload.params.len != params.len) continue;
-        if (!self.env.admitsOverload(scope.types, overload)) continue;
+    var instantiations = InlineList(@TypeOf(self.*).TypeMapping, 8).init(self.allocator);
+    defer instantiations.deinit();
+    var candidate_params = InlineList(types.TypeRef, 8).init(self.allocator);
+    defer candidate_params.deinit();
+    try candidate_params.ensureTotalCapacity(overload.params.len);
+    for (overload.params) |param_ty| {
+        const param = try self.env.types.import(found.types, param_ty);
+        try candidate_params.append(try instantiateType(ErrorType, self, param, &instantiations));
+    }
+    const result = try self.env.types.import(found.types, overload.result);
+    const candidate_result = try instantiateType(ErrorType, self, result, &instantiations);
 
-        var instantiations = InlineList(@TypeOf(self.*).TypeMapping, 8).init(self.allocator);
-        defer instantiations.deinit();
-        var candidate_params = InlineList(types.TypeRef, 8).init(self.allocator);
-        defer candidate_params.deinit();
-        try candidate_params.ensureTotalCapacity(overload.params.len);
-        for (overload.params) |param_ty| {
-            const param = try self.env.types.import(scope.types, param_ty);
-            try candidate_params.append(try instantiateType(ErrorType, self, param, &instantiations));
-        }
-        const result = try self.env.types.import(scope.types, overload.result);
-        const candidate_result = try instantiateType(ErrorType, self, result, &instantiations);
-
-        const mark = self.type_mappings.mark();
-        var matched = true;
-        for (candidate_params.items(), params, 0..) |expected, actual, position| {
-            if (!(try self.isAssignableType(expected, actual))) {
-                matched = false;
-                break;
-            }
-            if (position >= overload.denoted_params.len) continue;
-            const declared = overload.denoted_params[position] orelse continue;
-            const wanted = try instantiateType(ErrorType, self, try self.env.types.import(scope.types, declared.type), &instantiations);
-            const given = try denotedAt(ErrorType, self, arguments.at(self.ast, position), declared.depth) orelse {
-                matched = false;
-                break;
-            };
-            if (!(try self.isAssignableType(wanted, given))) {
-                matched = false;
-                break;
-            }
-        }
-        if (!matched) {
-            self.type_mappings.rollback(mark);
-            continue;
-        }
-
+    const mark = self.type_mappings.mark();
+    for (candidate_params.items(), params, 0..) |expected, actual, position| {
+        if (!(try self.isAssignableType(expected, actual))) break;
+        if (position >= overload.denoted_params.len) continue;
+        const declared = overload.denoted_params[position] orelse continue;
+        const wanted = try instantiateType(ErrorType, self, try self.env.types.import(found.types, declared.type), &instantiations);
+        const given = try denotedAt(ErrorType, self, arguments.at(self.ast, position), declared.depth) orelse break;
+        if (!(try self.isAssignableType(wanted, given))) break;
+    } else {
         var denotes: ?types.Denoted = null;
         if (overload.result_denoted) |declared| {
-            const ty = try instantiateType(ErrorType, self, try self.env.types.import(scope.types, declared.type), &instantiations);
+            const ty = try instantiateType(ErrorType, self, try self.env.types.import(found.types, declared.type), &instantiations);
             denotes = .{ .type = try self.substituteType(ty, false), .depth = declared.depth };
         }
         return .{
-            .ref = .{
-                .depth = depth,
-                .index = @intCast(i),
-            },
+            .ref = ref,
             .result = try self.substituteType(candidate_result, false),
             .denotes = denotes,
         };
     }
-    const parent = scope.parent orelse return null;
-    return resolveStaticOverloadIn(ErrorType, self, parent, depth + 1, name, receiver_style, params, arguments);
+    self.type_mappings.rollback(mark);
+    return null;
+}
+
+/// Whether each parameter is `dyn`, a type parameter, or the type of its
+/// argument with no `dyn` and no free type in it.
+fn alwaysFits(comptime ErrorType: type, self: anytype, scope: *const env.Env, overload: *const env.Overload, params: []const types.TypeRef) ErrorType!bool {
+    for (overload.params, params) |declared, actual| {
+        switch (scope.types.spec(declared)) {
+            .dyn, .type_param => continue,
+            else => {},
+        }
+        const param = try self.env.types.import(scope.types, declared);
+        if (param != try self.substituteType(actual, false) or !self.env.types.isExact(param)) return false;
+    }
+    return true;
 }
 
 /// The type that a `type(T)` parameter of `depth` matches `T` with for the
@@ -173,170 +191,38 @@ fn dummyImpl(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.V
     return .{ .bool = true };
 }
 
-test "custom function overload resolves through compile" {
+test "a call takes the overload of its name, style and argument types" {
     var environment = try env.Env.initDefault(std.testing.allocator);
     defer environment.deinit();
+    const t = environment.types;
+    const b = t.builtins;
+    const type_a = try t.typeParamOf("A");
 
-    const b = environment.types.builtins;
-
-    // Register custom function: myFunc(int) -> string
-    _ = try environment.addFunction("myFunc", false, &.{b.int_type}, b.string_type, dummyImpl);
-
-    var program = try checker.compile(std.testing.allocator, &environment, "myFunc(42)");
-    defer program.deinit();
-    try std.testing.expectEqual(b.string_type, program.result_type);
-}
-
-test "custom receiver-style function resolves through compile" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-
-    // Register custom receiver function: string.myMethod() -> bool
-    _ = try environment.addFunction("myMethod", true, &.{b.string_type}, b.bool_type, dummyImpl);
-
-    var program = try checker.compile(std.testing.allocator, &environment, "'hello'.myMethod()");
-    defer program.deinit();
-    try std.testing.expectEqual(b.bool_type, program.result_type);
-}
-
-test "overload resolution picks matching parameter types" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-
-    // Two overloads: convert(int) -> string, convert(string) -> int
-    _ = try environment.addFunction("convert", false, &.{b.int_type}, b.string_type, dummyImpl);
-    _ = try environment.addFunction("convert", false, &.{b.string_type}, b.int_type, dummyImpl);
+    const declarations = [_]struct { name: []const u8, receiver: bool = false, params: []const types.TypeRef, result: types.TypeRef }{
+        .{ .name = "myFunc", .params = &.{b.int_type}, .result = b.string_type },
+        .{ .name = "myMethod", .receiver = true, .params = &.{b.string_type}, .result = b.bool_type },
+        .{ .name = "convert", .params = &.{b.int_type}, .result = b.string_type },
+        .{ .name = "convert", .params = &.{b.string_type}, .result = b.int_type },
+        .{ .name = "multi", .params = &.{ b.int_type, b.string_type }, .result = b.bool_type },
+        .{ .name = "toStr", .params = &.{b.int_type}, .result = b.string_type },
+        .{ .name = "toStr", .receiver = true, .params = &.{b.int_type}, .result = b.bool_type },
+        // `A` takes the type of the argument, in the result too.
+        .{ .name = "first", .params = &.{try t.listOf(type_a)}, .result = type_a },
+        .{ .name = "wrap", .params = &.{type_a}, .result = try t.listOf(type_a) },
+    };
+    for (declarations) |d| _ = try environment.addFunction(d.name, d.receiver, d.params, d.result, dummyImpl);
+    try environment.addVarTyped("nums", try t.listOf(b.int_type));
 
     const cases = [_]struct { expr: []const u8, expected: types.TypeRef }{
+        .{ .expr = "myFunc(42)", .expected = b.string_type },
+        .{ .expr = "'hello'.myMethod()", .expected = b.bool_type },
         .{ .expr = "convert(1)", .expected = b.string_type },
         .{ .expr = "convert('hello')", .expected = b.int_type },
-    };
-    for (cases) |case| {
-        var program = try checker.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        try std.testing.expectEqual(case.expected, program.result_type);
-    }
-}
-
-test "overload resolution with multiple parameters" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-
-    // multi(int, string) -> bool
-    _ = try environment.addFunction("multi", false, &.{ b.int_type, b.string_type }, b.bool_type, dummyImpl);
-
-    var program = try checker.compile(std.testing.allocator, &environment, "multi(1, 'a')");
-    defer program.deinit();
-    try std.testing.expectEqual(b.bool_type, program.result_type);
-}
-
-test "overload resolution rejects mismatched parameter count" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-
-    // Only: singleArg(int) -> bool
-    _ = try environment.addFunction("singleArg", false, &.{b.int_type}, b.bool_type, dummyImpl);
-
-    // Calling with wrong number of args should fail
-    try std.testing.expectError(
-        checker.Error.InvalidCall,
-        checker.compile(std.testing.allocator, &environment, "singleArg(1, 2)"),
-    );
-    try std.testing.expectError(
-        checker.Error.InvalidCall,
-        checker.compile(std.testing.allocator, &environment, "singleArg()"),
-    );
-}
-
-test "overload resolution rejects mismatched parameter type" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-
-    // Only: typedFunc(int) -> bool
-    _ = try environment.addFunction("typedFunc", false, &.{b.int_type}, b.bool_type, dummyImpl);
-
-    // Calling with string should fail
-    try std.testing.expectError(
-        checker.Error.InvalidCall,
-        checker.compile(std.testing.allocator, &environment, "typedFunc('hello')"),
-    );
-}
-
-test "receiver-style vs function-style are distinct overloads" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-
-    // function-style: toStr(int) -> string
-    _ = try environment.addFunction("toStr", false, &.{b.int_type}, b.string_type, dummyImpl);
-    // receiver-style: int.toStr() -> bool (different result to distinguish)
-    _ = try environment.addFunction("toStr", true, &.{b.int_type}, b.bool_type, dummyImpl);
-
-    // function-style call
-    var program1 = try checker.compile(std.testing.allocator, &environment, "toStr(1)");
-    defer program1.deinit();
-    try std.testing.expectEqual(b.string_type, program1.result_type);
-
-    // receiver-style call
-    var program2 = try checker.compile(std.testing.allocator, &environment, "1.toStr()");
-    defer program2.deinit();
-    try std.testing.expectEqual(b.bool_type, program2.result_type);
-}
-
-test "generic type parameter instantiation in custom functions" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-    const type_a = try environment.types.typeParamOf("A");
-    const list_a = try environment.types.listOf(type_a);
-
-    // identity(list(A)) -> A  (extracts element type)
-    _ = try environment.addFunction("first", false, &.{list_a}, type_a, dummyImpl);
-
-    // Call with list(int) -> should resolve A=int, return int
-    try environment.addVarTyped("nums", try environment.types.listOf(b.int_type));
-    var program = try checker.compile(std.testing.allocator, &environment, "first(nums)");
-    defer program.deinit();
-    try std.testing.expectEqual(b.int_type, program.result_type);
-}
-
-test "generic type parameter instantiation with list result" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-    const type_a = try environment.types.typeParamOf("T");
-    const list_t = try environment.types.listOf(type_a);
-
-    // wrap(T) -> list(T)
-    _ = try environment.addFunction("wrap", false, &.{type_a}, list_t, dummyImpl);
-
-    var program = try checker.compile(std.testing.allocator, &environment, "wrap(42)");
-    defer program.deinit();
-    const expected = try environment.types.listOf(b.int_type);
-    try std.testing.expectEqual(expected, program.result_type);
-}
-
-test "stdlib overloads resolve for standard operations" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const b = environment.types.builtins;
-
-    // stdlib provides size() as a receiver on string and list
-    const cases = [_]struct { expr: []const u8, expected: types.TypeRef }{
+        .{ .expr = "multi(1, 'a')", .expected = b.bool_type },
+        .{ .expr = "toStr(1)", .expected = b.string_type },
+        .{ .expr = "1.toStr()", .expected = b.bool_type },
+        .{ .expr = "first(nums)", .expected = b.int_type },
+        .{ .expr = "wrap(42)", .expected = try t.listOf(b.int_type) },
         .{ .expr = "size('hello')", .expected = b.int_type },
         .{ .expr = "'hello'.size()", .expected = b.int_type },
         .{ .expr = "size([1, 2])", .expected = b.int_type },
@@ -346,9 +232,13 @@ test "stdlib overloads resolve for standard operations" {
         .{ .expr = "'hello'.endsWith('lo')", .expected = b.bool_type },
     };
     for (cases) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case.expr});
         var program = try checker.compile(std.testing.allocator, &environment, case.expr);
         defer program.deinit();
         try std.testing.expectEqual(case.expected, program.result_type);
+    }
+    for ([_][]const u8{ "myFunc(1, 2)", "myFunc()", "myFunc('hello')" }) |source| {
+        try std.testing.expectError(checker.Error.InvalidCall, checker.compile(std.testing.allocator, &environment, source));
     }
 }
 

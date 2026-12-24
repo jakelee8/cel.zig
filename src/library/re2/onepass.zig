@@ -14,6 +14,7 @@ const prog = @import("prog.zig");
 const ast = @import("ast.zig");
 const unicode = @import("unicode.zig");
 const max_class_ranges = @import("parse.zig").max_class_ranges;
+const limits = @import("../../eval/limits.zig");
 
 const InstOp = prog.InstOp;
 const Prog = prog.Prog;
@@ -488,7 +489,7 @@ pub fn compileOnePass(gpa: std.mem.Allocator, al: std.mem.Allocator, p: *const P
     // the GC. Under the Regexp's arena they would be pinned for its whole
     // lifetime (and entirely wasted when the program fails to qualify), so
     // only the qualifying program is deep-copied into `al`.
-    var tmp = std.heap.ArenaAllocator.init(gpa);
+    var tmp = std.heap.ArenaAllocator.init(limits.arenaChild(gpa));
     defer tmp.deinit();
     const tal = tmp.allocator();
 

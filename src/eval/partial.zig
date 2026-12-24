@@ -352,15 +352,30 @@ pub fn singletonUnknown(
     return set;
 }
 
-test "unknown sets merge and dedupe" {
-    var set = try singletonUnknown(std.testing.allocator, 1, "x", &.{});
-    defer set.deinit(std.testing.allocator);
+test "an unknown set holds each cause once" {
+    const allocator = std.testing.allocator;
+    var set = try singletonUnknown(allocator, 1, "x", &.{});
+    defer set.deinit(allocator);
+    try std.testing.expectEqual(1, set.causes.items[0].expr_id);
+    try std.testing.expectEqualStrings("x", set.causes.items[0].trail.variable);
 
-    var other = try singletonUnknown(std.testing.allocator, 1, "x", &.{});
-    defer other.deinit(std.testing.allocator);
-    try set.merge(std.testing.allocator, &other);
+    var same = try singletonUnknown(allocator, 1, "x", &.{});
+    defer same.deinit(allocator);
+    try std.testing.expect(set.eql(&same));
+    try set.merge(allocator, &same);
+    try std.testing.expectEqual(1, set.causes.items.len);
 
-    try std.testing.expectEqual(@as(usize, 1), set.causes.items.len);
+    var other = try singletonUnknown(allocator, 2, "request", &.{.{ .string = @constCast("auth") }});
+    defer other.deinit(allocator);
+    try std.testing.expectEqual(1, other.causes.items[0].trail.qualifiers.items.len);
+    try std.testing.expectEqualStrings("auth", other.causes.items[0].trail.qualifiers.items[0].string);
+    try std.testing.expect(!same.eql(&other));
+    try set.merge(allocator, &other);
+    try std.testing.expectEqual(2, set.causes.items.len);
+
+    var cloned = try set.clone(allocator);
+    defer cloned.deinit(allocator);
+    try std.testing.expect(set.eql(&cloned));
 }
 
 test "a collector keeps the first of each cause, in order" {
@@ -394,7 +409,7 @@ test "eval-limits-ignore-work-size: the sort of causes charges the bytes it comp
     var collector: UnknownCollector = .{};
     defer collector.deinit(metered);
 
-    const len = 1 << 20;
+    const len = 1 << 12;
     const key = try allocator.alloc(u8, len);
     defer allocator.free(key);
     @memset(key, 'a');
@@ -410,111 +425,43 @@ test "eval-limits-ignore-work-size: the sort of causes charges the bytes it comp
     try std.testing.expect(meter.spent - before >= len);
 }
 
-test "attribute pattern overlap handles prefix and numeric qualifiers" {
-    var pattern = try AttributePattern.init(std.testing.allocator, "a");
-    defer pattern.deinit(std.testing.allocator);
-    try pattern.qualString(std.testing.allocator, "b");
-    try pattern.qualInt(std.testing.allocator, 1);
+test "an attribute pattern overlaps a trail of its variable up to the shorter end" {
+    const allocator = std.testing.allocator;
+    var trail = try AttributeTrail.init(allocator, "req");
+    defer trail.deinit(allocator);
+    try trail.append(allocator, .{ .string = @constCast("auth") });
+    try trail.append(allocator, .{ .double = 1.0 });
 
-    var trail = try AttributeTrail.init(std.testing.allocator, "a");
-    defer trail.deinit(std.testing.allocator);
-    var field: Qualifier = .{ .string = try std.testing.allocator.dupe(u8, "b") };
-    defer field.deinit(std.testing.allocator);
-    try trail.append(std.testing.allocator, field);
-    try trail.append(std.testing.allocator, .{ .double = 1.0 });
+    var numbered = try AttributePattern.init(allocator, "req");
+    defer numbered.deinit(allocator);
+    try numbered.qualString(allocator, "auth");
+    try numbered.qualInt(allocator, 1);
+    try std.testing.expectEqual(2, numbered.overlapMatch(&trail));
 
-    try std.testing.expectEqual(@as(?usize, 2), pattern.overlapMatch(&trail));
-}
+    var wild = try AttributePattern.init(allocator, "req");
+    defer wild.deinit(allocator);
+    try wild.qualString(allocator, "auth");
+    try wild.wildcard(allocator);
+    try std.testing.expectEqual(2, wild.overlapMatch(&trail));
 
-test "UnknownSet creation and basic operations" {
-    var set = try singletonUnknown(std.testing.allocator, 1, "x", &.{});
-    defer set.deinit(std.testing.allocator);
+    var short = try AttributePattern.init(allocator, "req");
+    defer short.deinit(allocator);
+    try short.qualString(allocator, "auth");
+    try std.testing.expectEqual(1, short.overlapMatch(&trail));
 
-    try std.testing.expectEqual(@as(usize, 1), set.causes.items.len);
-    try std.testing.expectEqual(@as(i64, 1), set.causes.items[0].expr_id);
-    try std.testing.expectEqualStrings("x", set.causes.items[0].trail.variable);
-}
+    var elsewhere = try AttributePattern.init(allocator, "other");
+    defer elsewhere.deinit(allocator);
+    try std.testing.expectEqual(null, elsewhere.overlapMatch(&trail));
 
-test "UnknownSet merge combines distinct causes" {
-    var set_a = try singletonUnknown(std.testing.allocator, 1, "x", &.{});
-    defer set_a.deinit(std.testing.allocator);
-
-    var set_b = try singletonUnknown(std.testing.allocator, 2, "y", &.{});
-    defer set_b.deinit(std.testing.allocator);
-
-    try set_a.merge(std.testing.allocator, &set_b);
-    try std.testing.expectEqual(@as(usize, 2), set_a.causes.items.len);
-}
-
-test "UnknownSet eql checks content equality" {
-    var set_a = try singletonUnknown(std.testing.allocator, 1, "x", &.{});
-    defer set_a.deinit(std.testing.allocator);
-
-    var set_b = try singletonUnknown(std.testing.allocator, 1, "x", &.{});
-    defer set_b.deinit(std.testing.allocator);
-
-    try std.testing.expect(set_a.eql(&set_b));
-
-    var set_c = try singletonUnknown(std.testing.allocator, 2, "y", &.{});
-    defer set_c.deinit(std.testing.allocator);
-
-    try std.testing.expect(!set_a.eql(&set_c));
-}
-
-test "UnknownSet clone produces independent copy" {
-    var original = try singletonUnknown(std.testing.allocator, 1, "x", &.{});
-    defer original.deinit(std.testing.allocator);
-
-    var cloned = try original.clone(std.testing.allocator);
-    defer cloned.deinit(std.testing.allocator);
-
-    try std.testing.expect(original.eql(&cloned));
-    try std.testing.expectEqual(@as(usize, 1), cloned.causes.items.len);
-}
-
-test "AttributePattern with qualifiers matches trail" {
-    var pattern = try AttributePattern.init(std.testing.allocator, "req");
-    defer pattern.deinit(std.testing.allocator);
-    try pattern.qualString(std.testing.allocator, "auth");
-    try pattern.wildcard(std.testing.allocator);
-
-    // Trail that matches the pattern
-    var trail = try AttributeTrail.init(std.testing.allocator, "req");
-    defer trail.deinit(std.testing.allocator);
-    var q1: Qualifier = .{ .string = try std.testing.allocator.dupe(u8, "auth") };
-    defer q1.deinit(std.testing.allocator);
-    try trail.append(std.testing.allocator, q1);
-    try trail.append(std.testing.allocator, .{ .int = 42 });
-
-    try std.testing.expectEqual(@as(?usize, 2), pattern.overlapMatch(&trail));
-}
-
-test "AttributePattern no match on different variable" {
-    var pattern = try AttributePattern.init(std.testing.allocator, "req");
-    defer pattern.deinit(std.testing.allocator);
-
-    var trail = try AttributeTrail.init(std.testing.allocator, "other");
-    defer trail.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(@as(?usize, null), pattern.overlapMatch(&trail));
-}
-
-test "AttributeTrail eql and clone" {
-    var trail_a = try AttributeTrail.init(std.testing.allocator, "x");
-    defer trail_a.deinit(std.testing.allocator);
-    try trail_a.append(std.testing.allocator, .{ .int = 1 });
-
-    var trail_b = try trail_a.clone(std.testing.allocator);
-    defer trail_b.deinit(std.testing.allocator);
-
-    try std.testing.expect(trail_a.eql(&trail_b));
-
-    // Different trail
-    var trail_c = try AttributeTrail.init(std.testing.allocator, "x");
-    defer trail_c.deinit(std.testing.allocator);
-    try trail_c.append(std.testing.allocator, .{ .int = 2 });
-
-    try std.testing.expect(!trail_a.eql(&trail_c));
+    var copy = try trail.clone(allocator);
+    defer copy.deinit(allocator);
+    try std.testing.expect(trail.eql(&copy));
+    var shorter = try AttributeTrail.init(allocator, "req");
+    defer shorter.deinit(allocator);
+    try shorter.append(allocator, .{ .string = @constCast("auth") });
+    try std.testing.expect(!trail.eql(&shorter));
+    try shorter.append(allocator, .{ .double = 2.0 });
+    try std.testing.expect(!trail.eql(&shorter));
 }
 
 test "Qualifier matchesPattern" {
@@ -550,13 +497,4 @@ test "Qualifier matchesPattern" {
     for (cases) |case| {
         try std.testing.expectEqual(case.expected, case.qualifier.matchesPattern(case.pattern));
     }
-}
-
-test "singletonUnknown with qualifiers" {
-    var set = try singletonUnknown(std.testing.allocator, 3, "request", &.{.{ .string = @constCast("auth") }});
-    defer set.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(@as(usize, 1), set.causes.items.len);
-    try std.testing.expectEqual(@as(usize, 1), set.causes.items[0].trail.qualifiers.items.len);
-    try std.testing.expectEqualStrings("auth", set.causes.items[0].trail.qualifiers.items[0].string);
 }

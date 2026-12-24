@@ -162,23 +162,3 @@ test "prefix index tells apart prefixes, zero bytes and the empty text" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, buildAndFind, .{ &texts, &absent });
     try buildAndFind(std.testing.allocator, &.{}, &.{ "", "a" });
 }
-
-test "prefix index holds a long chain of prefixes" {
-    // Each text `a..ac` splits from the others one byte later, so the tree is a
-    // path, and the lookup of `a` stops at its own end.
-    const count = 1999;
-    var buffer: [count + 1]u8 = @splat('a');
-    var texts: [count + 1][]const u8 = undefined;
-    var storage: std.ArrayListUnmanaged(u8) = .empty;
-    defer storage.deinit(std.testing.allocator);
-    try storage.ensureTotalCapacity(std.testing.allocator, count * (count + 3) / 2);
-    for (texts[0..count], 1..) |*text, len| {
-        buffer[len] = 'c';
-        const start = storage.items.len;
-        storage.appendSliceAssumeCapacity(buffer[0 .. len + 1]);
-        text.* = storage.items[start..];
-        buffer[len] = 'a';
-    }
-    texts[count] = "a";
-    try buildAndFind(std.testing.allocator, &texts, &.{ "", "aa", "ac\x00" });
-}

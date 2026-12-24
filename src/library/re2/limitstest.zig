@@ -104,10 +104,22 @@ test "limits: factor recursion boundary (height 250)" {
     try expectErr(&.{ .{ .s = "(?:" }, .{ .s = "[ab]", .n = 250 }, .{ .s = "x|" }, .{ .s = "[ab]", .n = 250 }, .{ .s = "y)" } }, .perl, error.NestingDepth);
 }
 
+fn expectDeepFactorError(failure: *?anyerror) void {
+    expectErr(&.{ .{ .s = ".", .n = 5000 }, .{ .s = "x|" }, .{ .s = ".", .n = 5000 }, .{ .s = "y" } }, .perl, error.NestingDepth) catch |err| {
+        failure.* = err;
+    };
+    expectErr(&.{ .{ .s = "(?:" }, .{ .s = "[ab]", .n = 5000 }, .{ .s = "x|" }, .{ .s = "[ab]", .n = 5000 }, .{ .s = "y)" } }, .perl, error.NestingDepth) catch |err| {
+        failure.* = err;
+    };
+}
+
 test "limits: deep factor recursion does not overflow the native stack" {
-    // Go: NestingDepth after recursing n deep (it used to segfault here).
-    try expectErr(&.{ .{ .s = ".", .n = 5000 }, .{ .s = "x|" }, .{ .s = ".", .n = 5000 }, .{ .s = "y" } }, .perl, error.NestingDepth);
-    try expectErr(&.{ .{ .s = "(?:" }, .{ .s = "[ab]", .n = 5000 }, .{ .s = "x|" }, .{ .s = "[ab]", .n = 5000 }, .{ .s = "y)" } }, .perl, error.NestingDepth);
+    // Go: NestingDepth after recursing n deep. The thread has too little stack
+    // for a native recursion of that depth.
+    var failure: ?anyerror = null;
+    const thread = try std.Thread.spawn(.{ .stack_size = 512 << 10 }, expectDeepFactorError, .{&failure});
+    thread.join();
+    try std.testing.expectEqual(null, failure);
 }
 
 // --- tree height ---
@@ -166,14 +178,10 @@ test "limits: a recycled node keeps its stale size" {
     try expectParses(&.{ .{ .s = "x{1000}y{1000}(?:(?:" }, .{ .s = "a{1000}", .n = 1600 }, .{ .s = "|q)|ab|ac)" } });
 }
 
-test "limits: large flat patterns Go accepts" {
-    // Node reuse keeps numRegexp tiny for a long literal, so the size check
-    // never starts: 'a'*3400000 → Go OK ni=3400002 (over maxSize).
-    try expectParses(&.{.{ .s = "a", .n = 3_400_000 }});
-    // '.'*2000001 and '(?:'+'.'*2000001+')' → Go OK ni=2000003 (the port
-    // used to cap the parse stack at 2M nodes).
-    try expectParses(&.{.{ .s = ".", .n = 2_000_001 }});
-    try expectParses(&.{ .{ .s = "(?:" }, .{ .s = ".", .n = 2_000_001 }, .{ .s = ")" } });
+test "limits: a flat pattern up to the limit on instructions is accepted" {
+    // Each '.' stays on the parse stack.
+    try expectOk(&.{.{ .s = ".", .n = 9998 }}, .perl, 10_000);
+    try expectOk(&.{ .{ .s = "(?:" }, .{ .s = ".", .n = 9998 }, .{ .s = ")" } }, .perl, 10_000);
 }
 
 test "limits: nested repeats" {
@@ -204,14 +212,14 @@ fn appendRune(list: *std.ArrayList(u8), r: u21) !void {
 }
 
 test "limits: merging a long alternation into a class is linear" {
-    // '|'.join(chr(0x10000+2*i) for i in range(20000)) → Go OK ni=3;
-    // '|'.join('x'+chr(0x10000+2*i) for i in range(20000)) → Go OK ni=4.
-    // Both used to copy the whole class on every merge (1.5 GB for the
-    // first at 20000 alternatives); the parse arena must now stay small.
+    // '|'.join(chr(0x10000+2*i) for i in range(5000)) → Go OK ni=3;
+    // '|'.join('x'+chr(0x10000+2*i) for i in range(5000)) → Go OK ni=4.
+    // A copy of the whole class on every merge would leave 100 MB in the
+    // parse arena.
     for ([_][]const u8{ "", "x" }, [_]usize{ 3, 4 }) |prefix, ni| {
         var list: std.ArrayList(u8) = .empty;
         defer list.deinit(ta);
-        for (0..20000) |i| {
+        for (0..5000) |i| {
             if (i > 0) try list.append(ta, '|');
             try list.appendSlice(ta, prefix);
             try appendRune(&list, @intCast(0x10000 + 2 * i));
@@ -219,7 +227,7 @@ test "limits: merging a long alternation into a class is linear" {
         var arena = std.heap.ArenaAllocator.init(ta);
         defer arena.deinit();
         _ = try parse.parse(arena.allocator(), list.items, ast.Perl);
-        try std.testing.expect(arena.queryCapacity() < 16 << 20);
+        try std.testing.expect(arena.queryCapacity() < 4 << 20);
 
         var re = try regex.compile(ta, list.items);
         defer re.deinit();

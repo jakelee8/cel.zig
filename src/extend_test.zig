@@ -13,6 +13,10 @@ fn stub(_: std.mem.Allocator, _: []const cel.Value) cel.env.EvalError!cel.Value 
     return .{ .int = 1 };
 }
 
+fn emptyList(_: std.mem.Allocator, _: []const cel.Value) cel.env.EvalError!cel.Value {
+    return .{ .list = .empty };
+}
+
 fn oneAndAHalf(allocator: std.mem.Allocator, _: []const cel.Value) cel.env.EvalError!cel.Value {
     var out: cel.Value = .{ .list = .empty };
     errdefer out.deinit(allocator);
@@ -207,7 +211,7 @@ test "a late overload with a type deeper than the limit on derived types" {
 
     var deep = parent.types.builtins.int_type;
     for (0..300) |_| deep = try parent.types.listOf(deep);
-    _ = try parent.addFunction("deep", false, &.{}, deep, oneAndAHalf);
+    _ = try parent.addFunction("deep", false, &.{}, deep, emptyList);
     _ = try parent.addFunction("take", false, &.{deep}, parent.types.builtins.int_type, stub);
     try parent.addVarTyped("d", deep);
 
@@ -262,10 +266,10 @@ test "late message fields and enums of the parent" {
             try expectTrueWith(&unchecked, &activation);
         }
         // An evaluation and a decoding add no type.
-        const held = child.types.items.items.len;
+        const held = child.types.items.len;
         var decoded = try protobuf.decodeMessage(gpa, &child, "acme.M", &wire);
         defer decoded.deinit(gpa);
-        try std.testing.expectEqual(held, child.types.items.items.len);
+        try std.testing.expectEqual(held, child.types.items.len);
         try std.testing.expectEqual(@as(f64, 1.5), decoded.message.fields.items[0].value.list.items[0].double);
         try std.testing.expectEqualStrings("acme.Late", decoded.message.fields.items[1].value.enum_value.type_name);
 

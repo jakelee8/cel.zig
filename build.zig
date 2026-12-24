@@ -147,8 +147,12 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&b.addRunArtifact(fuzz_tests).step);
     test_step.dependOn(&b.addRunArtifact(perf_regression_tests).step);
-    if (!freestanding) addRegexPrograms(b, target, test_step);
+    if (!freestanding) {
+        addRegexPrograms(b, target, test_step);
+        addReadmeStep(b, target, optimize, cel_mod, test_step);
+    }
     addRegexSizes(b, target);
+    addFuzzStep(b, fuzz_tests.root_module);
 
     addConformanceStep(b, target, optimize, cel_mod);
 
@@ -189,6 +193,50 @@ pub fn build(b: *std.Build) void {
 
     const custom_lib_example_step = b.step("example-custom-library", "Run custom library example");
     custom_lib_example_step.dependOn(&b.addRunArtifact(custom_lib_example_exe).step);
+}
+
+/// Adds `test-readme`, which compiles and runs the Zig examples of the README,
+/// and makes `test` do so too.
+fn addReadmeStep(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    cel_mod: *std.Build.Module,
+    test_step: *std.Build.Step,
+) void {
+    const generator = b.addExecutable(.{
+        .name = "readme-examples",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/readme_examples.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const generate = b.addRunArtifact(generator);
+    generate.addFileArg(b.path("README.md"));
+    const examples = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = generate.addOutputFileArg("readme_examples.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    examples.root_module.addImport("cel", cel_mod);
+    const run = b.addRunArtifact(examples);
+    b.step("test-readme", "Compile and run the Zig examples of the README").dependOn(&run.step);
+    test_step.dependOn(&run.step);
+}
+
+/// Adds `fuzz`, which runs the fuzz targets of `test/fuzz.zig`, or the one of
+/// `-Dfuzz-target`. It fuzzes with `--fuzz`, and else runs each target once.
+fn addFuzzStep(b: *std.Build, module: *std.Build.Module) void {
+    const step = b.step("fuzz", "Run the fuzz targets, with --fuzz as fuzzers");
+    const Target = enum { lexer, parser, eval };
+    const chosen = b.option(Target, "fuzz-target", "The one target of `fuzz`");
+    const filter = if (chosen) |name| b.fmt("fuzz {s}", .{@tagName(name)}) else "fuzz ";
+    // The self-hosted backend writes no coverage for the fuzzer to read.
+    const tests = b.addTest(.{ .root_module = module, .filters = b.dupeStrings(&.{filter}), .use_llvm = true });
+    step.dependOn(&b.addRunArtifact(tests).step);
 }
 
 /// Runs `test/regex_program.zig` in each build of the regex engines, and checks

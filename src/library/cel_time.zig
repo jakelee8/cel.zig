@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const go_number = @import("../util/go_number.zig");
 
 pub const Error = error{
     InvalidDuration,
@@ -171,7 +172,8 @@ pub fn parseTimestamp(text: []const u8) Error!Timestamp {
     if (text[16] != ':') return Error.InvalidTimestamp;
     const second = try parseFixedInt(text, 17, 2, Error.InvalidTimestamp);
 
-    if (year < 1 or year > 9999) return Error.InvalidTimestamp;
+    // Year 0 counts when the offset brings the instant into year 1, which the
+    // range of the result checks.
     if (month < 1 or month > 12) return Error.InvalidTimestamp;
     if (day < 1 or day > daysInMonth(year, @intCast(month))) return Error.InvalidTimestamp;
     if (hour > 23 or minute > 59 or second > 59) return Error.InvalidTimestamp;
@@ -186,16 +188,7 @@ pub fn parseTimestamp(text: []const u8) Error!Timestamp {
         nanos = try parseFractionalNanos(text[frac_start..index]);
     }
 
-    // RFC 3339 mandates the trailing offset start with `Z`, `+`, or `-`.
-    // parseTimeZoneOffset is more permissive (it also accepts bare `HH:MM`
-    // for the timestamp selector argument), so check the leading byte here.
-    const offset_text = text[index..];
-    if (offset_text.len == 0) return Error.InvalidTimestamp;
-    switch (offset_text[0]) {
-        'Z', '+', '-' => {},
-        else => return Error.InvalidTimestamp,
-    }
-    const offset_seconds = parseTimeZoneOffset(offset_text) catch return Error.InvalidTimestamp;
+    const offset_seconds = try rfc3339Offset(text[index..]);
     const day_count = daysFromCivil(year, @intCast(month), @intCast(day));
     const day_seconds = (@as(i64, hour) * 3600) + (@as(i64, minute) * 60) + @as(i64, second);
     const utc_seconds = std.math.sub(i64, std.math.add(i64, day_count * seconds_per_day, day_seconds) catch return Error.Overflow, offset_seconds) catch return Error.Overflow;
@@ -237,9 +230,21 @@ pub fn formatTimestamp(allocator: std.mem.Allocator, ts: Timestamp) ![]u8 {
     });
 }
 
-pub fn parseTimeZone(text: ?[]const u8) Error!i32 {
-    if (text == null) return 0;
-    return parseTimeZoneOffset(text.?);
+/// The offset that the name of a zone spells, as cel-go reads it: `UTC`,
+/// nothing, or hours and minutes around a `:`. Null for a name whose zone is
+/// read from a file.
+pub fn fixedOffset(name: []const u8) Error!?i32 {
+    const colon = std.mem.indexOfScalar(u8, name, ':') orelse {
+        // `GMT` also where there is no file of it.
+        if (name.len == 0 or std.mem.eql(u8, name, "UTC") or std.mem.eql(u8, name, "GMT")) return 0;
+        return null;
+    };
+    const hours = go_number.parseInt(i64, name[0..colon]) catch return Error.UnsupportedTimeZone;
+    const minutes = go_number.parseInt(i64, name[colon + 1 ..]) catch return Error.UnsupportedTimeZone;
+    if (hours < -23 or hours > 23 or minutes < 0 or minutes > 59) return Error.UnsupportedTimeZone;
+    // The sign of the text also holds for the minutes, of `-00:30` too.
+    const total = if (name[0] == '-') hours * 60 - minutes else hours * 60 + minutes;
+    return @intCast(total * 60);
 }
 
 pub fn timestampFields(ts: Timestamp, timezone: ?[]const u8) Error!DateTimeFields {
@@ -368,42 +373,19 @@ fn parseFixedInt(text: []const u8, start: usize, len: usize, invalid: Error) Err
 }
 
 fn resolveTimeZoneOffsetAt(text: ?[]const u8, unix_seconds: i64) Error!i32 {
-    if (text == null) return 0;
-    return parseTimeZoneOffset(text.?) catch |err| switch (err) {
-        Error.UnsupportedTimeZone => try loadNamedTimeZoneOffset(text.?, unix_seconds),
-        else => return err,
-    };
+    const name = text orelse return 0;
+    return try fixedOffset(name) orelse try loadNamedTimeZoneOffset(name, unix_seconds);
 }
 
-/// Parses a timezone offset.
-///
-/// Accepts the forms cel-spec requires for the second argument of timestamp
-/// selectors (e.g. `ts.getHours('02:00')`):
-///   - `Z` / `UTC` / `GMT` → 0
-///   - `±HH:MM` → signed offset
-///   - `HH:MM`  → positive offset (cel-spec / cel-go behavior)
-///
-/// Note: `parseTimestamp` calls this with the trailing portion of an RFC 3339
-/// timestamp, which is *not* allowed to omit the sign. That stricter check is
-/// enforced at the parseTimestamp boundary, not here.
-fn parseTimeZoneOffset(text: []const u8) Error!i32 {
-    if (text.len == 1 and text[0] == 'Z') return 0;
-    if (std.mem.eql(u8, text, "UTC") or std.mem.eql(u8, text, "GMT")) return 0;
-
-    if (text.len != 5 and text.len != 6) return Error.UnsupportedTimeZone;
-    var sign: i32 = 1;
-    var start: usize = 0;
-    if (text[0] == '+' or text[0] == '-') {
-        sign = if (text[0] == '-') -1 else 1;
-        start = 1;
-    }
-    if (text.len - start != 5 or text[start + 2] != ':') return Error.UnsupportedTimeZone;
-
-    const hours = parseFixedInt(text, start, 2, Error.UnsupportedTimeZone) catch return Error.UnsupportedTimeZone;
-    const minutes = parseFixedInt(text, start + 3, 2, Error.UnsupportedTimeZone) catch return Error.UnsupportedTimeZone;
-    if (hours > 23 or minutes > 59) return Error.UnsupportedTimeZone;
-    const total: i32 = (hours * 3600) + (minutes * 60);
-    return sign * total;
+/// The `Z`, `+HH:MM` or `-HH:MM` at the end of an RFC 3339 timestamp.
+fn rfc3339Offset(text: []const u8) Error!i32 {
+    if (std.mem.eql(u8, text, "Z")) return 0;
+    if (text.len != 6 or (text[0] != '+' and text[0] != '-') or text[3] != ':') return Error.InvalidTimestamp;
+    const hours = try parseFixedInt(text, 1, 2, Error.InvalidTimestamp);
+    const minutes = try parseFixedInt(text, 4, 2, Error.InvalidTimestamp);
+    if (hours > 23 or minutes > 59) return Error.InvalidTimestamp;
+    const total = hours * 3600 + minutes * 60;
+    return if (text[0] == '-') -total else total;
 }
 
 fn loadNamedTimeZoneOffset(name: []const u8, unix_seconds: i64) Error!i32 {
@@ -437,15 +419,241 @@ fn loadNamedTimeZoneOffsetFromDisk(name: []const u8, unix_seconds: i64) Error!i3
             if (rc <= 0) break;
             len += @intCast(rc);
         }
-        return parseTzifOffset(buffer[0..len], unix_seconds);
+        return (try Zone.parse(buffer[0..len])).offsetAt(unix_seconds);
     }
     return Error.UnsupportedTimeZone;
 }
 
-fn parseTzifOffset(data: []const u8, unix_seconds: i64) Error!i32 {
-    const section = try selectTzifSection(data);
-    return readTzifOffset(data, section, unix_seconds);
-}
+/// A zone of a TZif file as Go reads it: its transitions, and the rule of its
+/// footer, which answers after the last one.
+const Zone = struct {
+    /// The times of the transitions, each of `time_size` bytes.
+    times: []const u8,
+    /// The index in `infos` of each transition.
+    indexes: []const u8,
+    /// The local time types, of 6 bytes each: an offset, whether it is of
+    /// daylight saving, and a name that nothing reads.
+    infos: []const u8,
+    time_size: u8,
+    /// Null for a version 1 file and for an empty footer, after which the
+    /// last transition stays.
+    rule: ?Rule,
+
+    fn parse(data: []const u8) Error!Zone {
+        const first = try parseTzifHeader(data, 0);
+        var section = first;
+        var time_size: u8 = 4;
+        if (first.version >= '2') {
+            section = try parseTzifHeader(data, try skipTzifData(data, first.next, first.counts, 4));
+            time_size = 8;
+        }
+        const counts = section.counts;
+        const end = try skipTzifData(data, section.next, counts, time_size);
+        if (counts.typecnt == 0) return Error.UnsupportedTimeZone;
+        const indexes_at = section.next + counts.timecnt * time_size;
+        const infos_at = indexes_at + counts.timecnt;
+        var zone: Zone = .{
+            .times = data[section.next..indexes_at],
+            .indexes = data[indexes_at..infos_at],
+            .infos = data[infos_at..][0 .. @as(usize, counts.typecnt) * 6],
+            .time_size = time_size,
+            .rule = null,
+        };
+        for (zone.indexes) |index| {
+            if (index >= counts.typecnt) return Error.UnsupportedTimeZone;
+        }
+        const footer = data[end..];
+        if (time_size == 8 and footer.len > 2 and footer[0] == '\n' and footer[footer.len - 1] == '\n') {
+            zone.rule = try Rule.parse(footer[1 .. footer.len - 1]);
+        }
+        return zone;
+    }
+
+    fn transition(self: Zone, i: usize) i64 {
+        return if (self.time_size == 8)
+            std.mem.readInt(i64, self.times[i * 8 ..][0..8], .big)
+        else
+            std.mem.readInt(i32, self.times[i * 4 ..][0..4], .big);
+    }
+
+    fn offsetOfType(self: Zone, index: usize) i32 {
+        return std.mem.readInt(i32, self.infos[index * 6 ..][0..4], .big);
+    }
+
+    fn isDaylight(self: Zone, index: usize) bool {
+        return self.infos[index * 6 + 4] != 0;
+    }
+
+    fn offsetAt(self: Zone, unix_seconds: i64) i32 {
+        const count = self.indexes.len;
+        if (count != 0 and unix_seconds < self.transition(0)) return self.offsetOfType(self.firstType());
+        // The number of transitions that are not after the time.
+        var low: usize = 0;
+        var high: usize = count;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.transition(middle) <= unix_seconds) low = middle + 1 else high = middle;
+        }
+        if (low == count) {
+            if (self.rule) |rule| return rule.offsetAt(unix_seconds);
+        }
+        return self.offsetOfType(if (count == 0) 0 else self.indexes[low - 1]);
+    }
+
+    /// The type of the times before the first transition, by
+    /// `lookupFirstZone` of Go.
+    fn firstType(self: Zone) usize {
+        const types_len = self.infos.len / 6;
+        if (std.mem.indexOfScalar(u8, self.indexes, 0) == null) return 0;
+        if (self.isDaylight(self.indexes[0])) {
+            var i: usize = self.indexes[0];
+            while (i > 0) {
+                i -= 1;
+                if (!self.isDaylight(i)) return i;
+            }
+        }
+        for (0..types_len) |i| {
+            if (!self.isDaylight(i)) return i;
+        }
+        return 0;
+    }
+};
+
+/// The rule of the footer of a TZif file, a POSIX `TZ` text, read by `tzset`
+/// of Go. An offset is in seconds east of UTC.
+const Rule = struct {
+    standard: i32,
+    daylight: ?Daylight,
+
+    const Daylight = struct { offset: i32, start: Day, end: Day };
+
+    /// A day of each year and a local time on it.
+    const Day = struct {
+        date: union(enum) {
+            /// 1 to 365, February 29 not counted.
+            julian: u16,
+            /// 0 to 365.
+            day_of_year: u16,
+            /// The `week`th `weekday` of a month, the 5th as the last.
+            weekday: struct { month: u8, week: u8, weekday: u8 },
+        },
+        time: i32,
+
+        /// The seconds from the start of `year` to the day and time, in a
+        /// zone of `offset`.
+        fn secondsOfYear(self: Day, year: i32, offset: i32) i64 {
+            const day: i64 = switch (self.date) {
+                .julian => |day| day - 1 + @intFromBool(isLeapYear(year) and day >= 60),
+                .day_of_year => |day| day,
+                .weekday => |rule| blk: {
+                    const first = daysFromCivil(year, rule.month, 1);
+                    // Day 0 of 1970 is a Thursday.
+                    var day = positiveMod(rule.weekday - positiveMod(first + 4, 7), 7);
+                    var week: u8 = 1;
+                    while (week < rule.week and day + 7 < daysInMonth(year, rule.month)) : (week += 1) day += 7;
+                    break :blk first - daysFromCivil(year, 1, 1) + day;
+                },
+            };
+            return day * seconds_per_day + self.time - offset;
+        }
+    };
+
+    fn offsetAt(self: Rule, unix_seconds: i64) i32 {
+        const daylight = self.daylight orelse return self.standard;
+        const days = floorDiv(unix_seconds, seconds_per_day);
+        const year = civilFromDays(days).year;
+        // As Go counts the second of the year, a day less before 1970.
+        const second = (days - daysFromCivil(year, 1, 1)) * seconds_per_day + @rem(unix_seconds, seconds_per_day);
+        const start = daylight.start.secondsOfYear(year, self.standard);
+        const end = daylight.end.secondsOfYear(year, daylight.offset);
+        // South of the equator, daylight saving ends before it starts.
+        const inside = if (start <= end) second >= start and second < end else second >= start or second < end;
+        return if (inside) daylight.offset else self.standard;
+    }
+
+    fn parse(footer: []const u8) Error!Rule {
+        var text = footer;
+        try skipName(&text);
+        // The text counts the other way: from local time to UTC.
+        var rule: Rule = .{ .standard = -try parseOffset(&text), .daylight = null };
+        if (text.len == 0 or text[0] == ',') return rule;
+        try skipName(&text);
+        const offset = if (text.len == 0 or text[0] == ',') rule.standard + 3600 else -try parseOffset(&text);
+        // The rules of the United States, when there is none.
+        var rules: []const u8 = if (text.len == 0) ",M3.2.0,M11.1.0" else text;
+        if (rules[0] != ',' and rules[0] != ';') return Error.UnsupportedTimeZone;
+        rules = rules[1..];
+        const start = try parseDay(&rules);
+        if (rules.len == 0 or rules[0] != ',') return Error.UnsupportedTimeZone;
+        rules = rules[1..];
+        const end = try parseDay(&rules);
+        if (rules.len != 0) return Error.UnsupportedTimeZone;
+        rule.daylight = .{ .offset = offset, .start = start, .end = end };
+        return rule;
+    }
+
+    /// An abbreviation: three bytes or more without a digit, a sign or a
+    /// comma, or any text between `<` and `>`.
+    fn skipName(text: *[]const u8) Error!void {
+        if (std.mem.startsWith(u8, text.*, "<")) {
+            const close = std.mem.indexOfScalar(u8, text.*, '>') orelse return Error.UnsupportedTimeZone;
+            text.* = text.*[close + 1 ..];
+            return;
+        }
+        const len = std.mem.indexOfAny(u8, text.*, "0123456789,-+") orelse text.len;
+        if (len < 3) return Error.UnsupportedTimeZone;
+        text.* = text.*[len..];
+    }
+
+    fn parseNumber(text: *[]const u8, min: u16, max: u16) Error!u16 {
+        var number: u16 = 0;
+        var len: usize = 0;
+        while (len < text.len and std.ascii.isDigit(text.*[len])) : (len += 1) {
+            number = number * 10 + (text.*[len] - '0');
+            if (number > max) return Error.UnsupportedTimeZone;
+        }
+        if (len == 0 or number < min) return Error.UnsupportedTimeZone;
+        text.* = text.*[len..];
+        return number;
+    }
+
+    fn skipByte(text: *[]const u8, byte: u8) bool {
+        if (text.len == 0 or text.*[0] != byte) return false;
+        text.* = text.*[1..];
+        return true;
+    }
+
+    /// `[+|-]h[:mm[:ss]]`, in seconds. Up to a week of hours, as tzcode
+    /// allows.
+    fn parseOffset(text: *[]const u8) Error!i32 {
+        const negative = skipByte(text, '-');
+        if (!negative) _ = skipByte(text, '+');
+        var seconds: i32 = @as(i32, try parseNumber(text, 0, 24 * 7)) * 3600;
+        if (skipByte(text, ':')) {
+            seconds += @as(i32, try parseNumber(text, 0, 59)) * 60;
+            if (skipByte(text, ':')) seconds += try parseNumber(text, 0, 59);
+        }
+        return if (negative) -seconds else seconds;
+    }
+
+    fn parseDay(text: *[]const u8) Error!Day {
+        var day: Day = .{ .date = undefined, .time = 2 * 3600 };
+        if (skipByte(text, 'J')) {
+            day.date = .{ .julian = try parseNumber(text, 1, 365) };
+        } else if (skipByte(text, 'M')) {
+            const month: u8 = @intCast(try parseNumber(text, 1, 12));
+            if (!skipByte(text, '.')) return Error.UnsupportedTimeZone;
+            const week: u8 = @intCast(try parseNumber(text, 1, 5));
+            if (!skipByte(text, '.')) return Error.UnsupportedTimeZone;
+            const weekday: u8 = @intCast(try parseNumber(text, 0, 6));
+            day.date = .{ .weekday = .{ .month = month, .week = week, .weekday = weekday } };
+        } else {
+            day.date = .{ .day_of_year = try parseNumber(text, 0, 365) };
+        }
+        if (skipByte(text, '/')) day.time = try parseOffset(text);
+        return day;
+    }
+};
 
 const TzifCounts = struct {
     ttisgmtcnt: u32,
@@ -455,30 +663,6 @@ const TzifCounts = struct {
     typecnt: u32,
     charcnt: u32,
 };
-
-const TzifSection = struct {
-    offset: usize,
-    counts: TzifCounts,
-    is64: bool,
-};
-
-fn selectTzifSection(data: []const u8) Error!TzifSection {
-    const first = try parseTzifHeader(data, 0);
-    if (first.version >= '2') {
-        const second_header_offset = try skipTzifData(data, first.next, first.counts, false);
-        const second = try parseTzifHeader(data, second_header_offset);
-        return .{
-            .offset = second.next,
-            .counts = second.counts,
-            .is64 = true,
-        };
-    }
-    return .{
-        .offset = first.next,
-        .counts = first.counts,
-        .is64 = false,
-    };
-}
 
 fn parseTzifHeader(data: []const u8, offset: usize) Error!struct {
     version: u8,
@@ -501,70 +685,18 @@ fn parseTzifHeader(data: []const u8, offset: usize) Error!struct {
     };
 }
 
-fn skipTzifData(data: []const u8, offset: usize, counts: TzifCounts, is64: bool) Error!usize {
-    const time_size: usize = if (is64) 8 else 4;
-    const leap_size: usize = if (is64) 12 else 8;
-
-    var cursor = offset;
-    cursor += counts.timecnt * time_size;
-    cursor += counts.timecnt;
-    cursor += counts.typecnt * 6;
-    cursor += counts.charcnt;
-    cursor += counts.leapcnt * leap_size;
-    cursor += counts.ttisstdcnt;
-    cursor += counts.ttisgmtcnt;
-    if (cursor > data.len) return Error.UnsupportedTimeZone;
-    return cursor;
-}
-
-fn readTzifOffset(data: []const u8, section: TzifSection, unix_seconds: i64) Error!i32 {
-    const time_size: usize = if (section.is64) 8 else 4;
-    const transitions_offset = section.offset;
-    const indexes_offset = transitions_offset + section.counts.timecnt * time_size;
-    const infos_offset = indexes_offset + section.counts.timecnt;
-    if (infos_offset + section.counts.typecnt * 6 > data.len) return Error.UnsupportedTimeZone;
-    if (section.counts.typecnt == 0) return Error.UnsupportedTimeZone;
-
-    var type_index: usize = chooseInitialTzifType(data, infos_offset, section.counts.typecnt);
-    var i: usize = 0;
-    while (i < section.counts.timecnt) : (i += 1) {
-        const transition = if (section.is64)
-            try readI64BE(data, transitions_offset + i * 8)
-        else
-            @as(i64, try readI32BE(data, transitions_offset + i * 4));
-        if (unix_seconds < transition) break;
-        const idx_offset = indexes_offset + i;
-        if (idx_offset >= data.len) return Error.UnsupportedTimeZone;
-        type_index = data[idx_offset];
-    }
-
-    if (type_index >= section.counts.typecnt) return Error.UnsupportedTimeZone;
-    const info_offset = infos_offset + type_index * 6;
-    return try readI32BE(data, info_offset);
-}
-
-fn chooseInitialTzifType(data: []const u8, infos_offset: usize, type_count: u32) usize {
-    var i: usize = 0;
-    while (i < type_count) : (i += 1) {
-        const isdst_offset = infos_offset + i * 6 + 4;
-        if (isdst_offset < data.len and data[isdst_offset] == 0) return i;
-    }
-    return 0;
+/// The end of the data of a header whose times have `time_size` bytes.
+fn skipTzifData(data: []const u8, offset: usize, counts: TzifCounts, time_size: u64) Error!usize {
+    // In 64 bits no sum of the counts overflows.
+    const size = counts.timecnt * (time_size + 1) + @as(u64, counts.typecnt) * 6 + counts.charcnt +
+        counts.leapcnt * (time_size + 4) + counts.ttisstdcnt + counts.ttisgmtcnt;
+    if (size > data.len - offset) return Error.UnsupportedTimeZone;
+    return offset + @as(usize, @intCast(size));
 }
 
 fn readU32BE(data: []const u8, offset: usize) Error!u32 {
     if (offset + 4 > data.len) return Error.UnsupportedTimeZone;
     return std.mem.readInt(u32, data[offset .. offset + 4][0..4], .big);
-}
-
-fn readI32BE(data: []const u8, offset: usize) Error!i32 {
-    if (offset + 4 > data.len) return Error.UnsupportedTimeZone;
-    return std.mem.readInt(i32, data[offset .. offset + 4][0..4], .big);
-}
-
-fn readI64BE(data: []const u8, offset: usize) Error!i64 {
-    if (offset + 8 > data.len) return Error.UnsupportedTimeZone;
-    return std.mem.readInt(i64, data[offset .. offset + 8][0..8], .big);
 }
 
 fn isSafeTimeZoneName(name: []const u8) bool {
@@ -728,18 +860,6 @@ fn positiveMod(value: i64, modulus: i64) i64 {
     return if (rem < 0) rem + modulus else rem;
 }
 
-test "duration parsing and formatting work with full range semantics" {
-    const duration = try parseDuration("-1.5h");
-    try std.testing.expectEqual(@as(i64, -5400), duration.seconds);
-    try std.testing.expectEqual(@as(i32, 0), duration.nanos);
-
-    const text = try formatDuration(std.testing.allocator, try parseDuration("1m1ms"));
-    defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings("60.001s", text);
-
-    try std.testing.expectError(Error.InvalidDuration, parseDuration("320000000000s"));
-}
-
 test "duration bounds include the nanos, and hold the difference of any two timestamps" {
     for ([_][]const u8{ "315576000000.999999999s", "-315576000000.999999999s" }) |text| {
         const duration = try parseDuration(text);
@@ -757,23 +877,6 @@ test "duration bounds include the nanos, and hold the difference of any two time
     try std.testing.expectEqual(Duration{ .seconds = -span, .nanos = -999_999_999 }, try diffTimestamps(first, last));
 }
 
-test "timestamp parsing and accessors work in utc and fixed offsets" {
-    const ts = try parseTimestamp("2023-12-25T00:00:00.500-08:00");
-    const utc = try timestampFields(ts, null);
-    try std.testing.expectEqual(@as(i32, 2023), utc.year);
-    try std.testing.expectEqual(@as(u8, 25), utc.day);
-    try std.testing.expectEqual(@as(u8, 8), utc.hour);
-    try std.testing.expectEqual(@as(i64, 1), try timestampDayOfWeek(ts, null));
-
-    const local = try timestampFields(ts, "-08:00");
-    try std.testing.expectEqual(@as(u8, 25), local.day);
-    try std.testing.expectEqual(@as(u8, 0), local.hour);
-
-    const rendered = try formatTimestamp(std.testing.allocator, ts);
-    defer std.testing.allocator.free(rendered);
-    try std.testing.expectEqualStrings("2023-12-25T08:00:00.5Z", rendered);
-}
-
 test "timestamp named timezone offsets are read from zoneinfo" {
     const ts = try parseTimestamp("2009-02-13T23:31:30Z");
     const sydney = try timestampFields(ts, "Australia/Sydney");
@@ -784,6 +887,48 @@ test "timestamp named timezone offsets are read from zoneinfo" {
     try std.testing.expectEqual(@as(u8, 5), kathmandu.hour);
     try std.testing.expectEqual(@as(u8, 16), kathmandu.minute);
 }
+
+test "a zone answers after its last transition by the rule of its footer" {
+    for (go_zones.zones) |zone| {
+        errdefer std.debug.print("footer: {s}\n", .{zone.footer});
+        const parsed = try Zone.parse(zone.data);
+        for (zone.offsets) |expected| {
+            errdefer std.debug.print("time: {d}\n", .{expected[0]});
+            try std.testing.expectEqual(expected[1], parsed.offsetAt(expected[0]));
+        }
+    }
+    for (go_zones.bad) |data| try std.testing.expectError(Error.UnsupportedTimeZone, Zone.parse(data));
+}
+
+test "the name of a zone is read as cel-go reads it" {
+    const env_mod = @import("../env/env.zig");
+    const compile_mod = @import("../compiler/compile.zig");
+    const eval_impl = @import("../eval/eval.zig");
+    const Activation = @import("../eval/activation.zig").Activation;
+    var environment = try env_mod.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    var activation = Activation.init(std.testing.allocator);
+    defer activation.deinit();
+
+    for ([_]struct { expected: bool, exprs: []const []const u8 }{
+        .{ .expected = true, .exprs = &go_zones.trues },
+        .{ .expected = false, .exprs = &go_zones.errors },
+    }) |table| {
+        for (table.exprs) |expr| {
+            errdefer std.debug.print("expression: {s}\n", .{expr});
+            var program = try compile_mod.compile(std.testing.allocator, &environment, expr);
+            defer program.deinit();
+            var result = eval_impl.eval(std.testing.allocator, &program, &activation) catch |err| {
+                if (table.expected) return err;
+                continue;
+            };
+            defer result.deinit(std.testing.allocator);
+            try std.testing.expect(table.expected and result.bool);
+        }
+    }
+}
+
+const go_zones = @import("go_zones.zig");
 
 test "duration parsing table-driven" {
     const cases = [_]struct { text: []const u8, seconds: i64, nanos: i32 }{
@@ -810,6 +955,7 @@ test "duration parsing table-driven" {
         .{ .text = ".5s", .seconds = 0, .nanos = 500_000_000 },
         .{ .text = "-0", .seconds = 0, .nanos = 0 },
         .{ .text = "+0", .seconds = 0, .nanos = 0 },
+        .{ .text = "-1.5h", .seconds = -5400, .nanos = 0 },
     };
     for (cases) |case| {
         const d = try parseDuration(case.text);
@@ -853,17 +999,21 @@ test "duration formatting roundtrip" {
     }
 }
 
-test "timestamp parsing various RFC3339 formats" {
-    const cases = [_]struct { text: []const u8, year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8 }{
-        .{ .text = "2023-01-15T10:30:00Z", .year = 2023, .month = 1, .day = 15, .hour = 10, .minute = 30, .second = 0 },
-        .{ .text = "2000-06-15T00:00:00Z", .year = 2000, .month = 6, .day = 15, .hour = 0, .minute = 0, .second = 0 },
-        .{ .text = "1999-12-31T23:59:59Z", .year = 1999, .month = 12, .day = 31, .hour = 23, .minute = 59, .second = 59 },
-        .{ .text = "2024-02-29T12:00:00Z", .year = 2024, .month = 2, .day = 29, .hour = 12, .minute = 0, .second = 0 }, // leap year
-        .{ .text = "2023-07-04T18:00:00+05:30", .year = 2023, .month = 7, .day = 4, .hour = 12, .minute = 30, .second = 0 }, // offset applied
-        .{ .text = "2023-01-01T05:00:00-05:00", .year = 2023, .month = 1, .day = 1, .hour = 10, .minute = 0, .second = 0 }, // negative offset
+test "timestamps parse in any offset and format in utc" {
+    const cases = [_]struct { text: []const u8, utc: []const u8, year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8, nanos: u32 = 0 }{
+        .{ .text = "2023-01-15T10:30:00Z", .utc = "2023-01-15T10:30:00Z", .year = 2023, .month = 1, .day = 15, .hour = 10, .minute = 30, .second = 0 },
+        .{ .text = "2000-06-15T00:00:00Z", .utc = "2000-06-15T00:00:00Z", .year = 2000, .month = 6, .day = 15, .hour = 0, .minute = 0, .second = 0 },
+        .{ .text = "1999-12-31T23:59:59Z", .utc = "1999-12-31T23:59:59Z", .year = 1999, .month = 12, .day = 31, .hour = 23, .minute = 59, .second = 59 },
+        .{ .text = "2024-02-29T12:00:00Z", .utc = "2024-02-29T12:00:00Z", .year = 2024, .month = 2, .day = 29, .hour = 12, .minute = 0, .second = 0 }, // leap year
+        .{ .text = "2023-07-04T18:00:00+05:30", .utc = "2023-07-04T12:30:00Z", .year = 2023, .month = 7, .day = 4, .hour = 12, .minute = 30, .second = 0 },
+        .{ .text = "2023-12-25T00:00:00.500-08:00", .utc = "2023-12-25T08:00:00.5Z", .year = 2023, .month = 12, .day = 25, .hour = 8, .minute = 0, .second = 0, .nanos = 500_000_000 },
+        .{ .text = "2023-06-15T12:30:45.123456789Z", .utc = "2023-06-15T12:30:45.123456789Z", .year = 2023, .month = 6, .day = 15, .hour = 12, .minute = 30, .second = 45, .nanos = 123_456_789 },
+        .{ .text = "2023-06-15T12:30:45.000001Z", .utc = "2023-06-15T12:30:45.000001Z", .year = 2023, .month = 6, .day = 15, .hour = 12, .minute = 30, .second = 45, .nanos = 1_000 },
     };
     for (cases) |case| {
+        errdefer std.debug.print("timestamp {s}\n", .{case.text});
         const ts = try parseTimestamp(case.text);
+        try std.testing.expectEqual(case.nanos, ts.nanos);
         const fields = try timestampFields(ts, null);
         try std.testing.expectEqual(case.year, fields.year);
         try std.testing.expectEqual(case.month, fields.month);
@@ -871,20 +1021,17 @@ test "timestamp parsing various RFC3339 formats" {
         try std.testing.expectEqual(case.hour, fields.hour);
         try std.testing.expectEqual(case.minute, fields.minute);
         try std.testing.expectEqual(case.second, fields.second);
+        const rendered = try formatTimestamp(std.testing.allocator, ts);
+        defer std.testing.allocator.free(rendered);
+        try std.testing.expectEqualStrings(case.utc, rendered);
     }
-}
 
-test "timestamp parsing with fractional seconds" {
-    const ts = try parseTimestamp("2023-06-15T12:30:45.123456789Z");
-    try std.testing.expectEqual(@as(u32, 123_456_789), ts.nanos);
-    const fields = try timestampFields(ts, null);
-    try std.testing.expectEqual(@as(u8, 45), fields.second);
-
-    const ts2 = try parseTimestamp("2023-06-15T12:30:45.5Z");
-    try std.testing.expectEqual(@as(u32, 500_000_000), ts2.nanos);
-
-    const ts3 = try parseTimestamp("2023-06-15T12:30:45.000001Z");
-    try std.testing.expectEqual(@as(u32, 1_000), ts3.nanos);
+    // The fields in a fixed offset are those of the local time.
+    const ts = try parseTimestamp("2023-12-25T00:00:00.500-08:00");
+    const local = try timestampFields(ts, "-08:00");
+    try std.testing.expectEqual(@as(u8, 25), local.day);
+    try std.testing.expectEqual(@as(u8, 0), local.hour);
+    try std.testing.expectEqual(@as(i64, 1), try timestampDayOfWeek(ts, null));
 }
 
 test "timestamp parsing rejects invalid inputs" {
@@ -927,7 +1074,7 @@ test "timestamp field accessors day of week and day of year" {
     try std.testing.expectEqual(@as(i64, 365), try timestampDayOfYear(ts4, null));
 }
 
-test "timestamp arithmetic with durations" {
+test "timestamp and duration arithmetic" {
     const ts = try parseTimestamp("2023-06-15T12:00:00Z");
     const one_hour = try parseDuration("1h");
     const thirty_min = try parseDuration("30m");
@@ -947,6 +1094,9 @@ test "timestamp arithmetic with durations" {
     const diff = try diffTimestamps(ts_plus, ts);
     try std.testing.expectEqual(@as(i64, 3600), diff.seconds);
     try std.testing.expectEqual(@as(i32, 0), diff.nanos);
+
+    try std.testing.expectEqual(@as(i64, 5400), (try addDurations(one_hour, thirty_min)).seconds);
+    try std.testing.expectEqual(@as(i64, 1800), (try subDurations(one_hour, thirty_min)).seconds);
 }
 
 test "duration field accessors" {
@@ -962,45 +1112,6 @@ test "duration field accessors" {
     const d3 = try parseDuration("-1.5s");
     try std.testing.expectEqual(@as(i64, -1), durationSeconds(d3));
     try std.testing.expectEqual(@as(i64, -500), durationMillisecondsPortion(d3));
-}
-
-test "duration arithmetic" {
-    const d1 = try parseDuration("1h");
-    const d2 = try parseDuration("30m");
-
-    const sum = try addDurations(d1, d2);
-    try std.testing.expectEqual(@as(i64, 5400), sum.seconds);
-
-    const diff = try subDurations(d1, d2);
-    try std.testing.expectEqual(@as(i64, 1800), diff.seconds);
-}
-
-test "timestamp formatting roundtrip" {
-    const cases = [_]struct { input: []const u8, expected: []const u8 }{
-        .{ .input = "2023-01-15T10:30:00Z", .expected = "2023-01-15T10:30:00Z" },
-        .{ .input = "2023-06-15T12:30:45.5Z", .expected = "2023-06-15T12:30:45.5Z" },
-        .{ .input = "2000-01-01T00:00:00Z", .expected = "2000-01-01T00:00:00Z" },
-    };
-    for (cases) |case| {
-        const ts = try parseTimestamp(case.input);
-        const text = try formatTimestamp(std.testing.allocator, ts);
-        defer std.testing.allocator.free(text);
-        try std.testing.expectEqualStrings(case.expected, text);
-    }
-}
-
-test "timestamp comparison via field ordering" {
-    const ts1 = try parseTimestamp("2023-01-01T00:00:00Z");
-    const ts2 = try parseTimestamp("2023-06-15T12:00:00Z");
-    const ts3 = try parseTimestamp("2023-01-01T00:00:00Z"); // same as ts1
-
-    // ts1 < ts2
-    try std.testing.expect(ts1.seconds < ts2.seconds);
-    // ts1 == ts3
-    try std.testing.expectEqual(ts1.seconds, ts3.seconds);
-    try std.testing.expectEqual(ts1.nanos, ts3.nanos);
-    // ts2 > ts1
-    try std.testing.expect(ts2.seconds > ts1.seconds);
 }
 
 test "timestamp and duration CEL eval integration" {

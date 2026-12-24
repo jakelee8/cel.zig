@@ -3,6 +3,7 @@ const std = @import("std");
 
 pub const two_var_comprehensions_library = cel_env.Library{
     .name = "cel.lib.ext.comprev2",
+    .pure = true,
     .install = installTwoVarComprehensionsLibrary,
 };
 

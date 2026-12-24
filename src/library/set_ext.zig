@@ -6,6 +6,7 @@ const limits = @import("../eval/limits.zig");
 
 pub const set_library = cel_env.Library{
     .name = "cel.lib.ext.sets",
+    .pure = true,
     .install = installSetLibrary,
 };
 
@@ -73,122 +74,33 @@ fn containsAll(allocator: std.mem.Allocator, haystack: []const value.Value, need
 // Tests
 // ===========================================================================
 
-const compile_mod = @import("../compiler/compile.zig");
-const eval_impl = @import("../eval/eval.zig");
-const Activation = @import("../eval/activation.zig").Activation;
+const expectAllTrue = @import("../util/eval_check.zig").expectAllTrue;
 
-test "sets.contains" {
-    var environment = try cel_env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(set_library);
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
+test "sets functions answer" {
+    try expectAllTrue(set_library, &.{
+        "sets.contains([1,2,3], [1,2]) && sets.contains([1,2,3], [3,2,1]) && sets.contains([1], [1,1,1])",
+        "sets.contains([1,2,3], []) && sets.contains([], []) && sets.contains([1,2,2,3], [2])",
+        "!sets.contains([1,2,3], [4]) && !sets.contains([1,2,3], [1,4]) && !sets.contains([], [1])",
 
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        .{ .expr = "sets.contains([1,2,3], [1,2])", .expected = true },
-        .{ .expr = "sets.contains([1,2,3], [1,2,3])", .expected = true },
-        .{ .expr = "sets.contains([1,2,3], [])", .expected = true },
-        .{ .expr = "sets.contains([], [])", .expected = true },
-        .{ .expr = "sets.contains([1,2,3], [4])", .expected = false },
-        .{ .expr = "sets.contains([1,2,3], [1,4])", .expected = false },
-        .{ .expr = "sets.contains([], [1])", .expected = false },
-        .{ .expr = "sets.contains([1,2,2,3], [2])", .expected = true },
-        .{ .expr = "sets.contains([1,2,3], [3,2,1])", .expected = true },
-        .{ .expr = "sets.contains([1], [1,1,1])", .expected = true },
-    };
-    for (cases) |case| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.bool);
-    }
-}
+        "sets.equivalent([1,2], [2,1]) && sets.equivalent([], []) && sets.equivalent([1,1,2], [1,2,2])",
+        "!sets.equivalent([1,2], [1,2,3]) && !sets.equivalent([1,2,3], [1,2]) && !sets.equivalent([1], [2])",
+        "!sets.equivalent([], [1]) && !sets.equivalent([1], [])",
 
-test "sets.equivalent" {
-    var environment = try cel_env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(set_library);
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
+        "sets.intersects([1,2], [2,3]) && sets.intersects([1,2,3], [3]) && sets.intersects([1,1,1], [1])",
+        "!sets.intersects([1,2], [3,4]) && !sets.intersects([], [])",
+        "!sets.intersects([1,2], []) && !sets.intersects([], [1,2])",
 
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        .{ .expr = "sets.equivalent([1,2], [2,1])", .expected = true },
-        .{ .expr = "sets.equivalent([1,2,3], [3,2,1])", .expected = true },
-        .{ .expr = "sets.equivalent([], [])", .expected = true },
-        .{ .expr = "sets.equivalent([1], [1])", .expected = true },
-        .{ .expr = "sets.equivalent([1,1,2], [1,2,2])", .expected = true },
-        .{ .expr = "sets.equivalent([1,2], [1,2,3])", .expected = false },
-        .{ .expr = "sets.equivalent([1,2,3], [1,2])", .expected = false },
-        .{ .expr = "sets.equivalent([1], [2])", .expected = false },
-        .{ .expr = "sets.equivalent([], [1])", .expected = false },
-        .{ .expr = "sets.equivalent([1], [])", .expected = false },
-    };
-    for (cases) |case| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.bool);
-    }
-}
-
-test "sets.intersects" {
-    var environment = try cel_env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(set_library);
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        .{ .expr = "sets.intersects([1,2], [2,3])", .expected = true },
-        .{ .expr = "sets.intersects([1,2,3], [3,4,5])", .expected = true },
-        .{ .expr = "sets.intersects([1], [1])", .expected = true },
-        .{ .expr = "sets.intersects([1,2], [3,4])", .expected = false },
-        .{ .expr = "sets.intersects([], [])", .expected = false },
-        .{ .expr = "sets.intersects([1,2], [])", .expected = false },
-        .{ .expr = "sets.intersects([], [1,2])", .expected = false },
-        .{ .expr = "sets.intersects([1,1,1], [1])", .expected = true },
-        .{ .expr = "sets.intersects([1,2,3], [4,5,6])", .expected = false },
-        .{ .expr = "sets.intersects([1,2,3], [3])", .expected = true },
-    };
-    for (cases) |case| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.bool);
-    }
-}
-
-test "sets.* honor CEL == semantics for cross-type, NaN, and maps" {
-    var environment = try cel_env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(set_library);
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
         // Cross-type numeric: 1u == 1 in CEL, so contains/equivalent must agree.
-        .{ .expr = "sets.contains([1u], [1])", .expected = true },
-        .{ .expr = "sets.contains([1], [1u])", .expected = true },
-        .{ .expr = "sets.equivalent([1u, 2], [1, 2u])", .expected = true },
-        .{ .expr = "sets.intersects([1.0], [1])", .expected = true },
+        "sets.contains([1u], [1]) && sets.contains([1], [1u])",
+        "sets.equivalent([1u, 2], [1, 2u]) && sets.intersects([1.0], [1])",
         // 2^53 + 1 rounds to the double 2^53, and is not equal to it.
-        .{ .expr = "sets.contains([9007199254740992.0], [9007199254740993])", .expected = false },
-        .{ .expr = "sets.intersects([9007199254740992.0], [9007199254740993])", .expected = false },
+        "!sets.contains([9007199254740992.0], [9007199254740993])",
+        "!sets.intersects([9007199254740992.0], [9007199254740993])",
         // NaN is never equal to itself in CEL, so no NaN element can be matched.
-        .{ .expr = "sets.contains([double('NaN')], [double('NaN')])", .expected = false },
-        .{ .expr = "sets.intersects([double('NaN')], [double('NaN')])", .expected = false },
+        "!sets.contains([double('NaN')], [double('NaN')])",
+        "!sets.intersects([double('NaN')], [double('NaN')])",
         // Map equality is order-independent in CEL `==`.
-        .{ .expr = "sets.contains([{'a': 1, 'b': 2}], [{'b': 2, 'a': 1}])", .expected = true },
-        .{ .expr = "sets.equivalent([{'a': 1, 'b': 2}], [{'b': 2, 'a': 1}])", .expected = true },
-    };
-    for (cases) |case| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.bool);
-    }
+        "sets.contains([{'a': 1, 'b': 2}], [{'b': 2, 'a': 1}])",
+        "sets.equivalent([{'a': 1, 'b': 2}], [{'b': 2, 'a': 1}])",
+    });
 }

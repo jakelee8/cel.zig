@@ -255,206 +255,50 @@ fn deinitProtoValueType(allocator: std.mem.Allocator, value_ty: *ProtoValueType)
     }
 }
 
-test "message descriptor stores fields by name and number" {
+test "a message descriptor finds each field by name and by number" {
     var arena = try types.TypeProvider.init(std.testing.allocator);
     defer arena.deinit();
+    const b = arena.builtins;
 
-    var desc = try MessageDecl.init(
-        std.testing.allocator,
-        "example.Account",
-        .plain,
-        try arena.messageOf("example.Account"),
-    );
+    var desc = try MessageDecl.init(std.testing.allocator, "example.Msg", .plain, try arena.messageOf("example.Msg"));
     defer desc.deinit();
 
-    try desc.addField("enabled", 1, arena.builtins.bool_type, .{
-        .singular = .{ .scalar = .bool },
-    }, .explicit);
-
-    try std.testing.expect(desc.lookupField("enabled") != null);
-    try std.testing.expect(desc.lookupFieldNumber(1) != null);
-    try std.testing.expect(desc.lookupField("enabled").?.supportsPresence());
-}
-
-test "field lookup by name: found and not found" {
-    var arena = try types.TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    var desc = try MessageDecl.init(
-        std.testing.allocator,
-        "example.Msg",
-        .plain,
-        try arena.messageOf("example.Msg"),
-    );
-    defer desc.deinit();
-
-    try desc.addField("name", 1, arena.builtins.string_type, .{
-        .singular = .{ .scalar = .string },
-    }, .explicit);
-
-    try std.testing.expect(desc.lookupField("name") != null);
-    try std.testing.expect(desc.lookupField("nonexistent") == null);
-}
-
-test "field presence tracking" {
-    var arena = try types.TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    var desc = try MessageDecl.init(
-        std.testing.allocator,
-        "example.Msg",
-        .plain,
-        try arena.messageOf("example.Msg"),
-    );
-    defer desc.deinit();
-
-    try desc.addField("explicit_field", 1, arena.builtins.int_type, .{
-        .singular = .{ .scalar = .int64 },
-    }, .explicit);
-    try desc.addField("implicit_field", 2, arena.builtins.int_type, .{
-        .singular = .{ .scalar = .int64 },
-    }, .implicit);
-
-    const f1 = desc.lookupField("explicit_field").?;
-    const f2 = desc.lookupField("implicit_field").?;
-    try std.testing.expectEqual(FieldPresence.explicit, f1.presence);
-    try std.testing.expectEqual(FieldPresence.implicit, f2.presence);
-}
-
-test "repeated and map field encoding" {
-    var arena = try types.TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const list_ty = try arena.listOf(arena.builtins.string_type);
-    const map_ty = try arena.mapOf(arena.builtins.string_type, arena.builtins.int_type);
-
-    var desc = try MessageDecl.init(
-        std.testing.allocator,
-        "example.Container",
-        .plain,
-        try arena.messageOf("example.Container"),
-    );
-    defer desc.deinit();
-
-    try desc.addField("tags", 1, list_ty, .{
-        .repeated = .{ .element = .{ .scalar = .string } },
-    }, .implicit);
-
-    try desc.addField("counts", 2, map_ty, .{
-        .map = .{ .key = .string, .value = .{ .scalar = .int64 } },
-    }, .implicit);
-
-    const tags = desc.lookupField("tags").?;
-    try std.testing.expectEqual(FieldEncoding.repeated, std.meta.activeTag(tags.encoding));
-
-    const counts = desc.lookupField("counts").?;
-    try std.testing.expectEqual(FieldEncoding.map, std.meta.activeTag(counts.encoding));
-}
-
-test "multiple fields on same message" {
-    var arena = try types.TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    var desc = try MessageDecl.init(
-        std.testing.allocator,
-        "example.Person",
-        .plain,
-        try arena.messageOf("example.Person"),
-    );
-    defer desc.deinit();
-
-    try desc.addField("first_name", 1, arena.builtins.string_type, .{
-        .singular = .{ .scalar = .string },
-    }, .explicit);
-    try desc.addField("last_name", 2, arena.builtins.string_type, .{
-        .singular = .{ .scalar = .string },
-    }, .explicit);
-    try desc.addField("age", 3, arena.builtins.int_type, .{
-        .singular = .{ .scalar = .int32 },
-    }, .implicit);
-
-    try std.testing.expectEqual(@as(usize, 3), desc.fields.items.len);
-    try std.testing.expect(desc.lookupField("first_name") != null);
-    try std.testing.expect(desc.lookupField("last_name") != null);
-    try std.testing.expect(desc.lookupField("age") != null);
-    try std.testing.expect(desc.lookupFieldNumber(1) != null);
-    try std.testing.expect(desc.lookupFieldNumber(2) != null);
-    try std.testing.expect(desc.lookupFieldNumber(3) != null);
-    try std.testing.expect(desc.lookupFieldNumber(99) == null);
-}
-
-test "well-known type detection helpers" {
-    try std.testing.expect(isWrapperKind(.bool_wrapper));
-    try std.testing.expect(isWrapperKind(.int64_wrapper));
-    try std.testing.expect(isWrapperKind(.string_wrapper));
-    try std.testing.expect(!isWrapperKind(.plain));
-    try std.testing.expect(!isWrapperKind(.timestamp));
-
-    try std.testing.expect(isDynamicWellKnownKind(.any));
-    try std.testing.expect(isDynamicWellKnownKind(.value));
-    try std.testing.expect(isDynamicWellKnownKind(.struct_value));
-    try std.testing.expect(isDynamicWellKnownKind(.list_value));
-    try std.testing.expect(isDynamicWellKnownKind(.double_wrapper));
-    try std.testing.expect(!isDynamicWellKnownKind(.plain));
-    try std.testing.expect(!isDynamicWellKnownKind(.timestamp));
-}
-
-test "wrapperScalar returns correct scalar kinds" {
-    try std.testing.expectEqual(ProtoScalarKind.bool, wrapperScalar(.bool_wrapper).?);
-    try std.testing.expectEqual(ProtoScalarKind.bytes, wrapperScalar(.bytes_wrapper).?);
-    try std.testing.expectEqual(ProtoScalarKind.double, wrapperScalar(.double_wrapper).?);
-    try std.testing.expectEqual(ProtoScalarKind.float, wrapperScalar(.float_wrapper).?);
-    try std.testing.expectEqual(ProtoScalarKind.int32, wrapperScalar(.int32_wrapper).?);
-    try std.testing.expectEqual(ProtoScalarKind.int64, wrapperScalar(.int64_wrapper).?);
-    try std.testing.expectEqual(ProtoScalarKind.string, wrapperScalar(.string_wrapper).?);
-    try std.testing.expectEqual(ProtoScalarKind.uint32, wrapperScalar(.uint32_wrapper).?);
-    try std.testing.expectEqual(ProtoScalarKind.uint64, wrapperScalar(.uint64_wrapper).?);
-    try std.testing.expect(wrapperScalar(.plain) == null);
-    try std.testing.expect(wrapperScalar(.timestamp) == null);
-}
-
-test "MessageDecl with message-typed field encoding" {
-    var arena = try types.TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
+    const list_ty = try arena.listOf(b.string_type);
+    const map_ty = try arena.mapOf(b.string_type, b.int_type);
     const inner_ty = try arena.messageOf("example.Inner");
+    try desc.addField("name", 1, b.string_type, .{ .singular = .{ .scalar = .string } }, .explicit);
+    try desc.addField("age", 2, b.int_type, .{ .singular = .{ .scalar = .int32 } }, .implicit);
+    try desc.addField("tags", 3, list_ty, .{ .repeated = .{ .element = .{ .scalar = .string } } }, .implicit);
+    try desc.addField("counts", 4, map_ty, .{ .map = .{ .key = .string, .value = .{ .scalar = .int64 } } }, .implicit);
+    try desc.addField("inner", 5, inner_ty, .{ .singular = .{ .message = "example.Inner" } }, .explicit);
 
-    var desc = try MessageDecl.init(
-        std.testing.allocator,
-        "example.Outer",
-        .plain,
-        try arena.messageOf("example.Outer"),
-    );
-    defer desc.deinit();
-
-    try desc.addField("inner", 1, inner_ty, .{
-        .singular = .{ .message = "example.Inner" },
-    }, .explicit);
-
-    const field = desc.lookupField("inner").?;
-    try std.testing.expectEqual(FieldEncoding.singular, std.meta.activeTag(field.encoding));
-    switch (field.encoding) {
-        .singular => |vt| {
-            try std.testing.expectEqual(ProtoValueType.message, std.meta.activeTag(vt));
-            try std.testing.expectEqualStrings("example.Inner", vt.message);
-        },
-        else => unreachable,
+    for ([_][]const u8{ "name", "age", "tags", "counts", "inner" }, 1..) |name, number| {
+        try std.testing.expectEqualStrings(name, desc.lookupField(name).?.name);
+        try std.testing.expectEqualStrings(name, desc.lookupFieldNumber(@intCast(number)).?.name);
     }
+    try std.testing.expect(desc.lookupField("nonexistent") == null);
+    try std.testing.expect(desc.lookupFieldNumber(99) == null);
+
+    try std.testing.expect(desc.lookupField("name").?.supportsPresence());
+    try std.testing.expectEqual(FieldPresence.implicit, desc.lookupField("age").?.presence);
+    try std.testing.expectEqual(FieldEncoding.repeated, std.meta.activeTag(desc.lookupField("tags").?.encoding));
+    try std.testing.expectEqual(FieldEncoding.map, std.meta.activeTag(desc.lookupField("counts").?.encoding));
+    try std.testing.expectEqualStrings("example.Inner", desc.lookupField("inner").?.encoding.singular.message);
 }
 
-test "MessageDecl init and deinit no leaks" {
-    var arena = try types.TypeProvider.init(std.testing.allocator);
-    defer arena.deinit();
-
-    var desc = try MessageDecl.init(
-        std.testing.allocator,
-        "example.Empty",
-        .plain,
-        try arena.messageOf("example.Empty"),
-    );
-    defer desc.deinit();
-
-    try std.testing.expectEqualStrings("example.Empty", desc.name);
-    try std.testing.expectEqual(MessageKind.plain, desc.kind);
-    try std.testing.expectEqual(@as(usize, 0), desc.fields.items.len);
+// The width of a wrapper is the range that its value may have.
+test "each wrapper has the scalar of its width" {
+    const wrappers = [_]struct { MessageKind, ProtoScalarKind }{
+        .{ .bool_wrapper, .bool },     .{ .bytes_wrapper, .bytes },   .{ .double_wrapper, .double },
+        .{ .float_wrapper, .float },   .{ .int32_wrapper, .int32 },   .{ .int64_wrapper, .int64 },
+        .{ .string_wrapper, .string }, .{ .uint32_wrapper, .uint32 }, .{ .uint64_wrapper, .uint64 },
+    };
+    for (wrappers) |wrapper| try std.testing.expectEqual(wrapper[1], wrapperScalar(wrapper[0]).?);
+    for ([_]MessageKind{ .plain, .timestamp }) |kind| {
+        try std.testing.expect(!isWrapperKind(kind));
+        try std.testing.expect(!isDynamicWellKnownKind(kind));
+    }
+    for ([_]MessageKind{ .bool_wrapper, .any, .value, .struct_value, .list_value }) |kind| {
+        try std.testing.expect(isDynamicWellKnownKind(kind));
+    }
 }

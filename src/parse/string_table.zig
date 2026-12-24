@@ -52,79 +52,28 @@ pub const StringTable = struct {
     }
 };
 
-test "string table interns values once" {
+test "a string table keeps one copy of each text" {
+    const allocator = std.testing.allocator;
     var table = StringTable{};
-    defer table.deinit(std.testing.allocator);
+    defer table.deinit(allocator);
 
-    const a = try table.intern(std.testing.allocator, "foo");
-    const b = try table.intern(std.testing.allocator, "foo");
-    const c = try table.intern(std.testing.allocator, "bar");
-
-    try std.testing.expectEqual(a, b);
-    try std.testing.expect(std.mem.eql(u8, "foo", table.get(a)));
-    try std.testing.expect(std.mem.eql(u8, "bar", table.get(c)));
-}
-
-test "intern same string twice returns same id" {
-    var table = StringTable{};
-    defer table.deinit(std.testing.allocator);
-
-    const id1 = try table.intern(std.testing.allocator, "hello");
-    const id2 = try table.intern(std.testing.allocator, "hello");
-    try std.testing.expectEqual(id1, id2);
-    try std.testing.expectEqual(@as(usize, 1), table.items.items.len);
-}
-
-test "intern different strings returns different ids" {
-    var table = StringTable{};
-    defer table.deinit(std.testing.allocator);
-
-    const id1 = try table.intern(std.testing.allocator, "alpha");
-    const id2 = try table.intern(std.testing.allocator, "beta");
-    const id3 = try table.intern(std.testing.allocator, "gamma");
-    try std.testing.expect(id1 != id2);
-    try std.testing.expect(id2 != id3);
-    try std.testing.expect(id1 != id3);
-    try std.testing.expectEqualStrings("alpha", table.get(id1));
-    try std.testing.expectEqualStrings("beta", table.get(id2));
-    try std.testing.expectEqualStrings("gamma", table.get(id3));
-}
-
-test "intern empty string" {
-    var table = StringTable{};
-    defer table.deinit(std.testing.allocator);
-
-    const id = try table.intern(std.testing.allocator, "");
-    try std.testing.expectEqualStrings("", table.get(id));
-
-    const id2 = try table.intern(std.testing.allocator, "");
-    try std.testing.expectEqual(id, id2);
-}
-
-test "intern long string" {
-    var table = StringTable{};
-    defer table.deinit(std.testing.allocator);
-
-    const long: [1024]u8 = @splat('a');
-    const id = try table.intern(std.testing.allocator, long[0..]);
-    try std.testing.expectEqualStrings(long[0..], table.get(id));
-}
-
-test "intern many strings" {
-    var table = StringTable{};
-    defer table.deinit(std.testing.allocator);
-
-    var ids: [100]StringTable.Id = undefined;
-    for (0..100) |i| {
-        var buf: [16]u8 = undefined;
-        const s = std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable;
-        ids[i] = try table.intern(std.testing.allocator, s);
-    }
-    try std.testing.expectEqual(@as(usize, 100), table.items.items.len);
-
-    for (0..100) |i| {
-        var buf: [16]u8 = undefined;
-        const s = std.fmt.bufPrint(&buf, "{d}", .{i}) catch unreachable;
-        try std.testing.expectEqualStrings(s, table.get(ids[i]));
+    // The empty text, texts that begin one another and a hundred numbers.
+    var ids: [104]StringTable.Id = undefined;
+    for ([_]bool{ false, true }) |again| {
+        for (0..ids.len) |i| {
+            var buf: [8]u8 = undefined;
+            const text = switch (i) {
+                0 => "",
+                1 => "a",
+                2 => "ab",
+                3 => "abc",
+                else => try std.fmt.bufPrint(&buf, "{d}", .{i}),
+            };
+            const id = try table.intern(allocator, text);
+            if (again) try std.testing.expectEqual(ids[i], id);
+            ids[i] = id;
+            try std.testing.expectEqualStrings(text, table.get(id));
+        }
+        try std.testing.expectEqual(ids.len, table.items.items.len);
     }
 }

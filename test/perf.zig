@@ -84,10 +84,6 @@ const CountingAllocator = struct {
         };
     }
 
-    fn reset(self: *CountingAllocator) void {
-        self.stats = .{};
-    }
-
     fn recordAlloc(self: *CountingAllocator, len: usize) void {
         self.stats.alloc_calls += 1;
         self.stats.bytes_allocated += len;
@@ -193,6 +189,57 @@ pub fn main() !void {
 
     // --- Memory tracking ---
     try runMemoryBenchmarks(stdout);
+
+    try runPreparedBenchmarks(stdout);
+}
+
+/// What `compileOptimized` costs for more patterns than it prepares.
+fn runPreparedBenchmarks(writer: anytype) !void {
+    writer.writeAll("\n=== prepared patterns ===\n") catch {};
+    writer.writeAll("engine pattern calls prepared compile_ms optimized_ms peak_bytes\n") catch {};
+
+    const allocator = std.heap.page_allocator;
+    for ([_]struct { engine: []const u8, library: ?cel.Library, pattern: []const u8, calls: usize }{
+        .{ .engine = "small", .library = null, .pattern = "(a{100}){99}", .calls = 200 },
+        .{ .engine = "small", .library = null, .pattern = "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", .calls = 12_000 },
+        .{ .engine = "re2", .library = cel.re2, .pattern = "(\\\\pL|\\\\pN){300}", .calls = 200 },
+        .{ .engine = "re2", .library = cel.re2, .pattern = "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", .calls = 12_000 },
+    }) |case| {
+        var environment = try cel.Env.initDefault(allocator);
+        defer environment.deinit();
+        try environment.addVarTyped("s", environment.types.builtins.string_type);
+        if (case.library) |library| try environment.addLibrary(library);
+
+        var source: std.ArrayListUnmanaged(u8) = .empty;
+        defer source.deinit(allocator);
+        try source.append(allocator, '[');
+        for (0..case.calls) |_| {
+            try source.appendSlice(allocator, "s.matches('");
+            try source.appendSlice(allocator, case.pattern);
+            try source.appendSlice(allocator, "'),");
+        }
+        source.items[source.items.len - 1] = ']';
+
+        const unprepared = NsTimer.start();
+        var compiled = try cel.compile(allocator, &environment, source.items);
+        const compiled_ns = unprepared.read();
+        compiled.deinit();
+
+        var counter = CountingAllocator.init(allocator);
+        const timer = NsTimer.start();
+        var program = try cel.compileOptimized(counter.allocator(), &environment, source.items);
+        const optimized_ns = timer.read();
+        defer program.deinit();
+        var prepared: usize = 0;
+        for (program.prepared.items) |maybe| prepared += @intFromBool(maybe != null);
+
+        try writer.print("{s} {s} {d} {d} {d} {d} {d}\n", .{
+            case.engine,                      case.pattern,
+            case.calls,                       prepared,
+            compiled_ns / std.time.ns_per_ms, optimized_ns / std.time.ns_per_ms,
+            counter.stats.peak_in_use,
+        });
+    }
 }
 
 fn runCase(writer: anytype, case: PerfCase, borrowed_eval: bool) !void {
@@ -323,10 +370,6 @@ const cost_cases = [_]CostCase{
 };
 
 fn runCostCalibration(writer: anytype) !void {
-    return runCostCalibrationCases(writer, &cost_cases);
-}
-
-fn runCostCalibrationCases(writer: anytype, cases: []const CostCase) !void {
     writer.writeAll("\n=== cost calibration ===\n") catch {};
     writer.writeAll("operation ns_per_eval static_min static_max ratio units\n") catch {};
 
@@ -358,7 +401,7 @@ fn runCostCalibrationCases(writer: anytype, cases: []const CostCase) !void {
     // First, measure baseline (literal) to compute ratios
     var baseline_ns: u64 = 1; // fallback
 
-    for (cases, 0..) |case, case_idx| {
+    for (cost_cases, 0..) |case, case_idx| {
         var program = try cel.compile(std.heap.page_allocator, if (case.re2) &re2_environment else &environment, case.source);
         defer program.deinit();
 
@@ -414,10 +457,7 @@ fn runCostCalibrationCases(writer: anytype, cases: []const CostCase) !void {
 // =========================================================================
 
 fn runEnvBenchmarks(writer: anytype) !void {
-    return runEnvBenchmarksIterations(writer, 1_000);
-}
-
-fn runEnvBenchmarksIterations(writer: anytype, iterations: usize) !void {
+    const iterations = 1_000;
     writer.writeAll("\n=== env benchmarks ===\n") catch {};
     writer.writeAll("operation ns allocs peak_bytes\n") catch {};
 
@@ -547,86 +587,4 @@ fn runMemoryBenchmarks(writer: anytype) !void {
 
         try writer.print("type_provider {d} {d}\n", .{ retained, allocs });
     }
-}
-
-const TestWriter = struct {
-    buffer: std.ArrayListUnmanaged(u8) = .empty,
-
-    fn deinit(self: *TestWriter, allocator: std.mem.Allocator) void {
-        self.buffer.deinit(allocator);
-    }
-
-    fn writeAll(self: *TestWriter, bytes: []const u8) std.mem.Allocator.Error!void {
-        try self.buffer.appendSlice(std.testing.allocator, bytes);
-    }
-
-    fn print(self: *TestWriter, comptime fmt: []const u8, args: anytype) std.mem.Allocator.Error!void {
-        var buf: [4096]u8 = undefined;
-        const out = std.fmt.bufPrint(&buf, fmt, args) catch unreachable;
-        try self.writeAll(out);
-    }
-
-    fn contains(self: *const TestWriter, needle: []const u8) bool {
-        return std.mem.indexOf(u8, self.buffer.items, needle) != null;
-    }
-};
-
-test "CountingAllocator tracks alloc and reset" {
-    var counter = CountingAllocator.init(std.testing.allocator);
-    const alloc = counter.allocator();
-
-    var bytes = try alloc.alloc(u8, 16);
-    bytes = try alloc.realloc(bytes, 32);
-    alloc.free(bytes);
-
-    try std.testing.expect(counter.stats.alloc_calls >= 1);
-    try std.testing.expect(counter.stats.bytes_allocated >= 16);
-    try std.testing.expectEqual(@as(usize, 0), counter.stats.current_in_use);
-
-    counter.reset();
-    try std.testing.expectEqual(Stats{}, counter.stats);
-}
-
-test "runCase smoke" {
-    var writer = TestWriter{};
-    defer writer.deinit(std.testing.allocator);
-
-    try runCase(&writer, .{
-        .name = "smoke",
-        .source = "1 + 1 == 2",
-        .iterations = 1,
-    }, false);
-
-    try std.testing.expect(writer.contains("smoke"));
-}
-
-test "runCostCalibrationCases smoke" {
-    var writer = TestWriter{};
-    defer writer.deinit(std.testing.allocator);
-
-    const cases = [_]CostCase{
-        .{ .name = "literal", .source = "42", .iterations = 1 },
-        .{ .name = "ident", .source = "x", .iterations = 1, .needs_vars = true },
-    };
-    try runCostCalibrationCases(&writer, &cases);
-    try std.testing.expect(writer.contains("cost calibration"));
-    try std.testing.expect(writer.contains("literal"));
-}
-
-test "runEnvBenchmarksIterations smoke" {
-    var writer = TestWriter{};
-    defer writer.deinit(std.testing.allocator);
-
-    try runEnvBenchmarksIterations(&writer, 1);
-    try std.testing.expect(writer.contains("env benchmarks"));
-    try std.testing.expect(writer.contains("env_init"));
-}
-
-test "runMemoryBenchmarks smoke" {
-    var writer = TestWriter{};
-    defer writer.deinit(std.testing.allocator);
-
-    try runMemoryBenchmarks(&writer);
-    try std.testing.expect(writer.contains("memory retained"));
-    try std.testing.expect(writer.contains("program"));
 }

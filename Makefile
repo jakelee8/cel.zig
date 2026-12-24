@@ -10,7 +10,7 @@ test-conformance:
 
 fuzz:
 	@test -n "$(TARGET)" || (echo "usage: make fuzz TARGET=lexer|parser|eval" && exit 1)
-	zig test src/cel.zig -lc -ffuzz --test-filter "fuzz $(TARGET)"
+	zig build fuzz -Dfuzz-target=$(TARGET) --fuzz
 
 bench:
 	zig build

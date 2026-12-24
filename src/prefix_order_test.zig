@@ -60,18 +60,13 @@ test "each lookup takes the most qualified prefix of the container" {
 
             var program = try cel.compile(gpa, &environment, source);
             defer program.deinit();
-            // A constant is found only where no value has the name.
-            var empty = cel.Activation.init(gpa);
-            defer empty.deinit();
-            var result = try cel.evaluate(gpa, &program, if (kind == .variable) &activation else &empty, .{});
+            var result = try cel.evaluate(gpa, &program, &activation, .{});
             defer result.deinit(gpa);
 
             switch (kind) {
-                // The value is the activation's most qualified one.
-                .variable => try std.testing.expectEqual(0, result.int),
                 .message => try std.testing.expectEqualStrings(names[best], result.message.name),
                 .enumeration => try std.testing.expectEqualStrings(names[best], result.enum_value.type_name),
-                .constant, .static_function, .dynamic_function => try std.testing.expectEqual(@as(i64, @intCast(best)), result.int),
+                .variable, .constant, .static_function, .dynamic_function => try std.testing.expectEqual(@as(i64, @intCast(best)), result.int),
             }
         }
     }
@@ -99,24 +94,34 @@ test "a variable's type and an activation's value come from the most qualified p
     }
 }
 
-test "unknown patterns under every prefix are causes, the written name first" {
+test "an unknown pattern applies to the full name of the variable that a program reads" {
     var environment = try cel.Env.initDefault(gpa);
     defer environment.deinit();
     try environment.setContainer("a.b.c");
-    for (names) |name| try environment.addVarTyped(name, environment.types.builtins.int_type);
+    for (names[2..]) |name| try environment.addVarTyped(name, environment.types.builtins.int_type);
 
     var activation = cel.Activation.init(gpa);
     defer activation.deinit();
-    for (names) |name| try activation.addUnknownVariable(name);
+    for (names) |name| {
+        try activation.put(name, .{ .int = 0 });
+        try activation.addUnknownVariable(name);
+    }
 
-    var program = try cel.compile(gpa, &environment, "x");
-    defer program.deinit();
-    var result = try cel.evaluate(gpa, &program, &activation, .{});
-    defer result.deinit(gpa);
-
-    const order = [_][]const u8{ "x", "a.b.c.x", "a.b.x", "a.x" };
-    try std.testing.expectEqual(order.len, result.unknown.causes.items.len);
-    for (order, result.unknown.causes.items) |expected, cause| {
-        try std.testing.expectEqualStrings(expected, cause.trail.variable);
+    var checked = try cel.compile(gpa, &environment, "x");
+    defer checked.deinit();
+    var unchecked = try cel.compiler.compile.compileUnchecked(gpa, &environment, "x");
+    defer unchecked.deinit();
+    // An unchecked program asks for each name up to the declaration, and the
+    // causes of the name as it is written come first.
+    for ([_]struct { program: *const cel.Program, causes: []const []const u8 }{
+        .{ .program = &checked, .causes = &.{"a.x"} },
+        .{ .program = &unchecked, .causes = &.{ "a.b.c.x", "a.b.x", "a.x" } },
+    }) |case| {
+        var result = try cel.evaluate(gpa, case.program, &activation, .{});
+        defer result.deinit(gpa);
+        try std.testing.expectEqual(case.causes.len, result.unknown.causes.items.len);
+        for (case.causes, result.unknown.causes.items) |expected, cause| {
+            try std.testing.expectEqualStrings(expected, cause.trail.variable);
+        }
     }
 }

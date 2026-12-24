@@ -186,15 +186,6 @@ pub fn isPrint(r: u21) bool {
     return false;
 }
 
-/// Reports whether r is a Unicode letter (category L) or decimal digit (Nd),
-/// matching `unicode.IsLetter(r) || unicode.IsDigit(r)` used by Go's `extract`
-/// for `$name` / `${name}` template parsing.
-pub fn isLetterOrDigit(r: u21) bool {
-    const letters = comptime classRanges("L");
-    const digits = comptime classRanges("Nd");
-    return inRanges(r, letters) or inRanges(r, digits);
-}
-
 test "simpleFold ASCII and Unicode" {
     try std.testing.expectEqual(@as(u21, 'a'), simpleFold('A'));
     try std.testing.expectEqual(@as(u21, 'A'), simpleFold('a'));
@@ -204,13 +195,6 @@ test "simpleFold ASCII and Unicode" {
     // Greek sigma orbit {Σ 0x3a3, ς 0x3c2, σ 0x3c3}: min is Σ.
     try std.testing.expectEqual(@as(u21, 0x3a3), minFoldRune(0x3c3));
     try std.testing.expectEqual(@as(u21, 0x3a3), minFoldRune(0x3a3));
-}
-
-test "isWordChar" {
-    try std.testing.expect(isWordChar('_'));
-    try std.testing.expect(isWordChar('Z'));
-    try std.testing.expect(!isWordChar('-'));
-    try std.testing.expect(!isWordChar(-1));
 }
 
 test "unicodeTable lookup" {

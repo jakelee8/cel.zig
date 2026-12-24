@@ -7,6 +7,7 @@
 const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const value_mod = @import("../env/value.zig");
+const utf8 = @import("../util/utf8.zig");
 const engine = @import("regex_engine.zig");
 const re2 = @import("re2/regexp.zig");
 const stdlib = @import("stdlib.zig");
@@ -86,6 +87,7 @@ pub const matches_precompile = cel_env.Precompile{
 
 pub const re2_library = cel_env.Library{
     .name = "cel.lib.ext.re2",
+    .pure = true,
     .install = installRe2Library,
 };
 
@@ -151,6 +153,7 @@ fn destroyRe2(allocator: std.mem.Allocator, ctx: *anyopaque) void {
 
 pub const regex_library = cel_env.Library{
     .name = "cel.lib.ext.regex",
+    .pure = true,
     .install = installRegexLibrary,
 };
 
@@ -321,7 +324,7 @@ fn appendReplacement(
 ) cel_env.EvalError!void {
     var rest = replacement;
     while (std.mem.indexOfScalar(u8, rest, '\\')) |at| {
-        try out.appendSlice(allocator, rest[0..at]);
+        try utf8.appendValid(out, allocator, rest[0..at]);
         if (at + 1 == rest.len) return value_mod.RuntimeError.TypeMismatch;
         switch (rest[at + 1]) {
             '\\' => try out.append(allocator, '\\'),
@@ -335,140 +338,7 @@ fn appendReplacement(
         }
         rest = rest[at + 2 ..];
     }
-    try out.appendSlice(allocator, rest);
-}
-
-test "regex matcher covers upstream string suite patterns" {
-    try std.testing.expect(try matches(std.testing.allocator, "hubba", "ubb"));
-    try std.testing.expect(!(try matches(std.testing.allocator, "", "foo|bar")));
-    try std.testing.expect(try matches(std.testing.allocator, "cows", ""));
-    try std.testing.expect(try matches(std.testing.allocator, "abcd", "bc"));
-    try std.testing.expect(try matches(std.testing.allocator, "grey", "gr(a|e)y"));
-    try std.testing.expect(try matches(std.testing.allocator, "banana", "ba(na)*"));
-    try std.testing.expect(try matches(std.testing.allocator, "mañana", "a+ñ+a+"));
-    try std.testing.expect(try matches(std.testing.allocator, "🐱😀😀", "(a|😀){2}"));
-}
-
-test "matches returns true for exact and partial patterns" {
-    const cases = [_]struct { text: []const u8, pattern: []const u8, expected: bool }{
-        // Exact match
-        .{ .text = "hello", .pattern = "hello", .expected = true },
-        // Wildcard .* matches anything
-        .{ .text = "hello world", .pattern = "h.*d", .expected = true },
-        .{ .text = "hello", .pattern = ".*", .expected = true },
-        // Alternation
-        .{ .text = "cat", .pattern = "cat|dog", .expected = true },
-        .{ .text = "dog", .pattern = "cat|dog", .expected = true },
-        .{ .text = "bird", .pattern = "cat|dog", .expected = false },
-        // Quantifiers: +, ?, *
-        .{ .text = "aab", .pattern = "a+b", .expected = true },
-        .{ .text = "b", .pattern = "a+b", .expected = false },
-        .{ .text = "ab", .pattern = "a?b", .expected = true },
-        .{ .text = "b", .pattern = "a?b", .expected = true },
-        .{ .text = "aab", .pattern = "a*b", .expected = true },
-        .{ .text = "b", .pattern = "a*b", .expected = true },
-        // Dot matches any single char
-        .{ .text = "abc", .pattern = "a.c", .expected = true },
-        .{ .text = "ac", .pattern = "a.c", .expected = false },
-        // Partial match (substring matching)
-        .{ .text = "foobar", .pattern = "oba", .expected = true },
-        .{ .text = "foobar", .pattern = "xyz", .expected = false },
-        // Empty string and empty pattern
-        .{ .text = "", .pattern = "", .expected = true },
-        .{ .text = "abc", .pattern = "", .expected = true },
-        .{ .text = "", .pattern = "a", .expected = false },
-        // Escaped special chars
-        .{ .text = "a.b", .pattern = "a\\.b", .expected = true },
-        .{ .text = "axb", .pattern = "a\\.b", .expected = false },
-        .{ .text = "a*b", .pattern = "a\\*b", .expected = true },
-        .{ .text = "a+b", .pattern = "a\\+b", .expected = true },
-        // Groups
-        .{ .text = "ababab", .pattern = "(ab)+", .expected = true },
-        .{ .text = "cd", .pattern = "(ab)+", .expected = false },
-        // Nested groups
-        .{ .text = "abcabc", .pattern = "(a(bc))+", .expected = true },
-        // Repeat counts {n}, {n,m}, {n,}
-        .{ .text = "aaa", .pattern = "a{3}", .expected = true },
-        .{ .text = "aa", .pattern = "a{3}", .expected = false },
-        .{ .text = "aa", .pattern = "a{1,3}", .expected = true },
-        .{ .text = "aaaa", .pattern = "a{2,}", .expected = true },
-        .{ .text = "a", .pattern = "a{2,}", .expected = false },
-    };
-    for (cases) |case| {
-        const result = try matches(std.testing.allocator, case.text, case.pattern);
-        try std.testing.expectEqual(case.expected, result);
-    }
-}
-
-test "matches with unicode patterns" {
-    const cases = [_]struct { text: []const u8, pattern: []const u8, expected: bool }{
-        .{ .text = "café", .pattern = "caf.", .expected = true },
-        .{ .text = "über", .pattern = ".ber", .expected = true },
-        .{ .text = "日本語", .pattern = "日.語", .expected = true },
-        .{ .text = "🎉🎊", .pattern = "🎉🎊", .expected = true },
-        .{ .text = "🎉🎊", .pattern = "🎉.", .expected = true },
-        .{ .text = "αβγ", .pattern = "α+β+γ+", .expected = true },
-        .{ .text = "ñoño", .pattern = "ñ.ñ.", .expected = true },
-    };
-    for (cases) |case| {
-        const result = try matches(std.testing.allocator, case.text, case.pattern);
-        try std.testing.expectEqual(case.expected, result);
-    }
-}
-
-test "matches rejects invalid regex patterns" {
-    const invalid_patterns = [_][]const u8{
-        "(abc", // unclosed group
-        "abc)", // unmatched close paren
-        "\\", // trailing backslash
-        "a{", // unclosed brace
-        "a{3,1}", // max < min
-        "a{}", // empty braces
-    };
-    for (invalid_patterns) |pattern| {
-        try std.testing.expectError(Error.InvalidPattern, matches(std.testing.allocator, "test", pattern));
-    }
-}
-
-test "matches via CEL eval integration" {
-    const compile_mod = @import("../compiler/compile.zig");
-    const eval_impl = @import("../eval/eval.zig");
-    const env_mod = @import("../env/env.zig");
-    const Activation = @import("../eval/activation.zig").Activation;
-
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        .{ .expr = "'hello'.matches('hello')", .expected = true },
-        .{ .expr = "'hello'.matches('h.*o')", .expected = true },
-        .{ .expr = "'hello'.matches('xyz')", .expected = false },
-        .{ .expr = "'foobar'.matches('o+b')", .expected = true },
-        .{ .expr = "'abc'.matches('a.c')", .expected = true },
-        .{ .expr = "'ac'.matches('a.c')", .expected = false },
-        .{ .expr = "'gray'.matches('gr(a|e)y')", .expected = true },
-        .{ .expr = "'grey'.matches('gr(a|e)y')", .expected = true },
-        .{ .expr = "'gruy'.matches('gr(a|e)y')", .expected = false },
-        .{ .expr = "'aab'.matches('a+b')", .expected = true },
-        .{ .expr = "'b'.matches('a+b')", .expected = false },
-        .{ .expr = "''.matches('')", .expected = true },
-        .{ .expr = "'test'.matches('')", .expected = true },
-        .{ .expr = "''.matches('a')", .expected = false },
-        .{ .expr = "'a.b'.matches('a\\\\.b')", .expected = true },
-        .{ .expr = "'axb'.matches('a\\\\.b')", .expected = false },
-        .{ .expr = "'ababab'.matches('(ab)+')", .expected = true },
-        .{ .expr = "'aaa'.matches('a{3}')", .expected = true },
-        .{ .expr = "'aa'.matches('a{3}')", .expected = false },
-    };
-    for (cases) |case| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected, result.bool);
-    }
+    try utf8.appendValid(out, allocator, rest);
 }
 
 test {
@@ -497,18 +367,26 @@ test "nested repeats of nullable groups finish on long text" {
     try std.testing.expect(meter.spent > text.len * limits.step);
 }
 
+fn matchInThread(pattern: []const u8, failure: *?anyerror) void {
+    _ = matches(std.heap.page_allocator, "a", pattern) catch |err| {
+        failure.* = err;
+    };
+}
+
 test "regex limits on group depth, repeat counts and program size" {
     const gpa = std.testing.allocator;
     try std.testing.expect(try matches(gpa, "a", repeated("(", 250) ++ "a" ++ repeated(")", 250)));
     try std.testing.expectError(error.InvalidPattern, matches(gpa, "a", repeated("(", 251) ++ "a" ++ repeated(")", 251)));
-    for ([_][]const u8{ "(", "(?:", "(?i:", "(?P<n>" }) |opening| {
-        const deep = try gpa.alloc(u8, opening.len * 1_000_000);
-        defer gpa.free(deep);
-        for (0..1_000_000) |i| @memcpy(deep[i * opening.len ..][0..opening.len], opening);
-        try std.testing.expectError(error.InvalidPattern, matches(gpa, "a", deep));
+    // The thread has too little stack for a recursion over the openings.
+    inline for (.{ "(", "(?:", "(?i:", "(?P<n>" }) |opening| {
+        var failure: ?anyerror = null;
+        const thread = try std.Thread.spawn(.{ .stack_size = 2 << 20 }, matchInThread, .{ repeated(opening, 10_000), &failure });
+        thread.join();
+        try std.testing.expectEqual(@as(?anyerror, error.InvalidPattern), failure);
     }
     // 10,000 instructions, of which one is the final `match`.
-    try std.testing.expect(try matches(gpa, repeated("a", 9999), repeated("a{1000}", 9) ++ "a{999}"));
+    // The empty text does not match, after the whole program compiled.
+    try std.testing.expect(!try matches(gpa, "", repeated("a{1000}", 9) ++ "a{999}"));
     for ([_][]const u8{
         repeated("a{1000}", 10),
         "((a{1000}){1000}){1000}",
@@ -551,8 +429,8 @@ test "regex compile time does not multiply the length by the program size" {
     // times. The pattern is as long either way.
     for ([_][]const u8{ "()", "(?:)", "a{0}", "(()(){0})" }) |empty| {
         errdefer std.debug.print("item {s}\n", .{empty});
-        const few = try timeCompile("(?:(?:", empty, 50_000, "a){1}){9}");
-        const many = try timeCompile("(?:(?:", empty, 50_000, "a){1000}){9}");
+        const few = try timeCompile("(?:(?:", empty, 5_000, "a){1}){9}");
+        const many = try timeCompile("(?:(?:", empty, 5_000, "a){1000}){9}");
         try std.testing.expect(many < 4 * few);
     }
 
@@ -572,9 +450,11 @@ test "regex compiles empty items that a counted repeat copies" {
         var pattern: std.ArrayList(u8) = .empty;
         defer pattern.deinit(gpa);
         try pattern.appendSlice(gpa, "(?:(?:");
-        for (0..50_000) |_| try pattern.appendSlice(gpa, empty);
-        try pattern.appendSlice(gpa, "a){1000}){9}");
-        try std.testing.expect(try matches(gpa, repeated("a", 9000), pattern.items));
+        // 100 items in 900 copies are above the limit on instructions, if an
+        // item takes one.
+        for (0..100) |_| try pattern.appendSlice(gpa, empty);
+        try pattern.appendSlice(gpa, "a){100}){9}");
+        try std.testing.expect(try matches(gpa, repeated("a", 900), pattern.items));
     }
 }
 

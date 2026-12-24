@@ -6,10 +6,12 @@ These sources are `src/*.zig` of <https://github.com/zoptia/zoptia0regex> at com
 
 A search charges the meter of the allocator of its `Scratch`, so a budget, a deadline or a cancel flag of an evaluation stops it.
 
-- The forms that wrap a caller's allocator are gone: `match`, `matchString`, `find`, `findIndex`, `findSubmatch`, `findSubmatchIndex`, `findAll`, `findAllIndex`, `findAllSubmatch`, `findAllSubmatchIndex`, `matches`, `split`, `splitIterator` and the package-level `match`. `replaceAll` and its variants and `expand`, which only they used, are gone too.
+- The forms that wrap a caller's allocator are gone: `match`, `matchString`, `find`, `findIndex`, `findSubmatch`, `findSubmatchIndex`, `findAll`, `findAllIndex`, `findAllSubmatch`, `findAllSubmatchIndex`, `matches`, `split`, `splitIterator` and the package-level `match`. `replaceAll` and its variants and `expand`, which only they used, are gone too, and so is `unicode.isLetterOrDigit`, which read the names of a template.
+- The export `syntax.compileProg`, which nothing used, is gone.
 - `matchesScratchN` is public.
 - Each step of the Pike VM, the one-pass engine and the bitstate backtracker charges one regex step. Each copy or clear of capture slots and of visit marks charges its bytes. A plain literal pattern is found by a substring search, which charges nothing and is linear in the text.
 - A search can return `CostBudgetExceeded`, `DeadlineExceeded` and `Cancelled`.
+- The arenas of `regexp.zig` and `onepass.zig` sit on `limits.arenaChild`, so what a compile charges does not depend on the addresses that it gets.
 
 ## Limits of a pattern
 
@@ -38,5 +40,7 @@ With `cel_options.regex_unicode = false` in the root file (`../../options.zig`),
 
 - `testing.zig` is new: searches with their own `Scratch` for the tests.
 - The tests of replacement and splitting are gone.
+- Upstream tests that the corpus against Go (`../regex_corpus.zig`) or another test covers are gone, and others are merged.
 - The tests with programs above 10,000 instructions use smaller programs, and one of them expects `TooLarge`.
 - The tests of the height boundary use 250 in place of 1000.
+- In place of patterns of millions of characters, a test reads the parser's node count for a long literal, and the test of long alternations bounds the memory of the parse arena.

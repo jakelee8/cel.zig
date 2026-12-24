@@ -84,7 +84,6 @@ const json_cases = [_][]const u8{
     "json.parse('\"🚀\"') == optional.of('🚀')",
     "json.parse('  \\n\\t {\"a\": 1} \\r\\n ') == optional.of({'a': 1})",
     "json.parse('  \\t 42 \\n ') == optional.of(42)",
-    "json.parse(json.encode({'a': 1, 'b': 2})) == optional.of({'a': 1, 'b': 2})",
     "json.parse('123', int) == optional.of(123)",
     "json.parse('-100', int) == optional.of(-100)",
     "json.parse('0', int) == optional.of(0)",
@@ -150,7 +149,6 @@ const json_cases = [_][]const u8{
     "json.parse('+1.5', double) == optional.none()",
     "json.parse('NaN', double) == optional.none()",
     "json.parse('Inf', double) == optional.none()",
-    "json.parse('0') == optional.of(0)",
     "json.parse('-0', int) == optional.of(0)",
     "json.parse('0.5') == optional.of(0.5)",
     "json.parse('-1.25e+2') == optional.of(-125.0)",
@@ -255,7 +253,6 @@ const json_cases = [_][]const u8{
     "json.parse(json.encode([1, 'two', true, null])) == optional.of([1, 'two', true, null])",
     "json.parse(json.encode([[1, 2], [3, 4]])) == optional.of([[1, 2], [3, 4]])",
     "json.parse(json.encode({})) == optional.of({})",
-    "json.parse(json.encode({'a': 1, 'b': 2})) == optional.of({'a': 1, 'b': 2})",
     "json.parse(json.encode({'items': [1, {'nested': true}], 'count': 42})) == optional.of({'items': [1, {'nested': true}], 'count': 42})",
     "json.parse('\"hello \\\\\"world\\\\\"\"') == optional.of('hello \"world\"')",
     "json.parse('\"hello\\\\\\\\world\"') == optional.of('hello\\\\world')",
@@ -418,7 +415,7 @@ test "optional lists, hasValue of a value and base64url" {
     try expectCompileError(error.InvalidCall, &environment, "optional.of(1).hasValue('a')");
     try expectEvalError(error.TypeMismatch, &environment, "base64.decodeUrl('////')");
     try expectEvalError(error.TypeMismatch, &environment, "base64.decode('____')");
-    try expectEvalError(error.TypeMismatch, &environment, "optional.unwrap(dyn([1]))");
+    try expectEvalError(error.NoMatchingOverload, &environment, "optional.unwrap(dyn([1]))");
 }
 
 test "isMask and the comparisons of two lists" {
@@ -438,21 +435,21 @@ test "isMask and the comparisons of two lists" {
     });
 }
 
-test "the comparisons of two large lists are charged" {
+test "the comparisons of two lists are charged" {
     var environment = try testEnv();
     defer environment.deinit();
     for ([_][]const u8{
-        "lists.range(100000).hasAll(lists.range(100000))",
-        "lists.range(100000).hasExactly(lists.range(100000))",
-        "lists.range(100000).hasOnly(lists.range(100000))",
-        "lists.range(100000).hasAny(lists.range(100000).map(x, x + 100000))",
+        "lists.range(1000).hasAll(lists.range(1000))",
+        "lists.range(1000).hasExactly(lists.range(1000))",
+        "lists.range(1000).hasOnly(lists.range(1000))",
+        "lists.range(1000).hasAny(lists.range(1000).map(x, x + 1000))",
     }) |source| {
         errdefer std.debug.print("{s}\n", .{source});
         var program = try cel.compile(gpa, &environment, source);
         defer program.deinit();
         var activation = cel.Activation.init(gpa);
         defer activation.deinit();
-        try std.testing.expectError(error.CostBudgetExceeded, cel.evaluate(gpa, &program, &activation, .{ .budget = 1_000_000 }));
+        try std.testing.expectError(error.CostBudgetExceeded, cel.evaluate(gpa, &program, &activation, .{ .budget = 10_000 }));
     }
 }
 
@@ -463,10 +460,125 @@ test "lists.range up to the cap of its library" {
     try expectEvalError(error.InvalidIndex, &environment, "lists.range(4)");
     try expectEvalError(error.InvalidIndex, &environment, "list.range(4)");
 
-    // The first library of the name stays.
-    try environment.addLibrary(cel.lists);
-    try expectEvalError(error.InvalidIndex, &environment, "lists.range(4)");
+    // The same library again is no conflict, another cap under its name is.
+    try environment.addLibrary(cel.listsWith(.{ .max_range = 3 }));
+    try std.testing.expectError(error.LibraryExists, environment.addLibrary(cel.lists));
+    // Without a cap the call gets to its list, which the budget refuses.
     var uncapped = try cel.Env.init(gpa, &.{cel.withLibrary(cel.lists)});
     defer uncapped.deinit();
-    try expectAllTrue(&uncapped, &.{"lists.range(1000001).size() == 1000001"});
+    var program = try cel.compile(gpa, &uncapped, "lists.range(1099511627776)");
+    defer program.deinit();
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try std.testing.expectError(error.CostBudgetExceeded, cel.evaluate(gpa, &program, &activation, .{ .budget = 1000 }));
+    try std.testing.expectError(error.LibraryExists, uncapped.addLibrary(cel.listsWith(.{ .max_range = 3 })));
+    var child = try uncapped.extend(gpa);
+    defer child.deinit();
+    try std.testing.expectError(error.LibraryExists, child.addLibrary(cel.listsWith(.{ .max_range = 3 })));
+    try child.addLibrary(cel.lists);
+}
+
+/// Gives each block of an alignment below 16 at 8 modulo 16.
+const OffsetAllocator = struct {
+    child: std.mem.Allocator,
+
+    fn allocator(self: *OffsetAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *OffsetAllocator = @ptrCast(@alignCast(ctx));
+        if (alignment.toByteUnits() >= 16) return self.child.rawAlloc(len, alignment, ret_addr);
+        const block = self.child.rawAlloc(len + 8, .@"16", ret_addr) orelse return null;
+        return block + 8;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *OffsetAllocator = @ptrCast(@alignCast(ctx));
+        if (alignment.toByteUnits() >= 16) return self.child.rawFree(memory, alignment, ret_addr);
+        self.child.rawFree((memory.ptr - 8)[0 .. memory.len + 8], .@"16", ret_addr);
+    }
+};
+
+test "the arenas of the library cost the same wherever their blocks are" {
+    const sources = [_][]const u8{
+        "'id:1 id:2'.matches(p)",
+        "json.encode({1: 2, 3: 4}) != ''",
+    };
+    const engine_sources = [_][]const u8{
+        "regex.extractAll('id:1 id:2', p).size() == 2",
+        "regex.extract('id:1 id:2', p).hasValue()",
+        "regex.replace('id:1 id:2', p, 'x') != ''",
+        "'id:1 id:2'.find(p) != ''",
+        "'id:1 id:2'.findAll(p).size() == 2",
+    };
+    for ([_]struct { library: cel.Library, sources: []const []const u8 }{
+        .{ .library = cel.json, .sources = &sources },
+        .{ .library = cel.regex, .sources = &(sources[0..1].* ++ engine_sources) },
+    }) |case| {
+        var environment = try cel.Env.init(gpa, &.{ cel.withLibrary(case.library), cel.variable("p", cel.StringType) });
+        defer environment.deinit();
+        var activation = cel.Activation.init(gpa);
+        defer activation.deinit();
+        var pattern = "id:([0-9])".*;
+        try activation.put("p", .{ .string = &pattern });
+        for (case.sources) |source| {
+            errdefer std.debug.print("{s}\n", .{source});
+            var program = try cel.compile(gpa, &environment, source);
+            defer program.deinit();
+            var expected: u64 = 0;
+            var direct = try cel.evaluate(std.heap.c_allocator, &program, &activation, .{ .cost = &expected });
+            direct.deinit(std.heap.c_allocator);
+            var offset: OffsetAllocator = .{ .child = gpa };
+            var cost: u64 = 0;
+            var shifted = try cel.evaluate(offset.allocator(), &program, &activation, .{ .cost = &cost });
+            shifted.deinit(offset.allocator());
+            try std.testing.expectEqual(expected, cost);
+            var scratch = cel.EvalScratch.init(std.heap.c_allocator);
+            defer scratch.deinit();
+            var scratched = try cel.evaluateWithScratchOptions(&scratch, &program, &activation, .{ .cost = &cost, .budget = expected });
+            scratched.deinit(std.heap.c_allocator);
+            try std.testing.expectEqual(expected, cost);
+        }
+    }
+}
+
+test "an evaluation costs the same on each allocator and entry point" {
+    var environment = try testEnv();
+    defer environment.deinit();
+    var debug: std.heap.DebugAllocator(.{}) = .init;
+    defer std.testing.expectEqual(.ok, debug.deinit()) catch @panic("leak");
+    for ([_][]const u8{
+        "json.parse(json.encode(lists.range(100))).hasValue()",
+        "lists.range(1000).map(x, string(x)).filter(s, s.size() > 1).size()",
+    }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        var program = try cel.compile(gpa, &environment, source);
+        defer program.deinit();
+        var activation = cel.Activation.init(gpa);
+        defer activation.deinit();
+        var expected: ?u64 = null;
+        for ([_]std.mem.Allocator{ std.heap.c_allocator, debug.allocator(), std.heap.smp_allocator, gpa }) |allocator| {
+            var cost: u64 = 0;
+            var direct = try cel.evaluate(allocator, &program, &activation, .{ .cost = &cost });
+            direct.deinit(allocator);
+            if (expected) |units| try std.testing.expectEqual(units, cost);
+            expected = cost;
+
+            var scratch = cel.EvalScratch.init(allocator);
+            defer scratch.deinit();
+            // Twice: the second one finds the memory of the first.
+            for (0..2) |_| {
+                // The cost is enough as a budget.
+                var scratched = try cel.evaluateWithScratchOptions(&scratch, &program, &activation, .{ .cost = &cost, .budget = expected });
+                scratched.deinit(allocator);
+                try std.testing.expectEqual(expected.?, cost);
+            }
+        }
+    }
 }

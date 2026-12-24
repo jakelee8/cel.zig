@@ -1,4 +1,5 @@
-// Changed for cel.zig, see CHANGES.md: the package-level `match` is gone.
+// Changed for cel.zig, see CHANGES.md: the package-level `match` and
+// `syntax.compileProg` are gone.
 //! zoptia0regex — a faithful Zig port of Go's `regexp` package (RE2 design).
 //!
 //! Pipeline: parse → simplify → compile (→ one-pass program when the regexp
@@ -35,7 +36,6 @@ pub const syntax = struct {
     pub const parse = @import("parse.zig");
     pub const simplify = @import("simplify.zig");
     pub const prog = @import("prog.zig");
-    pub const compileProg = @import("compile.zig");
     pub const exec = @import("exec.zig");
     pub const backtrack = @import("backtrack.zig");
     pub const search = @import("search.zig");

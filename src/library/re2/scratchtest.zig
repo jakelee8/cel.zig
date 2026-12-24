@@ -76,15 +76,16 @@ test "nested matchesScratch over one scratch: different regexps and capture coun
     try checkNested(&scratch, &anchored, &big, input);
     try checkNested(&scratch, &big, &anchored, input);
 
-    // A long input sends both regexps to the Pike VM, whose thread pool is
-    // rebuilt whenever the capture count changes between calls.
-    const long = try ta.alloc(u8, 40_000);
-    defer ta.free(long);
-    for (long, 0..) |*c, i| c.* = if (i % 100 < 20) 'x' else if (i % 100 < 22) "ab"[i % 100 - 20] else ' ';
-    try checkNested(&scratch, &small, &big, long[0..2000]);
-    var it = try small.matchesScratch(&scratch, long, 3);
+    // The Pike VM's thread pool is rebuilt whenever the capture count changes
+    // between calls.
+    small.engine.mode = .pike;
+    big.engine.mode = .pike;
+    var long: [400]u8 = undefined;
+    for (&long, 0..) |*c, i| c.* = if (i % 100 < 20) 'x' else if (i % 100 < 22) "ab"[i % 100 - 20] else ' ';
+    try checkNested(&scratch, &small, &big, &long);
+    var it = try small.matchesScratch(&scratch, &long, 3);
     defer it.deinit();
-    var inner = try big.matchesScratch(&scratch, long, 3);
+    var inner = try big.matchesScratch(&scratch, &long, 3);
     defer inner.deinit();
     // Interleave the two iterators step by step.
     while (true) {

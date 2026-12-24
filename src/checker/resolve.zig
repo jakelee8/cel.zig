@@ -1,5 +1,8 @@
 const std = @import("std");
 const ast = @import("../parse/ast.zig");
+const env = @import("../env/env.zig");
+const schema = @import("../env/schema.zig");
+const program = @import("../compiler/program.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
 
@@ -14,6 +17,8 @@ pub const Named = struct {
     /// What the value of a type name or of a message name denotes. A variable
     /// or constant of type `type` says nothing of its value.
     denotes: ?types.Denoted = null,
+    /// What the program keeps of the name.
+    entry: program.Name,
 };
 
 pub fn lookupQualifiedExpr(comptime ErrorType: type, self: anytype, index: ast.Index) ErrorType!?Named {
@@ -23,23 +28,66 @@ pub fn lookupQualifiedExpr(comptime ErrorType: type, self: anytype, index: ast.I
     return lookupName(ErrorType, self, name.text, name.absolute);
 }
 
+/// What one full name is declared as.
+pub const Declaration = union(enum) {
+    variable: env.Env.VarEntry,
+    constant: env.ResolutionRef,
+    builtin: types.BuiltinTypeName,
+    message: *const schema.MessageDecl,
+};
+
+/// The declaration that the full name stands for. A built-in type is only the
+/// name `as_written`, without a prefix.
+pub fn findDeclaration(environment: *const env.Env, full: []const u8, as_written: bool) ?Declaration {
+    if (environment.findVarEntry(full)) |found| return .{ .variable = found };
+    if (environment.findConstRef(full)) |ref| return .{ .constant = ref };
+    if (as_written) {
+        if (std.meta.stringToEnum(types.BuiltinTypeName, full)) |builtin_type| return .{ .builtin = builtin_type };
+    }
+    if (environment.findMessage(full)) |found| return .{ .message = found.decl };
+    return null;
+}
+
 /// A name that no macro binds: a variable, a constant, a type or a message.
+/// One walk over the prefixes asks at each for all four, so the nearest scope
+/// wins.
 pub fn lookupName(comptime ErrorType: type, self: anytype, name: []const u8, absolute: bool) ErrorType!?Named {
-    const provider = self.env.types;
-    if (try self.env.findVarScoped(self.allocator, name, absolute)) |found| {
-        return .{ .type = try provider.import(found.types, found.decl) };
+    const environment = self.env;
+    const provider = environment.types;
+    var names = environment.candidates(name, absolute);
+    defer names.deinit(self.allocator);
+    var entry: program.Name = .{ .open = names.prefixes, .found = .none };
+    while (try names.next(self.allocator)) |full| : (entry.tries += 1) {
+        const as_written = full.len == name.len and environment.standsForItself(name, absolute);
+        const denoted = switch (findDeclaration(environment, full, as_written) orelse continue) {
+            .variable => |found| {
+                const spec = found.types.spec(found.type);
+                const inner = if (spec == .wrapper) found.types.spec(spec.wrapper) else spec;
+                entry.found = .{ .variable = .{
+                    .name = found.name,
+                    .bool = spec == .bool,
+                    .uint = inner == .uint,
+                    .abbreviated = if (environment.standsForItself(name, absolute)) 0 else @intCast(name.len),
+                } };
+                return .{ .type = try provider.import(found.types, found.type), .entry = entry };
+            },
+            .constant => |ref| {
+                const constant = environment.findConst(full).?;
+                entry.found = .{ .constant = ref };
+                return .{ .type = try provider.import(constant.types, constant.decl.ty), .entry = entry };
+            },
+            .builtin => |builtin_type| blk: {
+                entry.found = .{ .type_name = @tagName(builtin_type) };
+                break :blk try builtinType(provider, builtin_type);
+            },
+            .message => |decl| blk: {
+                entry.found = .{ .type_name = decl.name };
+                break :blk try provider.messageOf(decl.name);
+            },
+        };
+        return .{ .type = provider.builtins.type_type, .denotes = .{ .type = denoted }, .entry = entry };
     }
-    if (try self.env.findConstScoped(self.allocator, name, absolute)) |found| {
-        return .{ .type = try provider.import(found.types, found.decl.ty) };
-    }
-    const builtin_name = if (self.env.standsForItself(name, absolute)) std.meta.stringToEnum(types.BuiltinTypeName, name) else null;
-    const denoted = if (builtin_name) |builtin_type|
-        try builtinType(provider, builtin_type)
-    else if (try self.env.findMessageScoped(self.allocator, name, absolute)) |found|
-        try provider.messageOf(found.decl.name)
-    else
-        return null;
-    return .{ .type = provider.builtins.type_type, .denotes = .{ .type = denoted } };
+    return null;
 }
 
 /// The type that a built-in type name stands for.
@@ -166,71 +214,17 @@ pub fn writeJoinedNameRef(tree: *const ast.Ast, name_ref: ast.NameRef, out: []u8
 // Tests
 // ---------------------------------------------------------------------------
 
-test "joinedNameRefLen single segment" {
+test "the segments of a name are joined by dots" {
     var tree = ast.Ast.init(std.testing.allocator);
     defer tree.deinit();
-
-    const id = try tree.strings.intern(std.testing.allocator, "hello");
-    try tree.name_segments.append(std.testing.allocator, id);
-
-    const name_ref = ast.NameRef{
-        .absolute = false,
-        .segments = .{ .start = 0, .len = 1 },
-    };
-    const len = joinedNameRefLen(&tree, name_ref);
-    try std.testing.expectEqual(@as(usize, 5), len);
-}
-
-test "joinedNameRefLen multi segment" {
-    var tree = ast.Ast.init(std.testing.allocator);
-    defer tree.deinit();
-
-    const id_a = try tree.strings.intern(std.testing.allocator, "a");
-    const id_b = try tree.strings.intern(std.testing.allocator, "b");
-    const id_c = try tree.strings.intern(std.testing.allocator, "c");
-    try tree.name_segments.append(std.testing.allocator, id_a);
-    try tree.name_segments.append(std.testing.allocator, id_b);
-    try tree.name_segments.append(std.testing.allocator, id_c);
-
-    const name_ref = ast.NameRef{
-        .absolute = false,
-        .segments = .{ .start = 0, .len = 3 },
-    };
-    // "a.b.c" = 5 chars
-    const len = joinedNameRefLen(&tree, name_ref);
-    try std.testing.expectEqual(@as(usize, 5), len);
-}
-
-test "writeJoinedNameRef single segment" {
-    var tree = ast.Ast.init(std.testing.allocator);
-    defer tree.deinit();
-
-    const id = try tree.strings.intern(std.testing.allocator, "foo");
-    try tree.name_segments.append(std.testing.allocator, id);
-
-    const name_ref = ast.NameRef{
-        .absolute = false,
-        .segments = .{ .start = 0, .len = 1 },
-    };
-    var buf: [3]u8 = undefined;
-    writeJoinedNameRef(&tree, name_ref, buf[0..]);
-    try std.testing.expectEqualStrings("foo", buf[0..]);
-}
-
-test "writeJoinedNameRef multi segment" {
-    var tree = ast.Ast.init(std.testing.allocator);
-    defer tree.deinit();
-
-    const id_x = try tree.strings.intern(std.testing.allocator, "x");
-    const id_y = try tree.strings.intern(std.testing.allocator, "y");
-    try tree.name_segments.append(std.testing.allocator, id_x);
-    try tree.name_segments.append(std.testing.allocator, id_y);
-
-    const name_ref = ast.NameRef{
-        .absolute = false,
-        .segments = .{ .start = 0, .len = 2 },
-    };
-    var buf: [3]u8 = undefined;
-    writeJoinedNameRef(&tree, name_ref, buf[0..]);
-    try std.testing.expectEqualStrings("x.y", buf[0..]);
+    for ([_][]const u8{ "foo", "b", "c" }) |segment| {
+        try tree.name_segments.append(std.testing.allocator, try tree.strings.intern(std.testing.allocator, segment));
+    }
+    for ([_][]const u8{ "foo", "foo.b", "foo.b.c" }, 1..) |joined, len| {
+        const name_ref = ast.NameRef{ .absolute = false, .segments = .{ .start = 0, .len = @intCast(len) } };
+        try std.testing.expectEqual(joined.len, joinedNameRefLen(&tree, name_ref));
+        var buf: [7]u8 = undefined;
+        writeJoinedNameRef(&tree, name_ref, buf[0..joined.len]);
+        try std.testing.expectEqualStrings(joined, buf[0..joined.len]);
+    }
 }

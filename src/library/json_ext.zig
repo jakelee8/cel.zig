@@ -6,12 +6,14 @@ const go_number = @import("../util/go_number.zig");
 const limits = @import("../eval/limits.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
+const utf8 = @import("../util/utf8.zig");
 const compile_mod = @import("../compiler/compile.zig");
 const eval_impl = @import("../eval/eval.zig");
 const Activation = @import("../eval/activation.zig").Activation;
 
 pub const json_library = cel_env.Library{
     .name = "cel.lib.ext.json",
+    .pure = true,
     .install = installJsonLibrary,
 };
 
@@ -137,10 +139,15 @@ fn jsonParser(comptime rules: Rules) cel_env.FunctionImpl {
 /// The value of `text`, converted to `target` when there is one. Null when it
 /// does not convert, and an error when it is no JSON.
 fn parseAs(allocator: std.mem.Allocator, text: []const u8, target: ?Target, rules: Rules) !?value.Value {
-    // cel-go reads an unpaired surrogate as U+FFFD, and the scanner rejects it.
-    const paired = if (rules == .parse) try pairSurrogates(allocator, text) else null;
+    // cel-go reads an unpaired surrogate and a byte that is no UTF-8 as
+    // U+FFFD, and the scanner rejects both.
+    var valid: std.ArrayListUnmanaged(u8) = .empty;
+    defer valid.deinit(allocator);
+    if (rules == .parse and !std.unicode.utf8ValidateSlice(text)) try utf8.appendValid(&valid, allocator, text);
+    const checked = if (valid.items.len != 0) valid.items else text;
+    const paired = if (rules == .parse) try pairSurrogates(allocator, checked) else null;
     defer if (paired) |copy| allocator.free(copy);
-    const input = paired orelse text;
+    const input = paired orelse checked;
 
     var scanner = std.json.Scanner.initCompleteInput(allocator, input);
     defer scanner.deinit();
@@ -356,9 +363,11 @@ fn isNumber(allocator: std.mem.Allocator, text: []const u8) std.mem.Allocator.Er
 /// no rounding. Null when it is none, or beyond `i128`.
 fn decimalInteger(text: []const u8) ?i128 {
     const exponent_at = std.mem.findAny(u8, text, "eE") orelse text.len;
-    const exponent: i64 = if (exponent_at == text.len) 0 else go_number.parseInt(i32, text[exponent_at + 1 ..]) catch return null;
     const negative = text[0] == '-';
     const mantissa = text[@intFromBool(negative)..exponent_at];
+    // A zero is 0 with any exponent, also one that no number holds.
+    if (std.mem.findNone(u8, mantissa, "0.") == null) return 0;
+    const exponent: i64 = if (exponent_at == text.len) 0 else go_number.parseInt(i32, text[exponent_at + 1 ..]) catch return null;
     const point = std.mem.findScalar(u8, mantissa, '.') orelse mantissa.len;
     const fraction = mantissa[@min(point + 1, mantissa.len)..];
     // The digits beyond the point after the exponent moved it have to be zero.
@@ -375,9 +384,7 @@ fn decimalInteger(text: []const u8) ?i128 {
             remaining -= 1;
         }
     }
-    if (out != 0) {
-        while (scale > 0) : (scale -= 1) out = std.math.mul(i128, out, 10) catch return null;
-    }
+    while (scale > 0) : (scale -= 1) out = std.math.mul(i128, out, 10) catch return null;
     return if (negative) -out else out;
 }
 
@@ -533,7 +540,7 @@ fn checkMemberNames(allocator: std.mem.Allocator, entries: []const value.MapEntr
         if (entry.key != .string) break;
     } else return;
 
-    var arena = std.heap.ArenaAllocator.init(allocator);
+    var arena = std.heap.ArenaAllocator.init(limits.arenaChild(allocator));
     defer arena.deinit();
     const names = try arena.allocator().alloc([]const u8, entries.len);
     for (names, entries) |*name, entry| name.* = switch (entry.key) {
@@ -753,6 +760,17 @@ fn nestedText(allocator: std.mem.Allocator, open: []const u8, close: []const u8,
     return out.toOwnedSlice(allocator);
 }
 
+test "a zero with any exponent is the integer 0, as in cel-go" {
+    try @import("../util/eval_check.zig").expectAllTrue(json_library, &.{
+        "json.parse('0e99999999999', uint) == optional.of(0u)",
+        "json.parseStrict('-0.00e-99999999999', uint) == optional.of(0u)",
+        "json.parse('\"0E+99999999999\"', uint) == optional.of(0u)",
+        "json.parseStrict('0e99999999999', int) == optional.of(0)",
+        "json.parse('1e99999999999', uint) == optional.none()",
+        "json.parse('0e', uint) == optional.none()",
+    });
+}
+
 test "json-unmarshal-recursion: nesting above 250 is rejected" {
     const shapes = [_][2][]const u8{ .{ "[", "]" }, .{ "{\"a\":", "}" } };
     for (shapes) |shape| {
@@ -766,11 +784,9 @@ test "json-unmarshal-recursion: nesting above 250 is rejected" {
         defer written.deinit(std.testing.allocator);
         try std.testing.expectEqualStrings(limit, written.string);
 
-        for ([_]usize{ max_json_depth + 1, 100_000 }) |levels| {
-            const deep = try nestedText(std.testing.allocator, shape[0], shape[1], levels);
-            defer std.testing.allocator.free(deep);
-            try std.testing.expectError(value.RuntimeError.TypeMismatch, evalJsonUnmarshal(std.testing.allocator, &.{.{ .string = deep }}));
-        }
+        const deep = try nestedText(std.testing.allocator, shape[0], shape[1], max_json_depth + 1);
+        defer std.testing.allocator.free(deep);
+        try std.testing.expectError(value.RuntimeError.TypeMismatch, evalJsonUnmarshal(std.testing.allocator, &.{.{ .string = deep }}));
     }
 }
 

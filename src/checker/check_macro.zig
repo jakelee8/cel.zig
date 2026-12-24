@@ -22,7 +22,8 @@ pub fn checkHasMacro(comptime ErrorType: type, self: anytype, index: ast.Index, 
             }
             // The argument's own type rules, without a second check of its
             // target: that doubles the work at each level of nested has().
-            if (try self.qualifiedSelectType(arg_index, select) == null) {
+            // Nothing is recorded: `has` asks about a field, not about a name.
+            if (try self.lookupSelect(arg_index, select) == null) {
                 _ = try self.selectType(target_ty, select);
             }
         },
@@ -46,7 +47,7 @@ pub fn checkBindMacro(comptime ErrorType: type, self: anytype, index: ast.Index,
     if (call.args.len != 3) return ErrorType.InvalidMacro;
     const binding_name = scope_mod.simpleIdent(self.ast, self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
     const binding_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
-    try self.scope.pushName(self.allocator, .{ .ident = binding_name }, binding_ty);
+    try self.bindName(.{ .ident = binding_name }, binding_ty);
     defer _ = self.scope.popName();
 
     const body_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 2]);
@@ -68,7 +69,9 @@ pub fn checkBlockMacro(comptime ErrorType: type, self: anytype, index: ast.Index
 
     for (0..bindings_range.len) |i| {
         const item = self.ast.list_items.items[bindings_range.start + i];
-        try self.scope.appendSlot(self.allocator, try self.check(item.value));
+        const slot_ty = try self.check(item.value);
+        try self.noteOpen(slot_ty, null);
+        try self.scope.appendSlot(self.allocator, slot_ty);
     }
 
     const body_ty = try self.check(body_index);
@@ -130,7 +133,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.scope.pushName(self.allocator, binding_name, binding_ty);
+        try self.bindName(binding_name, binding_ty);
         defer _ = self.scope.popName();
 
         const body_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
@@ -156,7 +159,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.scope.pushName(self.allocator, iter_name, element_ty);
+        try self.bindName(iter_name, element_ty);
         defer _ = self.scope.popName();
 
         const key_ty = try self.type_mappings.resolve(self.allocator, try self.check(self.ast.expr_ranges.items[call.args.start + 1]));
@@ -183,7 +186,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
                 else => return ErrorType.InvalidMacro,
             };
 
-            try self.scope.pushName(self.allocator, iter_name, element_ty);
+            try self.bindName(iter_name, element_ty);
             defer _ = self.scope.popName();
 
             const pred_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
@@ -217,9 +220,9 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.scope.pushName(self.allocator, first_name, bindings.first);
+        try self.bindName(first_name, bindings.first);
         defer _ = self.scope.popName();
-        try self.scope.pushName(self.allocator, second_name, bindings.second);
+        try self.bindName(second_name, bindings.second);
         defer _ = self.scope.popName();
 
         const pred_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 2]);
@@ -244,7 +247,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.scope.pushName(self.allocator, iter_name, element_ty);
+        try self.bindName(iter_name, element_ty);
         defer _ = self.scope.popName();
 
         const pred_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
@@ -269,7 +272,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.scope.pushName(self.allocator, iter_name, element_ty);
+        try self.bindName(iter_name, element_ty);
         defer _ = self.scope.popName();
 
         const result_ty = if (call.args.len == 2) blk: {
@@ -309,9 +312,9 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.scope.pushName(self.allocator, first_name, bindings.first);
+        try self.bindName(first_name, bindings.first);
         defer _ = self.scope.popName();
-        try self.scope.pushName(self.allocator, second_name, bindings.second);
+        try self.bindName(second_name, bindings.second);
         defer _ = self.scope.popName();
 
         const transform_index: ast.Index = if (call.args.len == 3)
@@ -380,78 +383,63 @@ const list_ext = @import("../library/list_ext.zig");
 const set_ext = @import("../library/set_ext.zig");
 const stdlib_ext = @import("../library/stdlib_ext.zig");
 
-test "macro type inference for quantifiers returns bool" {
+test "the result type of each macro" {
     var environment = try env_mod.Env.initDefault(std.testing.allocator);
     defer environment.deinit();
-    const list_int = try environment.types.listOf(environment.types.builtins.int_type);
+    try environment.addLibrary(list_ext.list_library);
+    try environment.addLibrary(comprehensions_ext.two_var_comprehensions_library);
+    const t = environment.types;
+    const b = t.builtins;
+    const list_int = try t.listOf(b.int_type);
     try environment.addVarTyped("xs", list_int);
+    try environment.addVarTyped("m", try t.mapOf(b.string_type, b.int_type));
+    try environment.addVarTyped("d", b.dyn_type);
+    const msg_ty = try environment.addMessage("Msg");
+    try environment.addMessageField("Msg", "name", b.string_type);
+    try environment.addVarTyped("msg", msg_ty);
 
-    const b = environment.types.builtins;
-
-    const cases = [_]struct { expr: []const u8, expected: types.TypeRef }{
-        .{ .expr = "xs.all(x, x > 0)", .expected = b.bool_type },
-        .{ .expr = "xs.exists(x, x > 0)", .expected = b.bool_type },
-        .{ .expr = "xs.exists_one(x, x == 1)", .expected = b.bool_type },
+    const Case = struct { expr: []const u8, expected: ?types.TypeRef = null };
+    const boolean = b.bool_type;
+    const cases = [_]Case{
+        .{ .expr = "xs.all(x, x > 0)", .expected = boolean },
+        .{ .expr = "xs.exists(x, x > 0)", .expected = boolean },
+        .{ .expr = "xs.exists_one(x, x == 1)", .expected = boolean },
+        .{ .expr = "xs.all(i, v, v > 0)", .expected = boolean },
+        .{ .expr = "xs.exists(i, v, v > 0)", .expected = boolean },
+        .{ .expr = "xs.exists_one(i, v, v > 0)", .expected = boolean },
+        .{ .expr = "xs.filter(x, x > 0)", .expected = list_int },
+        .{ .expr = "xs.map(x, x > 0)", .expected = try t.listOf(b.bool_type) },
+        .{ .expr = "xs.map(x, x > 0, x * 2)", .expected = list_int },
+        .{ .expr = "xs.sortBy(x, -x)", .expected = list_int },
+        .{ .expr = "xs.transformMapEntry(i, v, {v: i})", .expected = try t.mapOf(b.int_type, b.int_type) },
+        .{ .expr = "has(msg.name)", .expected = boolean },
+        .{ .expr = "has(m['key'])", .expected = boolean },
+        // A map gives its keys, and a dyn target takes each macro.
+        .{ .expr = "m.all(k, k == 'a')" },
+        .{ .expr = "m.exists(k, k == 'a')" },
+        .{ .expr = "m.exists_one(k, k == 'a')" },
+        .{ .expr = "m.filter(k, k == 'a')" },
+        .{ .expr = "d.all(x, x > 0)" },
+        .{ .expr = "d.exists(x, true)" },
+        .{ .expr = "d.filter(x, true)" },
+        .{ .expr = "d.map(x, x)" },
     };
     for (cases) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case.expr});
         var program = try checker.compile(std.testing.allocator, &environment, case.expr);
         defer program.deinit();
-        try std.testing.expectEqual(case.expected, program.result_type);
+        if (case.expected) |expected| try std.testing.expectEqual(expected, program.result_type);
     }
 }
 
-test "macro filter returns same list type" {
+test "a macro on a target or an argument that it cannot take" {
     var environment = try env_mod.Env.initDefault(std.testing.allocator);
     defer environment.deinit();
-    const list_int = try environment.types.listOf(environment.types.builtins.int_type);
-    try environment.addVarTyped("xs", list_int);
+    try environment.addLibrary(comprehensions_ext.two_var_comprehensions_library);
+    try environment.addVarTyped("x", environment.types.builtins.int_type);
+    try environment.addVarTyped("xs", try environment.types.listOf(environment.types.builtins.int_type));
 
-    var program = try checker.compile(std.testing.allocator, &environment, "xs.filter(x, x > 0)");
-    defer program.deinit();
-    try std.testing.expectEqual(list_int, program.result_type);
-}
-
-test "macro map returns list of mapped element type" {
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    const list_int = try environment.types.listOf(environment.types.builtins.int_type);
-    try environment.addVarTyped("xs", list_int);
-
-    // map(x, x > 0) maps int -> bool, result should be list(bool)
-    var program = try checker.compile(std.testing.allocator, &environment, "xs.map(x, x > 0)");
-    defer program.deinit();
-    const expected_list = try environment.types.listOf(environment.types.builtins.bool_type);
-    try std.testing.expectEqual(expected_list, program.result_type);
-}
-
-test "macro has on message field returns bool" {
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    const msg_ty = try environment.addMessage("Msg");
-    try environment.addMessageField("Msg", "name", environment.types.builtins.string_type);
-    try environment.addVarTyped("m", msg_ty);
-
-    var program = try checker.compile(std.testing.allocator, &environment, "has(m.name)");
-    defer program.deinit();
-    try std.testing.expectEqual(environment.types.builtins.bool_type, program.result_type);
-}
-
-test "macro has on map index returns bool" {
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    const map_ty = try environment.types.mapOf(environment.types.builtins.string_type, environment.types.builtins.int_type);
-    try environment.addVarTyped("m", map_ty);
-
-    var program = try checker.compile(std.testing.allocator, &environment, "has(m['key'])");
-    defer program.deinit();
-    try std.testing.expectEqual(environment.types.builtins.bool_type, program.result_type);
-}
-
-test "macro error: non-iterable target for quantifiers" {
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    const cases = [_][]const u8{
+    for ([_][]const u8{
         "1.all(x, true)",
         "1.exists(x, true)",
         "1.exists_one(x, true)",
@@ -459,122 +447,16 @@ test "macro error: non-iterable target for quantifiers" {
         "'s'.filter(x, true)",
         "'s'.map(x, x)",
         "true.all(x, true)",
-    };
-    for (cases) |expr| {
-        try std.testing.expectError(
-            checker.Error.InvalidMacro,
-            checker.compile(std.testing.allocator, &environment, expr),
-        );
-    }
-}
-
-test "macro error: has with invalid argument" {
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-
-    // has() requires a select or index expression as argument
-    const cases = [_][]const u8{
+        // `has` takes a select or an index, of a message or a map.
         "has(1)",
         "has(true)",
         "has('s')",
-    };
-    for (cases) |expr| {
-        try std.testing.expectError(
-            checker.Error.InvalidMacro,
-            checker.compile(std.testing.allocator, &environment, expr),
-        );
+        "has(x.field)",
+        "xs.transformMapEntry(i, v, {v: i, i: v})",
+    }) |expr| {
+        errdefer std.debug.print("expression: {s}\n", .{expr});
+        try std.testing.expectError(checker.Error.InvalidMacro, checker.compile(std.testing.allocator, &environment, expr));
     }
-}
-
-test "macro error: has on non-message select target" {
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addVarTyped("x", environment.types.builtins.int_type);
-
-    try std.testing.expectError(
-        checker.Error.InvalidMacro,
-        checker.compile(std.testing.allocator, &environment, "has(x.field)"),
-    );
-}
-
-test "macro quantifiers work on map keys" {
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    const map_ty = try environment.types.mapOf(environment.types.builtins.string_type, environment.types.builtins.int_type);
-    try environment.addVarTyped("m", map_ty);
-
-    const cases = [_][]const u8{
-        "m.all(k, k == 'a')",
-        "m.exists(k, k == 'a')",
-        "m.exists_one(k, k == 'a')",
-        "m.filter(k, k == 'a')",
-    };
-    for (cases) |expr| {
-        var program = try checker.compile(std.testing.allocator, &environment, expr);
-        defer program.deinit();
-    }
-}
-
-test "macro map with filter predicate returns list" {
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    const list_int = try environment.types.listOf(environment.types.builtins.int_type);
-    try environment.addVarTyped("xs", list_int);
-
-    // map with 3 args: iter var, predicate, transform
-    var program = try checker.compile(std.testing.allocator, &environment, "xs.map(x, x > 0, x * 2)");
-    defer program.deinit();
-    switch (environment.types.spec(program.result_type)) {
-        .list => |elem| try std.testing.expectEqual(environment.types.builtins.int_type, elem),
-        else => return error.TestUnexpectedResult,
-    }
-}
-
-test "macro two-variable quantifiers on list" {
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    const list_int = try environment.types.listOf(environment.types.builtins.int_type);
-    try environment.addVarTyped("xs", list_int);
-
-    const cases = [_][]const u8{
-        "xs.all(i, v, v > 0)",
-        "xs.exists(i, v, v > 0)",
-        "xs.exists_one(i, v, v > 0)",
-    };
-    for (cases) |expr| {
-        var program = try checker.compile(std.testing.allocator, &environment, expr);
-        defer program.deinit();
-        try std.testing.expectEqual(environment.types.builtins.bool_type, program.result_type);
-    }
-}
-
-test "macro dyn target allows quantifiers" {
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addVarTyped("d", environment.types.builtins.dyn_type);
-
-    const cases = [_][]const u8{
-        "d.all(x, x > 0)",
-        "d.exists(x, true)",
-        "d.filter(x, true)",
-        "d.map(x, x)",
-    };
-    for (cases) |expr| {
-        var program = try checker.compile(std.testing.allocator, &environment, expr);
-        defer program.deinit();
-    }
-}
-
-test "sortBy returns same list type when lists library is installed" {
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(list_ext.list_library);
-    const list_int = try environment.types.listOf(environment.types.builtins.int_type);
-    try environment.addVarTyped("xs", list_int);
-
-    var program = try checker.compile(std.testing.allocator, &environment, "xs.sortBy(x, -x)");
-    defer program.deinit();
-    try std.testing.expectEqual(list_int, program.result_type);
 }
 
 test "what nothing has typed, such as an element of [], is bound to dyn" {
@@ -627,22 +509,4 @@ test "what nothing has typed, such as an element of [], is bound to dyn" {
     var program = try checker.compile(std.testing.allocator, &environment, "[].map(x, [x, size(x)])");
     defer program.deinit();
     try std.testing.expectEqual(try environment.types.listOf(try environment.types.listOf(t.dyn_type)), program.result_type);
-}
-
-test "transformMapEntry infers map result when two-var library is installed" {
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(comprehensions_ext.two_var_comprehensions_library);
-    const list_int = try environment.types.listOf(environment.types.builtins.int_type);
-    try environment.addVarTyped("xs", list_int);
-
-    var program = try checker.compile(std.testing.allocator, &environment, "xs.transformMapEntry(i, v, {v: i})");
-    defer program.deinit();
-    const expected = try environment.types.mapOf(environment.types.builtins.int_type, environment.types.builtins.int_type);
-    try std.testing.expectEqual(expected, program.result_type);
-
-    try std.testing.expectError(
-        checker.Error.InvalidMacro,
-        checker.compile(std.testing.allocator, &environment, "xs.transformMapEntry(i, v, {v: i, i: v})"),
-    );
 }

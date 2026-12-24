@@ -557,13 +557,8 @@ fn isIdentContinue(ch: u8) bool {
     return isIdentStart(ch) or isDigit(ch);
 }
 
-test "lex operators and punctuation" {
-    var table = strings.StringTable{};
-    defer table.deinit(std.testing.allocator);
-
-    var toks = try tokenize(std.testing.allocator, "&& || == != <= >= < > + - * / % ! ? : , . () [] {}", &table);
-    defer toks.deinit(std.testing.allocator);
-
+test "lex operators and punctuation, alone and in a row" {
+    const source = "&& || == != <= >= < > + - * / % ! ? : , . ( ) [ ] { }";
     const expected = [_]token.Tag{
         .logical_and,   .logical_or, .equal_equal, .bang_equal, .less_equal,
         .greater_equal, .less,       .greater,     .plus,       .minus,
@@ -571,72 +566,61 @@ test "lex operators and punctuation" {
         .colon,         .comma,      .dot,         .l_paren,    .r_paren,
         .l_bracket,     .r_bracket,  .l_brace,     .r_brace,    .eof,
     };
-    try std.testing.expectEqual(expected.len, toks.items.len);
-    for (expected, toks.items) |want, got| {
-        try std.testing.expectEqual(want, got.tag);
+    var table = strings.StringTable{};
+    defer table.deinit(std.testing.allocator);
+    {
+        var toks = try tokenize(std.testing.allocator, source, &table);
+        defer toks.deinit(std.testing.allocator);
+        try std.testing.expectEqual(expected.len, toks.items.len);
+        for (expected, toks.items) |want, got| try std.testing.expectEqual(want, got.tag);
+    }
+    // Alone, each is the end of the input.
+    var each = std.mem.tokenizeScalar(u8, source, ' ');
+    for (expected[0 .. expected.len - 1]) |want| {
+        var toks = try tokenize(std.testing.allocator, each.next().?, &table);
+        defer toks.deinit(std.testing.allocator);
+        try std.testing.expectEqual(2, toks.items.len);
+        try std.testing.expectEqual(want, toks.items[0].tag);
+        try std.testing.expectEqual(token.Tag.eof, toks.items[1].tag);
     }
 }
 
-test "lex identifiers keywords and reserved words" {
+test "lex identifiers, keywords and reserved words" {
     var table = strings.StringTable{};
     defer table.deinit(std.testing.allocator);
-
-    var toks = try tokenize(std.testing.allocator, "foo in true false null package", &table);
+    var toks = try tokenize(std.testing.allocator, "foo in true false null package namespace void", &table);
     defer toks.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(token.Tag.identifier, toks.items[0].tag);
-    try std.testing.expectEqual(token.Tag.in_kw, toks.items[1].tag);
-    try std.testing.expectEqual(token.Tag.bool_true, toks.items[2].tag);
-    try std.testing.expectEqual(token.Tag.bool_false, toks.items[3].tag);
-    try std.testing.expectEqual(token.Tag.null_lit, toks.items[4].tag);
-    try std.testing.expectEqual(token.Tag.identifier, toks.items[5].tag);
+    const expected = [_]token.Tag{ .identifier, .in_kw, .bool_true, .bool_false, .null_lit, .identifier, .identifier, .identifier, .eof };
+    try std.testing.expectEqual(expected.len, toks.items.len);
+    for (expected, toks.items) |want, got| try std.testing.expectEqual(want, got.tag);
     try std.testing.expect(token.isReservedWord(table.get(toks.items[5].data.string_id)));
 }
 
-test "lex numeric literals" {
+test "lex tokens next to each other, comments and spans" {
+    const cases = [_]struct { input: []const u8, tags: []const token.Tag }{
+        .{ .input = "1+2*3", .tags = &.{ .int_lit, .plus, .int_lit, .star, .int_lit, .eof } },
+        .{ .input = "f(x)", .tags = &.{ .identifier, .l_paren, .identifier, .r_paren, .eof } },
+        .{ .input = "a / b", .tags = &.{ .identifier, .slash, .identifier, .eof } },
+        .{ .input = "a // ignored\n br\"x\"", .tags = &.{ .identifier, .bytes_lit, .eof } },
+    };
+    for (cases) |case| {
+        var table = strings.StringTable{};
+        defer table.deinit(std.testing.allocator);
+        var toks = try tokenize(std.testing.allocator, case.input, &table);
+        defer toks.deinit(std.testing.allocator);
+        try std.testing.expectEqual(case.tags.len, toks.items.len);
+        for (case.tags, toks.items) |want, got| try std.testing.expectEqual(want, got.tag);
+    }
+
     var table = strings.StringTable{};
     defer table.deinit(std.testing.allocator);
-
-    var toks = try tokenize(std.testing.allocator, "123 456u 0x10 0x20u 1.5 .25 1e3", &table);
+    var toks = try tokenize(std.testing.allocator, "ab + cd", &table);
     defer toks.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(@as(i64, 123), toks.items[0].data.int_value);
-    try std.testing.expectEqual(@as(u64, 456), toks.items[1].data.uint_value);
-    try std.testing.expectEqual(@as(i64, 16), toks.items[2].data.int_value);
-    try std.testing.expectEqual(@as(u64, 32), toks.items[3].data.uint_value);
-    try std.testing.expectEqual(@as(f64, 1.5), toks.items[4].data.float_value);
-    try std.testing.expectEqual(@as(f64, 0.25), toks.items[5].data.float_value);
-    try std.testing.expectEqual(@as(f64, 1000.0), toks.items[6].data.float_value);
-}
-
-test "lex string and bytes literals" {
-    var table = strings.StringTable{};
-    defer table.deinit(std.testing.allocator);
-
-    var toks = try tokenize(
-        std.testing.allocator,
-        "'hello' r\"a\\nb\" b'\\x41' br'\\x41' \"🤪\"",
-        &table,
-    );
-    defer toks.deinit(std.testing.allocator);
-
-    try std.testing.expectEqualStrings("hello", table.get(toks.items[0].data.string_id));
-    try std.testing.expectEqualStrings("a\\nb", table.get(toks.items[1].data.string_id));
-    try std.testing.expectEqualStrings("A", table.get(toks.items[2].data.string_id));
-    try std.testing.expectEqualStrings("\\x41", table.get(toks.items[3].data.string_id));
-    try std.testing.expectEqualStrings("🤪", table.get(toks.items[4].data.string_id));
-}
-
-test "lex comments and bytes raw prefix" {
-    var table = strings.StringTable{};
-    defer table.deinit(std.testing.allocator);
-
-    var toks = try tokenize(std.testing.allocator, "a // ignored\n br\"x\"", &table);
-    defer toks.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(token.Tag.identifier, toks.items[0].tag);
-    try std.testing.expectEqual(token.Tag.bytes_lit, toks.items[1].tag);
-    try std.testing.expectEqualStrings("x", table.get(toks.items[1].data.string_id));
+    for ([_][2]u32{ .{ 0, 2 }, .{ 3, 4 }, .{ 5, 7 } }, toks.items[0..3]) |want, got| {
+        try std.testing.expectEqual(want[0], got.where.start);
+        try std.testing.expectEqual(want[1], got.where.end);
+    }
 }
 
 test "lex empty and whitespace-only input yields only eof" {
@@ -656,56 +640,7 @@ test "lex empty and whitespace-only input yields only eof" {
     }
 }
 
-test "lex single character tokens individually" {
-    const cases = .{
-        .{ "(", token.Tag.l_paren },
-        .{ ")", token.Tag.r_paren },
-        .{ "[", token.Tag.l_bracket },
-        .{ "]", token.Tag.r_bracket },
-        .{ "{", token.Tag.l_brace },
-        .{ "}", token.Tag.r_brace },
-        .{ ",", token.Tag.comma },
-        .{ ".", token.Tag.dot },
-        .{ "?", token.Tag.question },
-        .{ ":", token.Tag.colon },
-        .{ "+", token.Tag.plus },
-        .{ "-", token.Tag.minus },
-        .{ "*", token.Tag.star },
-        .{ "%", token.Tag.percent },
-        .{ "!", token.Tag.bang },
-        .{ "<", token.Tag.less },
-        .{ ">", token.Tag.greater },
-    };
-    inline for (cases) |case| {
-        var table = strings.StringTable{};
-        defer table.deinit(std.testing.allocator);
-        var toks = try tokenize(std.testing.allocator, case[0], &table);
-        defer toks.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case[1], toks.items[0].tag);
-        try std.testing.expectEqual(token.Tag.eof, toks.items[1].tag);
-    }
-}
-
-test "lex multi-character operators individually" {
-    const cases = .{
-        .{ "<=", token.Tag.less_equal },
-        .{ ">=", token.Tag.greater_equal },
-        .{ "==", token.Tag.equal_equal },
-        .{ "!=", token.Tag.bang_equal },
-        .{ "&&", token.Tag.logical_and },
-        .{ "||", token.Tag.logical_or },
-    };
-    inline for (cases) |case| {
-        var table = strings.StringTable{};
-        defer table.deinit(std.testing.allocator);
-        var toks = try tokenize(std.testing.allocator, case[0], &table);
-        defer toks.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case[1], toks.items[0].tag);
-        try std.testing.expectEqual(token.Tag.eof, toks.items[1].tag);
-    }
-}
-
-test "lex string and bytes escape sequences and variants" {
+test "lex string, bytes and quoted identifier literals" {
     const Case = struct { input: []const u8, expected_tag: token.Tag, expected_value: []const u8 };
     const cases = [_]Case{
         // escape sequences
@@ -721,6 +656,11 @@ test "lex string and bytes escape sequences and variants" {
         .{ .input = "b\"hello\"", .expected_tag = .bytes_lit, .expected_value = "hello" },
         .{ .input = "b'data'", .expected_tag = .bytes_lit, .expected_value = "data" },
         .{ .input = "br'\\x41'", .expected_tag = .bytes_lit, .expected_value = "\\x41" },
+        .{ .input = "\"🤪\"", .expected_tag = .string_lit, .expected_value = "🤪" },
+        .{ .input = "br\"x\"", .expected_tag = .bytes_lit, .expected_value = "x" },
+        .{ .input = "b'\\x41'", .expected_tag = .bytes_lit, .expected_value = "A" },
+        .{ .input = "r\"a\\nb\"", .expected_tag = .string_lit, .expected_value = "a\\nb" },
+        .{ .input = "`my field`", .expected_tag = .identifier, .expected_value = "my field" },
         // empty string
         .{ .input = "\"\"", .expected_tag = .string_lit, .expected_value = "" },
         // triple-quoted strings
@@ -737,7 +677,7 @@ test "lex string and bytes escape sequences and variants" {
     }
 }
 
-test "lex integer literals individually" {
+test "lex integer literals" {
     const IntCase = struct { input: []const u8, tag: token.Tag, int_value: ?i64 = null, uint_value: ?u64 = null };
     const cases = [_]IntCase{
         .{ .input = "0", .tag = .int_lit, .int_value = 0 },
@@ -767,10 +707,12 @@ test "lex integer literals individually" {
     }
 }
 
-test "lex float literals individually" {
+test "lex float literals" {
     const FloatCase = struct { input: []const u8, expected: f64 };
     const cases = [_]FloatCase{
         .{ .input = "1.5", .expected = 1.5 },
+        .{ .input = ".25", .expected = 0.25 },
+        .{ .input = "1e3", .expected = 1000.0 },
         .{ .input = "0.0", .expected = 0.0 },
         .{ .input = "3.14", .expected = 3.14 },
         .{ .input = ".5", .expected = 0.5 },
@@ -814,88 +756,3 @@ test "lex error cases" {
         try std.testing.expectError(case.expected_error, tokenize(std.testing.allocator, case.input, &table));
     }
 }
-
-test "lex reserved words as identifiers" {
-    var table = strings.StringTable{};
-    defer table.deinit(std.testing.allocator);
-
-    var toks = try tokenize(std.testing.allocator, "package namespace void", &table);
-    defer toks.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(token.Tag.identifier, toks.items[0].tag);
-    try std.testing.expect(token.isReservedWord(table.get(toks.items[0].data.string_id)));
-    try std.testing.expectEqual(token.Tag.identifier, toks.items[1].tag);
-    try std.testing.expectEqual(token.Tag.identifier, toks.items[2].tag);
-}
-
-test "lex consecutive tokens without whitespace" {
-    var table = strings.StringTable{};
-    defer table.deinit(std.testing.allocator);
-
-    var toks = try tokenize(std.testing.allocator, "1+2*3", &table);
-    defer toks.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(@as(usize, 6), toks.items.len);
-    try std.testing.expectEqual(token.Tag.int_lit, toks.items[0].tag);
-    try std.testing.expectEqual(token.Tag.plus, toks.items[1].tag);
-    try std.testing.expectEqual(token.Tag.int_lit, toks.items[2].tag);
-    try std.testing.expectEqual(token.Tag.star, toks.items[3].tag);
-    try std.testing.expectEqual(token.Tag.int_lit, toks.items[4].tag);
-    try std.testing.expectEqual(token.Tag.eof, toks.items[5].tag);
-}
-
-test "lex identifier-like tokens adjacent to parens" {
-    var table = strings.StringTable{};
-    defer table.deinit(std.testing.allocator);
-
-    var toks = try tokenize(std.testing.allocator, "f(x)", &table);
-    defer toks.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(@as(usize, 5), toks.items.len);
-    try std.testing.expectEqual(token.Tag.identifier, toks.items[0].tag);
-    try std.testing.expectEqual(token.Tag.l_paren, toks.items[1].tag);
-    try std.testing.expectEqual(token.Tag.identifier, toks.items[2].tag);
-    try std.testing.expectEqual(token.Tag.r_paren, toks.items[3].tag);
-}
-
-test "lex backtick quoted identifier" {
-    var table = strings.StringTable{};
-    defer table.deinit(std.testing.allocator);
-
-    var toks = try tokenize(std.testing.allocator, "`my field`", &table);
-    defer toks.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(token.Tag.identifier, toks.items[0].tag);
-    try std.testing.expectEqualStrings("my field", table.get(toks.items[0].data.string_id));
-}
-
-test "lex slash not followed by slash is division" {
-    var table = strings.StringTable{};
-    defer table.deinit(std.testing.allocator);
-
-    var toks = try tokenize(std.testing.allocator, "a / b", &table);
-    defer toks.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(token.Tag.identifier, toks.items[0].tag);
-    try std.testing.expectEqual(token.Tag.slash, toks.items[1].tag);
-    try std.testing.expectEqual(token.Tag.identifier, toks.items[2].tag);
-}
-
-test "lex span positions are correct" {
-    var table = strings.StringTable{};
-    defer table.deinit(std.testing.allocator);
-
-    var toks = try tokenize(std.testing.allocator, "ab + cd", &table);
-    defer toks.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(@as(u32, 0), toks.items[0].where.start);
-    try std.testing.expectEqual(@as(u32, 2), toks.items[0].where.end);
-    try std.testing.expectEqual(@as(u32, 3), toks.items[1].where.start);
-    try std.testing.expectEqual(@as(u32, 4), toks.items[1].where.end);
-    try std.testing.expectEqual(@as(u32, 5), toks.items[2].where.start);
-    try std.testing.expectEqual(@as(u32, 7), toks.items[2].where.end);
-}
-
-// Empty string, unicode surrogates, and bytes raw prefix are all tested
-// in the consolidated "lex string and bytes escape sequences and variants" and
-// "lex error cases" tests above.

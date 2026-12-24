@@ -61,6 +61,11 @@ const shapes = [_]Shape{
     .{ .kind = .receiver_call, .open = "s.replace('a', ", .core = "s", .close = ")" },
     .{ .kind = .receiver_call, .open = "math.abs(", .core = "i", .close = ")" },
     .{ .kind = .receiver_call, .core = "i", .close = ".g()" },
+    .{ .kind = .receiver_call, .core = "optional.none()", .close = ".or(optional.none())" },
+    .{ .kind = .receiver_call, .open = "optional.none().orValue(", .core = "i", .close = ")" },
+    // An exhaustive evaluation reads these arguments too.
+    .{ .kind = .receiver_call, .open = "optional.of(i).orValue(", .core = "i", .close = ")" },
+    .{ .kind = .receiver_call, .open = "optional.of(i).or(", .core = "optional.of(i)", .close = ")" },
     .{ .kind = .receiver_call, .open = "string(s.matches(", .core = "s", .close = "))", .others = &.{.call} },
     .{ .kind = .select, .core = "x", .close = ".a" },
     .{ .kind = .select, .core = "x", .close = ".?a" },
@@ -112,6 +117,13 @@ const shapes = [_]Shape{
     .{ .kind = .transform_map_entry_filter, .core = "{1: i}", .close = ".transformMapEntry(k, v, true, {k: v})" },
     .{ .kind = .transform_map_entry_filter, .open = "{1: i}.transformMapEntry(k, v, true, {k: ", .core = "i", .close = "})", .others = &.{.map} },
 };
+
+/// A value of up to `value.max_value_depth` levels recurses below the deepest
+/// node, so this nest may take more than the others: `stack_bytes` and 2 MiB.
+/// The activation gives `z` as such a value.
+const deep_value: Shape = .{ .kind = .arithmetic, .core = "size([z])", .close = " - 1" };
+const deep_levels = 248;
+const most_stack_over_deep_value = parser.max_stack_weight + 2 * 1024 * 1024;
 
 /// Both sizes stay below `max_left_deep_operands`, so that a chain keeps one
 /// level per operand.
@@ -176,6 +188,13 @@ pub fn main() !void {
         );
     }
 
+    const deep = try measure(&environment, &activation, stack, deep_value, try acceptedLevels(&environment, deep_value));
+    _ = printf("\nstack of the tallest chain over a deep value: %zu bytes\n", deep);
+    if (deep > most_stack_over_deep_value) {
+        _ = printf("it is above max_stack_weight plus 2 MiB\n");
+        failed = true;
+    }
+
     _ = printf("\nkind | measured | committed\n");
     for (std.enums.values(StackKind)) |kind| {
         if (kind == .leaf) continue;
@@ -206,6 +225,7 @@ fn makeEnv() !cel.Env {
         cel.variable("s", cel.StringType),
         cel.variable("x", cel.DynType),
         cel.variable("l", cel.DynType),
+        cel.variable("z", cel.DynType),
         cel.withLibrary(cel.strings),
         cel.withLibrary(cel.math),
         cel.withLibrary(cel.lists),
@@ -254,6 +274,13 @@ fn makeActivation(environment: *cel.Env) !cel.Activation {
         defer result.deinit(gpa);
         try activation.put(nest[0], result);
     }
+    const source = try repeat("[", "1", "]", deep_levels);
+    defer gpa.free(source);
+    var program = try cel.compile(gpa, environment, source);
+    defer program.deinit();
+    var result = try cel.evaluate(gpa, &program, &activation, .{});
+    defer result.deinit(gpa);
+    try activation.put("z", result);
     return activation;
 }
 

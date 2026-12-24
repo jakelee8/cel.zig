@@ -77,7 +77,8 @@ fn replaceWithLiteral(program: *Program, index: ast.Index, data: ast.Data) void 
     program.ast.nodes.items[i].data = data;
     program.call_resolution.items[i] = .none;
     program.operator_resolution.items[i] = null;
-    destroyPrepared(program, i);
+    if (program.name_of.len != 0) program.name_of[i] = 0;
+    program.destroyPrepared(i);
 }
 
 /// Puts the descendant at `source` in place of the node at `index`, with
@@ -90,19 +91,14 @@ fn replaceWithNode(program: *Program, bindings: *static_bool.Bindings, index: as
     program.call_resolution.items[i] = program.call_resolution.items[from];
     program.operator_resolution.items[i] = program.operator_resolution.items[from];
     program.node_types[i] = program.node_types[from];
-    destroyPrepared(program, i);
+    if (program.name_of.len != 0) program.name_of[i] = program.name_of[from];
+    program.destroyPrepared(i);
     if (from < program.prepared.items.len) {
         // Owned, so it moves.
         program.prepared.items[i] = program.prepared.items[from];
         program.prepared.items[from] = null;
     }
     bindings.copy(index, source);
-}
-
-fn destroyPrepared(program: *Program, i: usize) void {
-    if (i >= program.prepared.items.len) return;
-    if (program.prepared.items[i]) |ctx| ctx.destroy(program.analysis_allocator, ctx.ptr);
-    program.prepared.items[i] = null;
 }
 
 /// Constant folding optimization pass.
@@ -113,7 +109,8 @@ fn destroyPrepared(program: *Program, i: usize) void {
 /// the resulting literal.
 ///
 /// The evaluations of one pass share one budget. When it is spent, the
-/// remaining sub-expressions stay as they are.
+/// remaining sub-expressions stay as they are. A subtree that calls a function
+/// or operator that is not declared pure is not evaluated.
 ///
 /// Also handles:
 /// - Logical short-circuit: `true || x` -> `true`, `false && x` -> `false`
@@ -128,6 +125,7 @@ pub fn constantFolding(
     _: *const Env,
 ) anyerror!void {
     const root = program.ast.root orelse return;
+    if (program.fixes_binding_type) return;
     var bindings = try static_bool.Bindings.init(allocator, program, true);
     defer bindings.deinit(allocator);
     var meter = limits.Meter.init(allocator, .{ .budget = folding_budget }).?;
@@ -154,7 +152,6 @@ fn foldNode(
     place: Place,
     changed: *bool,
 ) anyerror!bool {
-    const allocator = meter.child;
     const node = program.ast.node(index);
     switch (node.data) {
         .literal_int,
@@ -166,18 +163,12 @@ fn foldNode(
         .literal_null,
         => return true,
 
-        .ident => |name_ref| {
-            // Inline environment constants: if the ident resolves to a
-            // compile-time constant in the Env, replace it with the value.
-            // The checker takes a macro binding first, then a variable of any
-            // container scope, and then a constant.
-            if (name_ref.segments.len == 1 and !name_ref.absolute and !bindings.binds(index) and
-                !program.type_arguments.contains(index))
-            {
-                const id = program.ast.name_segments.items[name_ref.segments.start];
-                const name = program.ast.strings.get(id);
-                if (try program.env.findVarScoped(allocator, name, false) != null) return false;
-                if (try program.env.lookupConstScoped(allocator, name, false)) |constant| {
+        .ident => {
+            // Inline environment constants. A name that the activation is
+            // asked for first is none.
+            if (program.nameAt(index)) |name| {
+                if (name.tries == 0 and name.found == .constant and !program.type_arguments.contains(index)) {
+                    const constant = program.env.constantAt(name.found.constant);
                     if (!static_bool.literalHasType(program.typeSpec(program.nodeType(index)), constant.value)) return false;
                     if (try valueToData(&program.ast, constant.value)) |data| {
                         replaceWithLiteral(program, index, data);
@@ -209,7 +200,7 @@ fn foldNode(
             // `x in []` is false for every x, so only an x that can fail
             // keeps the operator.
             if (b.op == .in_set and program.operator_resolution.items[@backingInt(index)] == null and
-                isEmptyAggregate(program, b.right) and try static_bool.cannotFail(allocator, program, bindings, b.left))
+                isEmptyAggregate(program, b.right) and static_bool.cannotFail(program, bindings, b.left))
             {
                 replaceWithLiteral(program, index, .{ .literal_bool = false });
                 changed.* = true;
@@ -218,7 +209,7 @@ fn foldNode(
 
             // Partial folding for logical operators.
             if (b.op == .logical_and or b.op == .logical_or) {
-                return tryFoldLogical(allocator, program, bindings, index, b, place, changed);
+                return tryFoldLogical(program, bindings, index, b, place, changed);
             }
 
             return false;
@@ -236,6 +227,7 @@ fn foldNode(
                     // A branch of another type would let the unparsed text
                     // resolve a function around it differently.
                     if (program.nodeType(kept) == program.nodeType(index) and
+                        !program.free_branches.contains(kept) and
                         !(place == .target and static_bool.isName(&program.ast, kept)))
                     {
                         replaceWithNode(program, bindings, index, kept);
@@ -290,7 +282,8 @@ fn foldNode(
             // we can fold them when the target iterable is all-literal
             // even though the predicate references the loop variable.
             // A predicate that also reads a variable, or a name that an outer
-            // macro binds, cannot be evaluated on its own.
+            // macro binds, or calls a function that is not pure, cannot be
+            // evaluated on its own.
             if (target_is_lit and static_bool.macroOf(program, index) != null and bindings.isClosed(index)) {
                 return tryEvalAndReplace(meter, program, index, changed);
             }
@@ -299,7 +292,9 @@ fn foldNode(
 
         .select => |sel| {
             // `a.b` can be one declared name; its `a` is then no expression.
-            if (!sel.optional and try namesDeclaration(allocator, program, bindings, index)) return false;
+            if (program.nameAt(index)) |name| {
+                if (name.found != .none) return false;
+            }
             const target_is_lit = try foldNode(meter, program, bindings, sel.target, .target, changed);
             if (target_is_lit) {
                 return tryEvalAndReplace(meter, program, index, changed);
@@ -354,32 +349,19 @@ fn foldNode(
 
 fn targetIsValue(program: *const Program, index: ast.Index) bool {
     return switch (program.call_resolution.items[@backingInt(index)]) {
-        .custom => |resolved| resolved.receiver_style,
-        .dynamic => |resolved| resolved.receiver_style,
+        inline .custom, .dynamic, .several => |resolved| resolved.receiver_style,
         .macro => |macro| macro != .bind and macro != .block,
         .enum_ctor, .iter_var, .block_index => false,
-        .none => true,
+        .optional_or, .none => true,
     };
 }
 
-/// Whether the select chain at `index` spells a declared variable or constant.
-fn namesDeclaration(
-    allocator: std.mem.Allocator,
-    program: *const Program,
-    bindings: *const static_bool.Bindings,
-    index: ast.Index,
-) std.mem.Allocator.Error!bool {
-    var root = index;
-    while (program.ast.node(root).data == .select) root = program.ast.node(root).data.select.target;
-    if (bindings.binds(root)) return false;
-
-    var buffer: std.ArrayListUnmanaged(u8) = .empty;
-    defer buffer.deinit(allocator);
-    var absolute = false;
-    if (!try static_bool.appendQualifiedName(allocator, &program.ast, index, &buffer, &absolute)) return false;
-    return try program.env.findVarScoped(allocator, buffer.items, absolute) != null or
-        try program.env.lookupConstScoped(allocator, buffer.items, absolute) != null;
-}
+/// The units, of 1 KiB, that preparing the arguments of one program may
+/// allocate, freed memory included. So compile time and memory are bounded
+/// for any number of patterns. About 140 of the largest patterns of the small
+/// engine and 9,600 ordinary ones fit, and `zig build perf` ("prepared
+/// patterns") measures what that costs: 30 ms and 948 ms in ReleaseFast.
+const prepare_budget = 32 * 1024;
 
 /// Compile-time argument preparation pass.
 ///
@@ -389,6 +371,9 @@ fn namesDeclaration(
 /// decides whether it can precompile based on which slots are literal.
 /// Must run after constantFolding so that foldable arguments are
 /// already reduced to literal nodes.
+///
+/// When `prepare_budget` is spent, the other calls run without a prepared
+/// argument, under the limits of the evaluation.
 pub fn precompileArguments(
     _: std.mem.Allocator,
     program: *Program,
@@ -411,20 +396,27 @@ pub fn precompileArguments(
             else => continue,
         };
         const precompile = dyn.precompile orelse continue;
+        // A rewrite of a node drops what was prepared for it.
+        if (program.prepared.items[raw_idx] != null) continue;
 
         var arg_count: usize = 0;
         const ok = gatherArgs(program, node, &arg_buffer, &arg_count);
         if (!ok) continue;
 
+        const meter = program.prepare_meter orelse blk: {
+            const made = try program.analysis_allocator.create(limits.Meter);
+            made.* = limits.Meter.init(program.analysis_allocator, .{ .budget = prepare_budget }).?;
+            program.prepare_meter = made;
+            break :blk made;
+        };
         // `error.Skip` and an argument that the function rejects leave the
         // call to the normal implementation.
-        const prepared_ptr = precompile.prepare(program.analysis_allocator, arg_buffer[0..arg_count]) catch |err| {
+        const prepared_ptr = precompile.prepare(meter.allocator(), arg_buffer[0..arg_count]) catch |err| {
+            // A spent meter fails each later allocation too.
+            if (meter.err != null) break;
             if (env_mod.isResourceError(err)) return err;
             continue;
         };
-        // Destroy any stale context at this slot before overwriting so
-        // re-running the pass on the same Program does not leak.
-        destroyPrepared(program, raw_idx);
         program.prepared.items[raw_idx] = .{
             .ptr = prepared_ptr,
             .destroy = precompile.destroy,
@@ -503,6 +495,8 @@ fn tryEvalAndReplace(
     changed: *bool,
 ) !bool {
     if (meter.err != null or program.type_arguments.contains(index)) return false;
+    // What stands below is literal by now, or `index` is a closed macro.
+    if (!static_bool.isPure(program, index)) return false;
     const allocator = meter.child;
     const original_root = program.ast.root;
     program.ast.root = index;
@@ -541,7 +535,6 @@ fn tryEvalAndReplace(
 /// elimination drops the bool check of the operator, so it applies only to an
 /// `x` that is statically bool.
 fn tryFoldLogical(
-    allocator: std.mem.Allocator,
     program: *Program,
     bindings: *static_bool.Bindings,
     index: ast.Index,
@@ -562,7 +555,7 @@ fn tryFoldLogical(
     for (sides) |side| {
         if (literalBool(program, side[0]) == !deciding and
             !(place == .target and static_bool.isName(&program.ast, side[1])) and
-            try static_bool.isStaticBool(allocator, program, bindings, side[1]))
+            static_bool.isStaticBool(program, side[1]))
         {
             replaceWithNode(program, bindings, index, side[1]);
             changed.* = true;
@@ -585,442 +578,185 @@ fn literalBool(program: *const Program, index: ast.Index) ?bool {
 
 const testing = std.testing;
 const compile_mod = @import("compile.zig");
+const types = @import("../env/types.zig");
+const unparse = @import("../parse/unparse.zig");
 
-fn expectFolded(
-    env_ptr: *Env,
-    expr: []const u8,
-    expected_int: ?i64,
-    expected_bool: ?bool,
-    expected_str: ?[]const u8,
-    expected_uint: ?u64,
-    expected_double: ?f64,
-) !void {
-    var prog = try compile_mod.compile(testing.allocator, env_ptr, expr);
-    defer prog.deinit();
-
-    optimize(testing.allocator, &prog, env_ptr, &.{constantFolding}) catch {};
-
-    var activation = activation_mod.Activation.init(testing.allocator);
-    defer activation.deinit();
-
-    var result = try eval_mod.eval(testing.allocator, &prog, &activation);
-    defer result.deinit(testing.allocator);
-
-    if (expected_int) |exp| try testing.expectEqual(exp, result.int);
-    if (expected_bool) |exp| try testing.expectEqual(exp, result.bool);
-    if (expected_uint) |exp| try testing.expectEqual(exp, result.uint);
-    if (expected_double) |exp| try testing.expectEqual(exp, result.double);
-    if (expected_str) |exp| try testing.expectEqualStrings(exp, result.string);
-}
-
-test "constant folding - arithmetic" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: i64 }{
-        .{ .expr = "1 + 2", .expected = 3 },
-        .{ .expr = "2 * 3 + 1", .expected = 7 },
-        .{ .expr = "10 - 3", .expected = 7 },
-        .{ .expr = "15 / 3", .expected = 5 },
-        .{ .expr = "17 % 5", .expected = 2 },
-        .{ .expr = "(1 + 2) * (3 + 4)", .expected = 21 },
-        .{ .expr = "2 * (3 + 4) - 1", .expected = 13 },
-        .{ .expr = "100 / 10 / 2", .expected = 5 },
-    };
-    for (cases) |case| {
-        try expectFolded(&environment, case.expr, case.expected, null, null, null, null);
-    }
-}
-
-test "constant folding - boolean logic" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: bool }{
-        .{ .expr = "!true", .expected = false },
-        .{ .expr = "!false", .expected = true },
-        .{ .expr = "true && false", .expected = false },
-        .{ .expr = "true && true", .expected = true },
-        .{ .expr = "false || true", .expected = true },
-        .{ .expr = "false || false", .expected = false },
-        .{ .expr = "1 < 2", .expected = true },
-        .{ .expr = "2 <= 2", .expected = true },
-        .{ .expr = "3 > 2", .expected = true },
-        .{ .expr = "2 >= 3", .expected = false },
-        .{ .expr = "1 == 1", .expected = true },
-        .{ .expr = "1 != 2", .expected = true },
-    };
-    for (cases) |case| {
-        try expectFolded(&environment, case.expr, null, case.expected, null, null, null);
-    }
-}
-
-test "constant folding - string concatenation" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: []const u8 }{
-        .{ .expr = "'hello' + ' world'", .expected = "hello world" },
-        .{ .expr = "'a' + 'b' + 'c'", .expected = "abc" },
-    };
-    for (cases) |case| {
-        try expectFolded(&environment, case.expr, null, null, case.expected, null, null);
-    }
-}
-
-test "constant folding - stdlib function on literals" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-
-    // size("hello") -> 5
-    try expectFolded(&environment, "size('hello')", 5, null, null, null, null);
-}
-
-test "constant folding - logical short-circuit" {
+test "constant folding rewrites what is constant and keeps the rest" {
     var environment = try Env.initDefault(testing.allocator);
     defer environment.deinit();
     const b = environment.types.builtins;
     try environment.addVarTyped("x", b.bool_type);
-
-    // true || x -> true (regardless of x)
-    {
-        var prog = try compile_mod.compile(testing.allocator, &environment, "true || x");
-        defer prog.deinit();
-        optimize(testing.allocator, &prog, &environment, &.{constantFolding}) catch {};
-
-        // The root node should now be a literal bool.
-        const root = prog.ast.node(prog.ast.root.?);
-        try testing.expectEqual(ast.Tag.literal_bool, root.tag());
-        try testing.expectEqual(true, root.data.literal_bool);
-    }
-
-    // false && x -> false (regardless of x)
-    {
-        var prog = try compile_mod.compile(testing.allocator, &environment, "false && x");
-        defer prog.deinit();
-        optimize(testing.allocator, &prog, &environment, &.{constantFolding}) catch {};
-
-        const root = prog.ast.node(prog.ast.root.?);
-        try testing.expectEqual(ast.Tag.literal_bool, root.tag());
-        try testing.expectEqual(false, root.data.literal_bool);
-    }
-}
-
-test "constant folding - identity elimination" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-    const b = environment.types.builtins;
-    try environment.addVarTyped("x", b.bool_type);
-
-    // true && x -> x (identity: the root should become an ident, not a binary)
-    {
-        var prog = try compile_mod.compile(testing.allocator, &environment, "true && x");
-        defer prog.deinit();
-        optimize(testing.allocator, &prog, &environment, &.{constantFolding}) catch {};
-
-        const root = prog.ast.node(prog.ast.root.?);
-        try testing.expectEqual(ast.Tag.ident, root.tag());
-    }
-
-    // false || x -> x
-    {
-        var prog = try compile_mod.compile(testing.allocator, &environment, "false || x");
-        defer prog.deinit();
-        optimize(testing.allocator, &prog, &environment, &.{constantFolding}) catch {};
-
-        const root = prog.ast.node(prog.ast.root.?);
-        try testing.expectEqual(ast.Tag.ident, root.tag());
-    }
-}
-
-test "dead branch elimination" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-
-    // true ? 42 : 0 -> 42
-    try expectFolded(&environment, "true ? 42 : 0", 42, null, null, null, null);
-
-    // false ? 0 : 99 -> 99
-    try expectFolded(&environment, "false ? 0 : 99", 99, null, null, null, null);
-
-    // Nested: true ? (1 + 2) : 0 -> 3
-    try expectFolded(&environment, "true ? (1 + 2) : 0", 3, null, null, null, null);
-}
-
-test "partial folding with variables" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-    const b = environment.types.builtins;
-    try environment.addVarTyped("x", b.int_type);
-    try environment.addVarTyped("flag", b.bool_type);
-
-    // Expressions mixing constants and variables should still evaluate correctly.
-    const cases = [_]struct { expr: []const u8, vars: struct { x: i64, flag: bool }, expected_int: ?i64 = null, expected_bool: ?bool = null }{
-        .{ .expr = "x + (1 + 2)", .vars = .{ .x = 10, .flag = true }, .expected_int = 13 },
-        .{ .expr = "(2 * 3) + x", .vars = .{ .x = 5, .flag = true }, .expected_int = 11 },
-        .{ .expr = "true && flag", .vars = .{ .x = 0, .flag = true }, .expected_bool = true },
-        .{ .expr = "true && flag", .vars = .{ .x = 0, .flag = false }, .expected_bool = false },
-        .{ .expr = "false || flag", .vars = .{ .x = 0, .flag = true }, .expected_bool = true },
-    };
-    for (cases) |case| {
-        var prog = try compile_mod.compile(testing.allocator, &environment, case.expr);
-        defer prog.deinit();
-
-        optimize(testing.allocator, &prog, &environment, &.{constantFolding}) catch {};
-
-        var activation = activation_mod.Activation.init(testing.allocator);
-        defer activation.deinit();
-        try activation.put("x", .{ .int = case.vars.x });
-        try activation.put("flag", .{ .bool = case.vars.flag });
-
-        var result = try eval_mod.eval(testing.allocator, &prog, &activation);
-        defer result.deinit(testing.allocator);
-
-        if (case.expected_int) |exp| try testing.expectEqual(exp, result.int);
-        if (case.expected_bool) |exp| try testing.expectEqual(exp, result.bool);
-    }
-}
-
-test "constant folding - no-op on variable-only expressions" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-    const b = environment.types.builtins;
-    try environment.addVarTyped("a", b.int_type);
-    try environment.addVarTyped("b_var", b.int_type);
-
-    // Pure variable expression should remain unchanged (no crash, correct eval).
-    var prog = try compile_mod.compile(testing.allocator, &environment, "a + b_var");
-    defer prog.deinit();
-    optimize(testing.allocator, &prog, &environment, &.{constantFolding}) catch {};
-
-    var activation = activation_mod.Activation.init(testing.allocator);
-    defer activation.deinit();
-    try activation.put("a", .{ .int = 3 });
-    try activation.put("b_var", .{ .int = 7 });
-
-    var result = try eval_mod.eval(testing.allocator, &prog, &activation);
-    defer result.deinit(testing.allocator);
-    try testing.expectEqual(@as(i64, 10), result.int);
-}
-
-test "constant folding - double arithmetic" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-
-    try expectFolded(&environment, "1.5 + 2.5", null, null, null, null, 4.0);
-    try expectFolded(&environment, "3.0 * 2.0", null, null, null, null, 6.0);
-}
-
-test "optimize with empty pass list is no-op" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-
-    var prog = try compile_mod.compile(testing.allocator, &environment, "1 + 2");
-    defer prog.deinit();
-
-    try optimize(testing.allocator, &prog, &environment, &.{});
-
-    var activation = activation_mod.Activation.init(testing.allocator);
-    defer activation.deinit();
-    var result = try eval_mod.eval(testing.allocator, &prog, &activation);
-    defer result.deinit(testing.allocator);
-    try testing.expectEqual(@as(i64, 3), result.int);
-}
-
-test "aggregate literal folding - list receiver calls fold" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-
-    // [1, 2, 3].size() should fold to 3 at compile time.
-    try expectFolded(&environment, "[1, 2, 3].size()", 3, null, null, null, null);
-    // String method on literal.
-    try expectFolded(&environment, "'hello world'.contains('world')", null, true, null, null, null);
-    // Nested: size of a list built from literals.
-    try expectFolded(&environment, "size([1, 2])", 2, null, null, null, null);
-}
-
-test "aggregate literal folding - map field access folds" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-
-    // {"a": 1}.a should fold to 1.
-    try expectFolded(&environment, "{\"a\": 42}.a", 42, null, null, null, null);
-    // Map index access.
-    try expectFolded(&environment, "{\"k\": true}[\"k\"]", null, true, null, null, null);
-}
-
-test "in on empty list folds to false" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-    const b = environment.types.builtins;
-    try environment.addVarTyped("x", b.int_type);
-
-    var prog = try compile_mod.compile(testing.allocator, &environment, "x in []");
-    defer prog.deinit();
-    optimize(testing.allocator, &prog, &environment, &.{constantFolding}) catch {};
-
-    // The root should now be a literal false regardless of x.
-    const root = prog.ast.node(prog.ast.root.?);
-    try testing.expectEqual(ast.Tag.literal_bool, root.tag());
-    try testing.expectEqual(false, root.data.literal_bool);
-}
-
-test "multi-pass catches cascading opportunities" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-    const b = environment.types.builtins;
-    try environment.addVarTyped("x", b.bool_type);
-
-    // `true && (1 + 2 == 3)`: first pass folds `1+2` to `3`, then `3==3`
-    // to `true`, then `true && true` to `true`. Requires multiple passes
-    // (or bottom-up handles it in one, but the point is it converges).
-    try expectFolded(&environment, "true && (1 + 2 == 3)", null, true, null, null, null);
-
-    // Identity then fold: `false || (2 * 3 > 5)` -> `2*3 > 5` -> `6 > 5` -> `true`
-    try expectFolded(&environment, "false || (2 * 3 > 5)", null, true, null, null, null);
-}
-
-test "variable inlining replaces env constants" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-    const b = environment.types.builtins;
-    try environment.addVarTyped("x", b.int_type);
+    try environment.addVarTyped("n", b.int_type);
     try environment.addConst("MAX_SIZE", b.int_type, .{ .int = 100 });
     try environment.addConst("PREFIX", b.string_type, try value_mod.string(testing.allocator, "api/"));
 
-    // MAX_SIZE is a constant, so `x < MAX_SIZE` inlines to `x < 100`.
-    // Can't fold further (x is a variable), but the constant is gone.
-    {
-        var prog = try compile_mod.compile(testing.allocator, &environment, "x < MAX_SIZE");
-        defer prog.deinit();
-        optimize(testing.allocator, &prog, &environment, &.{constantFolding}) catch {};
-
-        var activation = activation_mod.Activation.init(testing.allocator);
-        defer activation.deinit();
-        try activation.put("x", .{ .int = 50 });
-        var result = try eval_mod.eval(testing.allocator, &prog, &activation);
-        defer result.deinit(testing.allocator);
-        try testing.expectEqual(true, result.bool);
+    // Each expression, and the text of the optimized program.
+    for ([_][2][]const u8{
+        .{ "1 + 2", "3" },
+        .{ "2 * 3 + 1", "7" },
+        .{ "10 - 3", "7" },
+        .{ "15 / 3", "5" },
+        .{ "17 % 5", "2" },
+        .{ "1.5 + 2.5", "4.0" },
+        .{ "3.0 * 2.0", "6.0" },
+        .{ "'a' + 'b' + 'c'", "\"abc\"" },
+        .{ "!true", "false" },
+        .{ "1 < 2", "true" },
+        .{ "2 <= 2", "true" },
+        .{ "3 > 2", "true" },
+        .{ "2 >= 3", "false" },
+        .{ "1 == 1", "true" },
+        .{ "1 != 2", "true" },
+        .{ "false || false", "false" },
+        .{ "size('hello')", "5" },
+        // A known operand of `&&`, `||` or a condition.
+        .{ "true || x", "true" },
+        .{ "false && x", "false" },
+        .{ "true && x", "x" },
+        .{ "false || x", "x" },
+        .{ "true ? (1 + 2) : 0", "3" },
+        .{ "false ? 0 : 99", "99" },
+        // One fold opens the next.
+        .{ "true && (1 + 2 == 3)", "true" },
+        .{ "false || (2 * 3 > 5)", "true" },
+        .{ "n + n", "n + n" },
+        .{ "n + (1 + 2)", "n + 3" },
+        // Constants of the environment.
+        .{ "n < MAX_SIZE", "n < 100" },
+        .{ "MAX_SIZE + 1", "101" },
+        .{ "size(PREFIX)", "4" },
+        // Aggregates.
+        .{ "[1, 2, 3].size()", "3" },
+        .{ "'hello world'.contains('world')", "true" },
+        .{ "{'a': 42}.a", "42" },
+        .{ "{'k': true}['k']", "true" },
+        // Only the variable of a comprehension cannot fail: a variable and a
+        // binding of `cel.bind` can.
+        .{ "n in []", "n in []" },
+        .{ "cel.bind(y, 1 / 0, y in [])", "cel.bind(y, 1 / 0, y in [])" },
+        .{ "[n].all(y, y in [])", "[n].all(y, false)" },
+        // Macros.
+        .{ "[1, 2, 3].exists(e, e > 2)", "true" },
+        .{ "[1, 2, 3].all(e, e > 5)", "false" },
+        .{ "[1, 2, 3].exists_one(e, e == 2)", "true" },
+        // A list that a macro builds has no literal to stand for it.
+        .{ "[1, 2, 3].filter(e, e > 1).size()", "[1, 2, 3].filter(e, e > 1).size()" },
+        .{ "[1, 2].map(e, e * 2).size()", "[1, 2].map(e, e * 2).size()" },
+        .{ "[1, 2].exists(cel.iterVar(0, 0), cel.iterVar(0, 0) == 2)", "true" },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case[0]});
+        var program = try optimized(&environment, case[0], &.{constantFolding});
+        defer program.deinit();
+        const text = try unparse.unparse(testing.allocator, &program.ast);
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings(case[1], text);
     }
-
-    // Two constants fold away entirely: `MAX_SIZE + 1` -> 101.
-    try expectFolded(&environment, "MAX_SIZE + 1", 101, null, null, null, null);
-
-    // String constant inlines.
-    try expectFolded(&environment, "size(PREFIX)", 4, null, null, null, null);
 }
 
-test "precompileArguments caches regex matches() patterns" {
+/// Host functions whose calls a test counts.
+const Effects = struct {
+    var calls: u32 = 0;
+
+    fn now(_: std.mem.Allocator, _: []const value_mod.Value) env_mod.EvalError!value_mod.Value {
+        calls += 1;
+        return .{ .int = 5 };
+    }
+    fn matchNow(environment: *const Env, params: []const types.TypeRef) ?types.TypeRef {
+        return if (params.len <= 1) environment.types.builtins.int_type else null;
+    }
+    fn installPure(environment: *Env) anyerror!void {
+        const int = environment.types.builtins.int_type;
+        _ = try environment.addFunction("twice", false, &.{int}, int, now);
+    }
+};
+
+test "folding runs a host function or operator only when its library is pure" {
     var environment = try Env.initDefault(testing.allocator);
     defer environment.deinit();
-    const b = environment.types.builtins;
-    try environment.addVarTyped("text", b.string_type);
+    const int = environment.types.builtins.int_type;
+    const bool_type = environment.types.builtins.bool_type;
+    _ = try environment.addFunction("now", false, &.{}, int, Effects.now);
+    _ = try environment.addDynamicFunction("tick", false, Effects.matchNow, Effects.now);
+    _ = try environment.addBinaryOperator(.add, bool_type, int, int, Effects.now);
+    // Two static overloads are candidates for `dyn`, and one is not pure.
+    _ = try environment.addFunction("twice", false, &.{environment.types.builtins.string_type}, int, Effects.now);
+    try environment.addLibrary(.{ .name = "test.pure", .install = Effects.installPure, .pure = true });
 
-    var prog = try compile_mod.compile(testing.allocator, &environment, "text.matches('h.*o')");
-    defer prog.deinit();
-    try optimize(testing.allocator, &prog, &environment, &.{
-        constantFolding,
-        precompileArguments,
-    });
-
-    // The matches() node should have a precompiled context.
-    var has_prepared = false;
-    for (prog.prepared.items) |maybe| {
-        if (maybe != null) {
-            has_prepared = true;
-            break;
-        }
+    for ([_]struct { source: []const u8, calls: u32 }{
+        .{ .source = "now() < 10", .calls = 0 },
+        .{ .source = "tick(1) + 1", .calls = 0 },
+        .{ .source = "true + 1", .calls = 0 },
+        .{ .source = "[1, 2].all(x, tick(x) > 0)", .calls = 0 },
+        .{ .source = "[now()].size()", .calls = 0 },
+        .{ .source = "[1].all(x, twice(dyn(x)) > 0)", .calls = 0 },
+        .{ .source = "twice(1)", .calls = 1 },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case.source});
+        Effects.calls = 0;
+        var program = try compile_mod.compile(testing.allocator, &environment, case.source);
+        defer program.deinit();
+        try optimize(testing.allocator, &program, &environment, &.{constantFolding});
+        try testing.expectEqual(case.calls, Effects.calls);
     }
-    try testing.expect(has_prepared);
 
-    // Evaluate twice and verify both produce correct results via the
-    // cached pattern.
-    var activation = activation_mod.Activation.init(testing.allocator);
-    defer activation.deinit();
-    try activation.putString("text", "hello");
-    var r1 = try eval_mod.eval(testing.allocator, &prog, &activation);
-    defer r1.deinit(testing.allocator);
-    try testing.expectEqual(true, r1.bool);
-
-    activation.clearRetainingCapacity();
-    try activation.putString("text", "world");
-    var r2 = try eval_mod.eval(testing.allocator, &prog, &activation);
-    defer r2.deinit(testing.allocator);
-    try testing.expectEqual(false, r2.bool);
+    // A rewrite closes a subtree, so a later pass folds it.
+    try environment.addVarTyped("x", bool_type);
+    var program = try compile_mod.compile(testing.allocator, &environment, "!(x && false)");
+    defer program.deinit();
+    try optimize(testing.allocator, &program, &environment, &.{constantFolding});
+    try testing.expect(program.ast.node(program.ast.root.?).data.literal_bool);
 }
 
-test "precompileArguments is idempotent on re-run (no leak)" {
+test "a pass that has spent its meter leaves the other calls to the evaluation" {
     var environment = try Env.initDefault(testing.allocator);
     defer environment.deinit();
-    const b = environment.types.builtins;
-    try environment.addVarTyped("text", b.string_type);
+    var program = try compile_mod.compile(testing.allocator, &environment, "['a'.matches('a'), 'a'.matches('(a{100}){99}'), 'b'.matches('b')]");
+    defer program.deinit();
+    // The pass uses the meter that the program has: one with room for the
+    // first pattern only.
+    const meter = try testing.allocator.create(limits.Meter);
+    meter.* = limits.Meter.init(testing.allocator, .{ .budget = 20 }).?;
+    program.prepare_meter = meter;
+    try optimize(testing.allocator, &program, &environment, &.{precompileArguments});
 
-    var prog = try compile_mod.compile(testing.allocator, &environment, "text.matches('h.*o')");
-    defer prog.deinit();
-
-    // Running the pass twice must not leak the first context.
-    try optimize(testing.allocator, &prog, &environment, &.{
-        constantFolding,
-        precompileArguments,
-    });
-    try optimize(testing.allocator, &prog, &environment, &.{
-        precompileArguments,
-    });
-
-    // Eval still works after the re-run.
+    var prepared: u32 = 0;
+    for (program.prepared.items) |maybe| prepared += @intFromBool(maybe != null);
+    try testing.expectEqual(1, prepared);
     var activation = activation_mod.Activation.init(testing.allocator);
     defer activation.deinit();
-    try activation.putString("text", "hello");
-    var r = try eval_mod.eval(testing.allocator, &prog, &activation);
-    defer r.deinit(testing.allocator);
-    try testing.expectEqual(true, r.bool);
+    var result = try eval_mod.eval(testing.allocator, &program, &activation);
+    defer result.deinit(testing.allocator);
+    for (result.list.items, [_]bool{ true, false, true }) |item, want| try testing.expectEqual(want, item.bool);
 }
 
-test "precompileArguments skips when pattern is not a literal" {
+test "precompileArguments prepares a literal pattern once, and no other" {
     var environment = try Env.initDefault(testing.allocator);
     defer environment.deinit();
     const b = environment.types.builtins;
     try environment.addVarTyped("text", b.string_type);
     try environment.addVarTyped("pat", b.string_type);
 
-    var prog = try compile_mod.compile(testing.allocator, &environment, "text.matches(pat)");
-    defer prog.deinit();
-    try optimize(testing.allocator, &prog, &environment, &.{
-        constantFolding,
-        precompileArguments,
-    });
+    for ([_]struct { source: []const u8, prepared: u32 }{
+        .{ .source = "text.matches('h.*o')", .prepared = 1 },
+        .{ .source = "text.matches(pat)", .prepared = 0 },
+    }) |case| {
+        var program = try optimized(&environment, case.source, &.{ constantFolding, precompileArguments });
+        defer program.deinit();
+        // A second run must not leak the context of the first.
+        try optimize(testing.allocator, &program, &environment, &.{precompileArguments});
+        var prepared: u32 = 0;
+        for (program.prepared.items) |maybe| prepared += @intFromBool(maybe != null);
+        try testing.expectEqual(case.prepared, prepared);
 
-    // No precompiled context because the pattern arg is a variable.
-    for (prog.prepared.items) |maybe| {
-        try testing.expect(maybe == null);
+        var activation = activation_mod.Activation.init(testing.allocator);
+        defer activation.deinit();
+        try activation.putString("pat", "h.*o");
+        for ([_]struct { []const u8, bool }{ .{ "hello", true }, .{ "world", false } }) |input| {
+            try activation.putString("text", input[0]);
+            const result = try eval_mod.eval(testing.allocator, &program, &activation);
+            try testing.expectEqual(input[1], result.bool);
+        }
     }
-
-    // Falls through to the normal implementation; eval still works.
-    var activation = activation_mod.Activation.init(testing.allocator);
-    defer activation.deinit();
-    try activation.putString("text", "hello");
-    try activation.putString("pat", "h.*o");
-    var r = try eval_mod.eval(testing.allocator, &prog, &activation);
-    defer r.deinit(testing.allocator);
-    try testing.expectEqual(true, r.bool);
-}
-
-test "comprehension folding on literal iterables" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-
-    // exists with literal list and literal predicate folds to true.
-    try expectFolded(&environment, "[1, 2, 3].exists(x, x > 2)", null, true, null, null, null);
-    // all with literal list folds.
-    try expectFolded(&environment, "[1, 2, 3].all(x, x > 0)", null, true, null, null, null);
-    try expectFolded(&environment, "[1, 2, 3].all(x, x > 5)", null, false, null, null, null);
-    // exists_one.
-    try expectFolded(&environment, "[1, 2, 3].exists_one(x, x == 2)", null, true, null, null, null);
-    // filter produces a list, which can't become a literal, so the
-    // root stays a receiver_call. But size(filter(...)) should fold.
-    try expectFolded(&environment, "[1, 2, 3].filter(x, x > 1).size()", 2, null, null, null, null);
-    // map then size.
-    try expectFolded(&environment, "[1, 2].map(x, x * 2).size()", 2, null, null, null, null);
 }
 
 fn optimized(environment: *Env, expr: []const u8, passes: []const OptimizationPass) !Program {
@@ -1148,6 +884,10 @@ test "only the identifier that the checker resolved to a constant is folded" {
         "obj.field == 3",
         "has({'a': 1}.a)",
         "has({'a': {'b': 1}}.a.b)",
+        // A macro inside a block reads the slots of the block.
+        "cel.block([5], [1].map(x, cel.index(0)))[0]",
+        "cel.block([5], [1].map(x, cel.block([7], cel.index(0))))[0]",
+        "cel.block([5], [1].exists(x, cel.index(0) == 5) ? 1 : 2)",
     }) |expr| try expectSameOutcome(&environment, &activation, expr, &.{constantFolding});
 }
 
@@ -1202,33 +942,4 @@ test "optimizer-unbounded-constant-folding: a long string is not folded" {
         try constantFolding(testing.allocator, &program, &environment);
         try testing.expectEqual(case.folded, isLiteral(program.ast.node(program.ast.root.?).tag()));
     }
-}
-
-test "compileOptimized keeps the slots that a macro inside a block reads" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-    var activation = activation_mod.Activation.init(testing.allocator);
-    defer activation.deinit();
-
-    for ([_]struct { source: []const u8, expected: i64 }{
-        .{ .source = "cel.block([5], [1].map(x, cel.index(0)))[0]", .expected = 5 },
-        .{ .source = "cel.block([5], [1].map(x, cel.block([7], cel.index(0))))[0]", .expected = 7 },
-        .{ .source = "cel.block([5], [1].exists(x, cel.index(0) == 5) ? 1 : 2)", .expected = 1 },
-    }) |case| {
-        var program = try compile_mod.compile(testing.allocator, &environment, case.source);
-        defer program.deinit();
-        try optimize(testing.allocator, &program, &environment, &.{constantFolding});
-        var result = try eval_mod.eval(testing.allocator, &program, &activation);
-        defer result.deinit(testing.allocator);
-        try testing.expectEqual(case.expected, result.int);
-    }
-}
-
-test "constant folding folds a macro over cel.iterVar" {
-    var environment = try Env.initDefault(testing.allocator);
-    defer environment.deinit();
-    var program = try compile_mod.compile(testing.allocator, &environment, "[1, 2].exists(cel.iterVar(0, 0), cel.iterVar(0, 0) == 2)");
-    defer program.deinit();
-    try optimize(testing.allocator, &program, &environment, &.{constantFolding});
-    try testing.expect(program.ast.node(program.ast.root.?).data.literal_bool);
 }
