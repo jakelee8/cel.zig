@@ -470,11 +470,9 @@ fn maskCIDR(cidr: CIDRValue) CIDRValue {
 }
 
 fn cidrContainsIP(cidr: CIDRValue, ip: IPValue) bool {
-    if (ip.family != cidr.family) return false;
-    return switch (cidr.family) {
-        .ipv4 => std.mem.eql(u8, maskedBytes(ip.bytes, .ipv4, cidr.prefix_len)[12..16], cidr.bytes[12..16]),
-        .ipv6 => std.mem.eql(u8, &maskedBytes(ip.bytes, .ipv6, cidr.prefix_len), &cidr.bytes),
-    };
+    // IPv4 addresses share their first 12 bytes, so all 16 compare in both families.
+    return ip.family == cidr.family and
+        std.mem.eql(u8, &maskedBytes(ip.bytes, cidr.family, cidr.prefix_len), &cidr.bytes);
 }
 
 fn cidrContainsCIDR(outer: CIDRValue, inner: CIDRValue) bool {

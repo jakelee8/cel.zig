@@ -14,6 +14,14 @@ pub const Error = engine.Error;
 /// A match span in byte coordinates.
 pub const Match = engine.Match;
 
+/// The error that an expression sees.
+pub fn evalError(err: Error) cel_env.EvalError {
+    return switch (err) {
+        error.InvalidPattern => value_mod.RuntimeError.TypeMismatch,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
 pub fn matches(allocator: std.mem.Allocator, text: []const u8, pattern_text: []const u8) Error!bool {
     var program = try Program.compile(allocator, pattern_text);
     defer program.deinit(allocator);
@@ -57,10 +65,7 @@ pub fn evalMatchesPrepared(
 ) cel_env.EvalError!value_mod.Value {
     const program: *const Program = @ptrCast(@alignCast(ctx));
     if (args.len < 1 or args[0] != .string) return value_mod.RuntimeError.TypeMismatch;
-    const result = programMatches(allocator, program, args[0].string) catch |err| switch (err) {
-        error.InvalidPattern => return value_mod.RuntimeError.TypeMismatch,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
+    const result = programMatches(allocator, program, args[0].string) catch |err| return evalError(err);
     return .{ .bool = result };
 }
 
@@ -142,7 +147,7 @@ fn installRegexLibrary(environment: *cel_env.Env) !void {
     _ = try environment.addFunction("findAll", true, &.{ str, str }, list_str, evalFindAllMatches);
     _ = try environment.addFunction("findAll", true, &.{ str, str, int }, list_str, evalFindAllLimit);
     _ = try environment.addFunction("regex.extract", false, &.{ str, str }, str, evalExtract);
-    _ = try environment.addFunction("regex.extractAll", false, &.{ str, str }, list_str, evalExtractAll);
+    _ = try environment.addFunction("regex.extractAll", false, &.{ str, str }, list_str, evalFindAllMatches);
     _ = try environment.addFunction("regex.replace", false, &.{ str, str, str }, str, evalReplace);
     _ = try environment.addFunction("regex.replaceN", false, &.{ str, str, str, int }, str, evalReplaceN);
 }
@@ -150,10 +155,7 @@ fn installRegexLibrary(environment: *cel_env.Env) !void {
 fn evalFind(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
     if (args.len != 2 or args[0] != .string or args[1] != .string)
         return value_mod.RuntimeError.TypeMismatch;
-    const m = findFirst(allocator, args[0].string, args[1].string) catch |err| switch (err) {
-        error.InvalidPattern => return value_mod.RuntimeError.TypeMismatch,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
+    const m = findFirst(allocator, args[0].string, args[1].string) catch |err| return evalError(err);
     if (m) |match| return .{ .string = try allocator.dupe(u8, args[0].string[match.start..match.end]) };
     return .{ .string = try allocator.dupe(u8, "") };
 }
@@ -174,10 +176,7 @@ fn evalFindAllWithLimit(
 ) cel_env.EvalError!value_mod.Value {
     if (args.len != 2 or args[0] != .string or args[1] != .string)
         return value_mod.RuntimeError.TypeMismatch;
-    const all = findAll(allocator, args[0].string, args[1].string) catch |err| switch (err) {
-        error.InvalidPattern => return value_mod.RuntimeError.TypeMismatch,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
+    const all = findAll(allocator, args[0].string, args[1].string) catch |err| return evalError(err);
     defer allocator.free(all);
 
     const bounded_len: usize = if (limit) |n|
@@ -185,16 +184,13 @@ fn evalFindAllWithLimit(
     else
         all.len;
 
-    var out: std.ArrayListUnmanaged(value_mod.Value) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
-    try out.ensureTotalCapacity(allocator, bounded_len);
+    var out: value_mod.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
+    try out.list.ensureTotalCapacity(allocator, bounded_len);
     for (all[0..bounded_len]) |m| {
-        out.appendAssumeCapacity(.{ .string = try allocator.dupe(u8, args[0].string[m.start..m.end]) });
+        out.list.appendAssumeCapacity(.{ .string = try allocator.dupe(u8, args[0].string[m.start..m.end]) });
     }
-    return .{ .list = out };
+    return out;
 }
 
 fn evalExtract(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
@@ -203,36 +199,10 @@ fn evalExtract(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_
     const text = args[0].string;
     const pattern = args[1].string;
 
-    const m = findFirst(allocator, text, pattern) catch |err| switch (err) {
-        error.InvalidPattern => return value_mod.RuntimeError.TypeMismatch,
-        error.OutOfMemory => return error.OutOfMemory,
-    } orelse return value_mod.RuntimeError.NoMatchingOverload;
+    const found = findFirst(allocator, text, pattern) catch |err| return evalError(err);
+    const m = found orelse return value_mod.RuntimeError.NoMatchingOverload;
 
     return .{ .string = try allocator.dupe(u8, text[m.start..m.end]) };
-}
-
-fn evalExtractAll(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
-    if (args.len != 2 or args[0] != .string or args[1] != .string)
-        return value_mod.RuntimeError.TypeMismatch;
-    const text = args[0].string;
-    const pattern = args[1].string;
-
-    const all = findAll(allocator, text, pattern) catch |err| switch (err) {
-        error.InvalidPattern => return value_mod.RuntimeError.TypeMismatch,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer allocator.free(all);
-
-    var out: std.ArrayListUnmanaged(value_mod.Value) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
-    try out.ensureTotalCapacity(allocator, all.len);
-    for (all) |m| {
-        out.appendAssumeCapacity(.{ .string = try allocator.dupe(u8, text[m.start..m.end]) });
-    }
-    return .{ .list = out };
 }
 
 fn evalReplace(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
@@ -257,10 +227,7 @@ fn replaceImpl(
     replacement: []const u8,
     max_count: usize,
 ) cel_env.EvalError!value_mod.Value {
-    const all = findAll(allocator, text, pattern) catch |err| switch (err) {
-        error.InvalidPattern => return value_mod.RuntimeError.TypeMismatch,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
+    const all = findAll(allocator, text, pattern) catch |err| return evalError(err);
     defer allocator.free(all);
 
     const limit = @min(all.len, max_count);
@@ -669,7 +636,7 @@ test "matches on invalid UTF-8 text is a type mismatch, optimized or not" {
     defer activation.deinit();
     try activation.putString("s", "a\xFF");
 
-    for ([_]*const fn (std.mem.Allocator, *cel.Env, []const u8) anyerror!cel.Program{ plain, optimized }) |compile| {
+    inline for (.{ cel.compile, cel.compileOptimized }) |compile| {
         var alone = try compile(gpa, &environment, "s.matches('a')");
         defer alone.deinit();
         try std.testing.expectError(value_mod.RuntimeError.TypeMismatch, cel.evaluate(gpa, &alone, &activation, .{}));
@@ -680,14 +647,6 @@ test "matches on invalid UTF-8 text is a type mismatch, optimized or not" {
         defer result.deinit(gpa);
         try std.testing.expect(result.bool);
     }
-}
-
-fn plain(allocator: std.mem.Allocator, environment: *@import("../cel.zig").Env, source: []const u8) anyerror!@import("../cel.zig").Program {
-    return @import("../cel.zig").compile(allocator, environment, source);
-}
-
-fn optimized(allocator: std.mem.Allocator, environment: *@import("../cel.zig").Env, source: []const u8) anyerror!@import("../cel.zig").Program {
-    return @import("../cel.zig").compileOptimized(allocator, environment, source);
 }
 
 fn searchAndFree(allocator: std.mem.Allocator, text: []const u8, pattern: []const u8) !void {
@@ -707,7 +666,6 @@ fn libraryCallsAndFree(allocator: std.mem.Allocator) !void {
         evalFind,
         evalFindAllMatches,
         evalExtract,
-        evalExtractAll,
     }) |function| {
         try alloc_check.callAndFree(allocator, function, &.{ .{ .string = @constCast("abab") }, .{ .string = @constCast("ab") } });
     }

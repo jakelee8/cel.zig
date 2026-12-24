@@ -31,9 +31,7 @@ fn matchMarshalJson(environment: *const cel_env.Env, params: []const types.TypeR
 fn evalJsonUnmarshal(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1 or args[0] != .string) return value.RuntimeError.TypeMismatch;
     return parseJson(allocator, args[0].string) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.CostBudgetExceeded => return error.CostBudgetExceeded,
-        error.DeadlineExceeded => return error.DeadlineExceeded,
+        error.OutOfMemory, error.CostBudgetExceeded, error.DeadlineExceeded => |e| return e,
         else => return value.RuntimeError.TypeMismatch,
     };
 }

@@ -37,23 +37,17 @@ fn isMapLike(environment: *const cel_env.Env, actual: types.TypeRef) bool {
 fn evalMapMerge(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 2 or args[0] != .map or args[1] != .map) return value.RuntimeError.TypeMismatch;
 
-    var out: std.ArrayListUnmanaged(value.MapEntry) = .empty;
-    errdefer {
-        for (out.items) |*entry| {
-            entry.key.deinit(allocator);
-            entry.value.deinit(allocator);
-        }
-        out.deinit(allocator);
-    }
+    var out: value.Value = .{ .map = .empty };
+    errdefer out.deinit(allocator);
 
-    try out.ensureTotalCapacity(allocator, args[0].map.items.len + args[1].map.items.len);
+    try out.map.ensureTotalCapacity(allocator, args[0].map.items.len + args[1].map.items.len);
     for (args[0].map.items) |entry| {
-        try appendEntry(allocator, &out, entry);
+        try appendEntry(allocator, &out.map, entry);
     }
 
     for (args[1].map.items) |entry| {
         var replaced = false;
-        for (out.items) |*existing| {
+        for (out.map.items) |*existing| {
             if (try sameKey(allocator, existing.key, entry.key)) {
                 const next = try entry.value.clone(allocator);
                 existing.value.deinit(allocator);
@@ -62,10 +56,10 @@ fn evalMapMerge(allocator: std.mem.Allocator, args: []const value.Value) cel_env
                 break;
             }
         }
-        if (!replaced) try appendEntry(allocator, &out, entry);
+        if (!replaced) try appendEntry(allocator, &out.map, entry);
     }
 
-    return .{ .map = out };
+    return out;
 }
 
 /// `out` must have room for the entry.

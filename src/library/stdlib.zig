@@ -335,10 +335,8 @@ fn evalContains(allocator: std.mem.Allocator, args: []const value.Value) cel_env
 
 fn evalMatches(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 2 or args[0] != .string or args[1] != .string) return value.RuntimeError.TypeMismatch;
-    return .{ .bool = cel_regex.matches(allocator, args[0].string, args[1].string) catch |err| switch (err) {
-        error.InvalidPattern => return value.RuntimeError.TypeMismatch,
-        error.OutOfMemory => return error.OutOfMemory,
-    } };
+    return .{ .bool = cel_regex.matches(allocator, args[0].string, args[1].string) catch |err|
+        return cel_regex.evalError(err) };
 }
 
 fn evalBase64Encode(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {

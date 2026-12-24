@@ -1011,11 +1011,8 @@ fn decodeListValue(
     data: []const u8,
     depth: u32,
 ) DecodeError!value.Value {
-    var out: std.ArrayListUnmanaged(value.Value) = .empty;
-    errdefer {
-        for (out.items) |*entry| entry.deinit(allocator);
-        out.deinit(allocator);
-    }
+    var out: value.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
     var cursor: usize = 0;
     while (cursor < data.len) {
         const tag = try decodeTag(data, &cursor);
@@ -1024,10 +1021,10 @@ fn decodeListValue(
             continue;
         }
         const bytes = try readLengthDelimited(data, &cursor);
-        try out.ensureUnusedCapacity(allocator, 1);
-        out.appendAssumeCapacity(try decodeMessageAt(allocator, environment, "google.protobuf.Value", bytes, depth + 1));
+        try out.list.ensureUnusedCapacity(allocator, 1);
+        out.list.appendAssumeCapacity(try decodeMessageAt(allocator, environment, "google.protobuf.Value", bytes, depth + 1));
     }
-    return .{ .list = out };
+    return out;
 }
 
 fn decodeStruct(
@@ -1036,14 +1033,8 @@ fn decodeStruct(
     data: []const u8,
     depth: u32,
 ) DecodeError!value.Value {
-    var out: std.ArrayListUnmanaged(value.MapEntry) = .empty;
-    errdefer {
-        for (out.items) |*entry| {
-            entry.key.deinit(allocator);
-            entry.value.deinit(allocator);
-        }
-        out.deinit(allocator);
-    }
+    var out: value.Value = .{ .map = .empty };
+    errdefer out.deinit(allocator);
 
     var cursor: usize = 0;
     while (cursor < data.len) {
@@ -1072,12 +1063,12 @@ fn decodeStruct(
             }
         }
         if (entry_key == null) entry_key = try value.string(allocator, "");
-        try out.append(allocator, .{
+        try out.map.append(allocator, .{
             .key = entry_key.?,
             .value = entry_value orelse .null,
         });
     }
-    return .{ .map = out };
+    return out;
 }
 
 fn decodeValueMessage(

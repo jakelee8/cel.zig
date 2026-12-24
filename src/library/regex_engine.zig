@@ -238,22 +238,20 @@ const Parser = struct {
         // A repeat directly after a repeat is invalid, as in RE2.
         var after_repeat = false;
         while (self.peek()) |c| {
-            var counts: ?Counts = null;
-            switch (c) {
+            const counts: ?Counts = switch (c) {
                 ')', '|' => break,
-                '*' => counts = .{ .min = 0, .max = null },
-                '+' => counts = .{ .min = 1, .max = null },
-                '?' => counts = .{ .min = 0, .max = 1 },
-                else => {},
-            }
-            if (counts != null) {
-                self.pos += 1;
-            } else if (c == '{') {
-                counts = try self.parseBraces();
-                // Where nothing can repeat, a brace that starts no count is a
-                // literal. After an item it must start a count.
-                if (counts == null and items.items.len != 0) return error.InvalidPattern;
-            }
+                '*', '+', '?' => blk: {
+                    self.pos += 1;
+                    break :blk .{ .min = @intFromBool(c == '+'), .max = if (c == '?') 1 else null };
+                },
+                '{' => try self.parseBraces() orelse blk: {
+                    // Where nothing can repeat, a brace that starts no count
+                    // is a literal. After an item it must start a count.
+                    if (items.items.len != 0) return error.InvalidPattern;
+                    break :blk null;
+                },
+                else => null,
+            };
 
             if (counts) |repeat| {
                 if (items.items.len == 0 or after_repeat) return error.InvalidPattern;
@@ -819,9 +817,13 @@ pub const Searcher = struct {
             .text_end => pos == text.len,
             .line_start => pos == 0 or text[pos - 1] == '\n',
             .line_end => pos == text.len or text[pos] == '\n',
-            .word_boundary => self.isWordAt(pos) != (pos != 0 and self.isWordAt(pos - 1)),
-            .not_word_boundary => self.isWordAt(pos) == (pos != 0 and self.isWordAt(pos - 1)),
+            .word_boundary => self.isWordBoundary(pos),
+            .not_word_boundary => !self.isWordBoundary(pos),
         };
+    }
+
+    fn isWordBoundary(self: *const Searcher, pos: usize) bool {
+        return self.isWordAt(pos) != (pos != 0 and self.isWordAt(pos - 1));
     }
 
     /// Word characters are ASCII, so one byte decides.

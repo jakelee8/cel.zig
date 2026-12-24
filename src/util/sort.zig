@@ -13,7 +13,6 @@ pub fn mergeSort(
     context: anytype,
     comptime lessThan: fn (@TypeOf(context), T, T) E!bool,
 ) (std.mem.Allocator.Error || E)!void {
-    if (items.len < 2) return;
     const buffer = try allocator.alloc(T, items.len / 2);
     defer allocator.free(buffer);
     try sortRange(T, E, items, buffer, context, lessThan);
