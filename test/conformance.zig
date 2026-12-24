@@ -144,6 +144,12 @@ const excluded_cases = [_]CaseName{
     // `lists.range` has no cap: the specification calls the limit overridable,
     // and the budget of an evaluation bounds the call.
     .{ .suite = "lists_ext", .section = "range", .name = "limit_exceeded_error" },
+    // Every type value has the one type `type`, so no host function can declare
+    // a parameter `type(T)` that binds `T`.
+    .{ .suite = "type_deduction", .section = "type_parameters_in_type_type", .name = "type_param_in_type_type_int" },
+    .{ .suite = "type_deduction", .section = "type_parameters_in_type_type", .name = "type_param_in_type_type_string" },
+    .{ .suite = "type_deduction", .section = "type_parameters_in_type_type", .name = "composite_type_param_in_type_type" },
+    .{ .suite = "type_deduction", .section = "type_parameters_in_type_type", .name = "nested_type_param_in_type_type" },
 };
 
 fn isExcluded(suite: []const u8, test_case: TestCase) bool {

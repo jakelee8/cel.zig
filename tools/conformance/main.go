@@ -500,7 +500,9 @@ func normalizeType(ty *expr.Type) (string, error) {
 	case *expr.Type_TypeParam:
 		return "type_param(" + kind.TypeParam + ")", nil
 	case *expr.Type_Type:
-		if kind.Type == nil {
+		// Every type value has one type, which the specification also writes
+		// as type(dyn).
+		if kind.Type == nil || kind.Type.GetDyn() != nil {
 			return "type", nil
 		}
 		nested, err := normalizeType(kind.Type)
