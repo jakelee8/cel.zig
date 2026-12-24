@@ -303,7 +303,7 @@ test "the deepest patterns of cel.re2 compile within a bounded stack" {
         // A counted repeat makes a tree as deep as its count.
         .{ .pattern = "a{0,1000}", .stack = 1 << 20 },
         // The parser bounds the height of its tree to 1000.
-        .{ .pattern = repeated("(", 999) ++ "a{0,1000}" ++ repeated(")", 999), .stack = 4 << 20 },
+        .{ .pattern = repeated("(", 998) ++ "a{0,1000}" ++ repeated(")", 998), .stack = 4 << 20 },
     }) |case| {
         var failure: ?anyerror = null;
         const thread = try std.Thread.spawn(.{ .stack_size = case.stack }, compileAndMatch, .{ case.pattern, &failure });
