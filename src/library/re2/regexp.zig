@@ -30,6 +30,7 @@ const search = @import("search.zig");
 const unicode = @import("unicode.zig");
 const onepass = @import("onepass.zig");
 const max_instructions = @import("../regex_engine.zig").max_instructions;
+const limits = @import("../../eval/limits.zig");
 
 pub const ParseError = parse.ParseError;
 pub const ExecError = exec.Error;
@@ -385,7 +386,7 @@ fn compileInternal(gpa: std.mem.Allocator, expr: []const u8, mode: ast.Flags, lo
 /// `Error.Expr` as a sub-slice of `expr`.
 fn build(gpa: std.mem.Allocator, expr: []const u8, mode: ast.Flags, longest: bool, frag: *?[]const u8) ParseError!Regexp {
     const arena = try gpa.create(std.heap.ArenaAllocator);
-    arena.* = std.heap.ArenaAllocator.init(gpa);
+    arena.* = std.heap.ArenaAllocator.init(limits.arenaChild(gpa));
     errdefer {
         arena.deinit();
         gpa.destroy(arena);

@@ -23,7 +23,7 @@ pub const Options = struct {
 };
 
 /// The list library with a cap for `lists.range`, under the same name. An
-/// environment takes the first of the two that it installs.
+/// environment that holds one of the two refuses the other.
 pub fn listLibraryWith(comptime options: Options) cel_env.Library {
     return .{
         .name = list_library.name,

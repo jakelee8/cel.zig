@@ -533,7 +533,7 @@ fn checkMemberNames(allocator: std.mem.Allocator, entries: []const value.MapEntr
         if (entry.key != .string) break;
     } else return;
 
-    var arena = std.heap.ArenaAllocator.init(allocator);
+    var arena = std.heap.ArenaAllocator.init(limits.arenaChild(allocator));
     defer arena.deinit();
     const names = try arena.allocator().alloc([]const u8, entries.len);
     for (names, entries) |*name, entry| name.* = switch (entry.key) {

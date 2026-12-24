@@ -218,8 +218,13 @@ fn estimateMacro(
 ) CostEstimate {
     const args = program.ast.expr_ranges.items[args_range.start..][0..args_range.len];
     switch (macro_call) {
-        // has(x.field) => cost 1
-        .has => return .{ .min = 1, .max = 1 },
+        // has(x.field) => cost 1 + x, and has(x[i]) also i
+        .has => return switch (program.ast.node(args[0]).data) {
+            .select => |sel| estimateNode(program, sel.target).addScalar(1),
+            // An absent optional skips the index.
+            .index => |access| estimateNode(program, access.target).add(estimateNode(program, access.index).optional()).addScalar(1),
+            else => estimateNode(program, args[0]).addScalar(1),
+        },
 
         // cel.bind(var, init, body) => cost 1 + init + body
         .bind => return estimateNode(program, args[1]).absorbed().add(estimateNode(program, args[2])).addScalar(1),
@@ -390,6 +395,7 @@ test "the minimum is not above the cost of an evaluation that returns a value" {
         "a.b.c",
         "math.abs(-1)",
         "cel.bind(v, size([1, 2, 3]), 1)",
+        "has({'k': size([1, 2, 3])}.k)",
     };
     for (exprs) |expr| {
         var program = try compile_mod.compile(std.testing.allocator, &environment, expr);
@@ -417,6 +423,11 @@ test "the maximum counts each argument that runs for each element" {
     defer mapped.deinit();
     // The predicate of the four-argument form is as much work as the filter's.
     try std.testing.expectEqual(estimateCost(&filtered).max, estimateCost(&mapped).max);
+
+    // `has` evaluates what it selects from.
+    var tested = try compile_mod.compile(std.testing.allocator, &environment, "has({'a': lists.range(9).filter(i, " ++ inner ++ ")}.a)");
+    defer tested.deinit();
+    try std.testing.expect(estimateCost(&tested).max > estimateCost(&filtered).max);
 }
 
 test "cost estimate properties" {

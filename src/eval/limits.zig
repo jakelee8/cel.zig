@@ -122,6 +122,24 @@ pub const Meter = struct {
         .free = free,
     };
 
+    /// `vtable` for `arenaChild`.
+    const block_vtable: std.mem.Allocator.VTable = .{
+        .alloc = allocBlock,
+        .resize = resize,
+        .remap = remap,
+        .free = freeBlock,
+    };
+
+    const block_alignment: std.mem.Alignment = .@"16";
+
+    fn allocBlock(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        return alloc(ctx, len, alignment.max(block_alignment), ret_addr);
+    }
+
+    fn freeBlock(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        free(ctx, memory, alignment.max(block_alignment), ret_addr);
+    }
+
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *Meter = @ptrCast(@alignCast(ctx));
         self.spend(len) catch return null;
@@ -144,6 +162,15 @@ pub const Meter = struct {
         self.child.rawFree(memory, alignment, ret_addr);
     }
 };
+
+/// The allocator to build an arena on, for one that sits on `allocator`. An
+/// arena pads by the address of its block, so what it asks a meter for would
+/// depend on the meter's child. The blocks of this allocator come at one
+/// alignment.
+pub fn arenaChild(allocator: std.mem.Allocator) std.mem.Allocator {
+    const meter = Meter.of(allocator) orelse return allocator;
+    return .{ .ptr = meter, .vtable = &Meter.block_vtable };
+}
 
 /// Charges `steps` of work that grows faster than the size of the arguments of
 /// a function. A host function passes the allocator that it was given: an

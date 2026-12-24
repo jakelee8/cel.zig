@@ -110,7 +110,7 @@ A field of `cel.message` holds a bool, an int, a uint, a double, a string, bytes
 
 `Env.init` takes the value of each `cel.constant` option and frees it, also when `Env.init` fails.
 
-An `Env` and its children install a library name once. A library that is installed again is left as it is, and another library under an installed name, such as `cel.listsWith` beside `cel.lists` or two different caps, is `error.LibraryExists`.
+An `Env` installs a library name once, and counts what its parents hold. A library that is installed again is left as it is, and another library under an installed name, such as `cel.listsWith` beside `cel.lists` or two different caps, is `error.LibraryExists`.
 
 `cel.container("acme.v1")` makes a name be looked up under `acme.v1`, then under `acme`, then as it is written. A name with a leading dot is only the name as it is written. A child made with `env.extend` has the options of its parent and takes more through the methods of `Env`. It also finds what its parent gets later: a variable, a function, a message field, a library. A parent must not get declarations while a child compiles or evaluates.
 
@@ -435,7 +435,7 @@ Code that used these internal declarations has to expect that they are gone: `ce
 
 `EvalOptions.cost` receives the units that the evaluation spent, rounded down, also when it ends in an error. It needs no budget. A budget gives a part of a unit for free, so the cost of an evaluation that succeeds is never above its budget, and is enough as its budget.
 
-One evaluation costs the same with every allocator. The cost depends on the build mode. `evaluateTracked` and `partialEvaluate` keep a state, and also charge each value that they capture.
+One evaluation costs the same with every allocator. A function that builds an arena on its allocator builds it on `cel.eval.limits.arenaChild(allocator)`: else what the arena asks for depends on the addresses that it gets. The cost depends on the build mode. `evaluateTracked` and `partialEvaluate` keep a state, and also charge each value that they capture.
 
 When another thread stores true in the flag of `EvalOptions.cancel`, the evaluation ends with `error.Cancelled`. It reads the flag at least once for each 64 units that it spends, so one linear function over its arguments can pass the flag.
 

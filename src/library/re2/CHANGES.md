@@ -10,6 +10,7 @@ A search charges the meter of the allocator of its `Scratch`, so a budget, a dea
 - `matchesScratchN` is public.
 - Each step of the Pike VM, the one-pass engine and the bitstate backtracker charges one regex step. Each copy or clear of capture slots and of visit marks charges its bytes. A plain literal pattern is found by a substring search, which charges nothing and is linear in the text.
 - A search can return `CostBudgetExceeded`, `DeadlineExceeded` and `Cancelled`.
+- The arenas of `regexp.zig` and `onepass.zig` sit on `limits.arenaChild`, so what a compile charges does not depend on the addresses that it gets.
 
 ## Limits of a pattern
 

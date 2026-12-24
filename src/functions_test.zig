@@ -476,6 +476,76 @@ test "lists.range up to the cap of its library" {
     try child.addLibrary(cel.lists);
 }
 
+/// Gives each block of an alignment below 16 at 8 modulo 16.
+const OffsetAllocator = struct {
+    child: std.mem.Allocator,
+
+    fn allocator(self: *OffsetAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *OffsetAllocator = @ptrCast(@alignCast(ctx));
+        if (alignment.toByteUnits() >= 16) return self.child.rawAlloc(len, alignment, ret_addr);
+        const block = self.child.rawAlloc(len + 8, .@"16", ret_addr) orelse return null;
+        return block + 8;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *OffsetAllocator = @ptrCast(@alignCast(ctx));
+        if (alignment.toByteUnits() >= 16) return self.child.rawFree(memory, alignment, ret_addr);
+        self.child.rawFree((memory.ptr - 8)[0 .. memory.len + 8], .@"16", ret_addr);
+    }
+};
+
+test "the arenas of the library cost the same wherever their blocks are" {
+    const sources = [_][]const u8{
+        "'id:1 id:2'.matches(p)",
+        "json.encode({1: 2, 3: 4}) != ''",
+    };
+    const engine_sources = [_][]const u8{
+        "regex.extractAll('id:1 id:2', p).size() == 2",
+        "regex.extract('id:1 id:2', p).hasValue()",
+        "regex.replace('id:1 id:2', p, 'x') != ''",
+        "'id:1 id:2'.find(p) != ''",
+        "'id:1 id:2'.findAll(p).size() == 2",
+    };
+    for ([_]struct { library: cel.Library, sources: []const []const u8 }{
+        .{ .library = cel.json, .sources = &sources },
+        .{ .library = cel.regex, .sources = &(sources[0..1].* ++ engine_sources) },
+    }) |case| {
+        var environment = try cel.Env.init(gpa, &.{ cel.withLibrary(case.library), cel.variable("p", cel.StringType) });
+        defer environment.deinit();
+        var activation = cel.Activation.init(gpa);
+        defer activation.deinit();
+        var pattern = "id:([0-9])".*;
+        try activation.put("p", .{ .string = &pattern });
+        for (case.sources) |source| {
+            errdefer std.debug.print("{s}\n", .{source});
+            var program = try cel.compile(gpa, &environment, source);
+            defer program.deinit();
+            var expected: u64 = 0;
+            var direct = try cel.evaluate(std.heap.c_allocator, &program, &activation, .{ .cost = &expected });
+            direct.deinit(std.heap.c_allocator);
+            var offset: OffsetAllocator = .{ .child = gpa };
+            var cost: u64 = 0;
+            var shifted = try cel.evaluate(offset.allocator(), &program, &activation, .{ .cost = &cost });
+            shifted.deinit(offset.allocator());
+            try std.testing.expectEqual(expected, cost);
+            var scratch = cel.EvalScratch.init(std.heap.c_allocator);
+            defer scratch.deinit();
+            var scratched = try cel.evaluateWithScratchOptions(&scratch, &program, &activation, .{ .cost = &cost, .budget = expected });
+            scratched.deinit(std.heap.c_allocator);
+            try std.testing.expectEqual(expected, cost);
+        }
+    }
+}
+
 test "an evaluation costs the same on each allocator and entry point" {
     var environment = try testEnv();
     defer environment.deinit();
