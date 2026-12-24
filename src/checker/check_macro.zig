@@ -1,10 +1,10 @@
 const std = @import("std");
 const ast = @import("../parse/ast.zig");
 const compiler_program = @import("../compiler/program.zig");
+const scope_mod = @import("../compiler/scope.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
 
-const BindingRef = compiler_program.BindingRef;
 const MacroCall = compiler_program.MacroCall;
 
 pub fn checkHasMacro(comptime ErrorType: type, self: anytype, index: ast.Index, call: ast.Call) ErrorType!types.TypeRef {
@@ -50,11 +50,8 @@ pub fn checkBindMacro(comptime ErrorType: type, self: anytype, index: ast.Index,
     if (call.args.len != 3) return ErrorType.InvalidMacro;
     const binding_name = self.extractSimpleIdent(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
     const binding_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
-    try self.local_bindings.append(self.allocator, .{
-        .name = .{ .ident = binding_name },
-        .ty = binding_ty,
-    });
-    defer _ = self.local_bindings.pop();
+    try self.scope.pushName(self.allocator, .{ .ident = binding_name }, binding_ty);
+    defer _ = self.scope.popName();
 
     const body_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 2]);
     self.resolutions[@intFromEnum(index)] = .{ .macro = .bind };
@@ -70,23 +67,12 @@ pub fn checkBlockMacro(comptime ErrorType: type, self: anytype, index: ast.Index
         else => return ErrorType.InvalidMacro,
     };
 
-    const depth = self.block_depth;
-    self.block_depth += 1;
-    defer self.block_depth -= 1;
-
-    const local_mark = self.local_bindings.items.len;
-    defer self.local_bindings.items.len = local_mark;
+    try self.scope.openFrame(self.allocator);
+    defer self.scope.closeFrame();
 
     for (0..bindings_range.len) |i| {
         const item = self.ast.list_items.items[bindings_range.start + i];
-        const expr_ty = try self.check(item.value);
-        try self.local_bindings.append(self.allocator, .{
-            .name = .{ .block_index = .{
-                .depth = depth,
-                .index = @intCast(i),
-            } },
-            .ty = expr_ty,
-        });
+        try self.scope.appendSlot(self.allocator, try self.check(item.value));
     }
 
     const body_ty = try self.check(body_index);
@@ -96,27 +82,18 @@ pub fn checkBlockMacro(comptime ErrorType: type, self: anytype, index: ast.Index
 
 pub fn checkBlockIndexCall(comptime ErrorType: type, self: anytype, index: ast.Index, call: ast.Call) ErrorType!types.TypeRef {
     if (call.args.len != 1) return ErrorType.InvalidCall;
-    if (self.block_depth == 0) return ErrorType.InvalidCall;
-    const block_index = try self.parseU32LiteralArg(self.ast.expr_ranges.items[call.args.start]);
-    const binding_ref: BindingRef = .{ .block_index = .{
-        .depth = self.block_depth - 1,
-        .index = block_index,
-    } };
-    const binding_ty = self.lookupBinding(binding_ref) orelse return ErrorType.InvalidCall;
-    self.resolutions[@intFromEnum(index)] = .{ .block_index = .{
-        .depth = binding_ref.block_index.depth,
-        .index = binding_ref.block_index.index,
-    } };
+    if (self.scope.depth() == 0) return ErrorType.InvalidCall;
+    const depth = self.scope.depth() - 1;
+    const slot = try self.parseU32LiteralArg(self.ast.expr_ranges.items[call.args.start]);
+    const binding_ty = self.scope.slot(depth, slot) orelse return ErrorType.InvalidCall;
+    self.resolutions[@intFromEnum(index)] = .{ .block_index = .{ .depth = depth, .index = slot } };
     return binding_ty;
 }
 
 pub fn checkIterVarCall(comptime ErrorType: type, self: anytype, index: ast.Index, call: ast.Call) ErrorType!types.TypeRef {
-    const binding_ref = self.extractIterVarBindingFromCall(call) orelse return ErrorType.InvalidCall;
-    const binding_ty = self.lookupBinding(binding_ref) orelse return ErrorType.InvalidCall;
-    self.resolutions[@intFromEnum(index)] = .{ .iter_var = .{
-        .depth = binding_ref.iter_var.depth,
-        .slot = binding_ref.iter_var.slot,
-    } };
+    const ref = scope_mod.iterVarOf(self.ast, call.args) orelse return ErrorType.InvalidCall;
+    const binding_ty = self.scope.lookupName(.{ .iter_var = ref }) orelse return ErrorType.InvalidCall;
+    self.resolutions[@intFromEnum(index)] = .{ .iter_var = ref };
     return binding_ty;
 }
 
@@ -128,20 +105,6 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
     const macro_name = self.ast.strings.get(call.name);
     const has_list_library = self.env.hasLibrary("cel.lib.ext.lists");
     const has_two_var_library = self.env.hasLibrary("cel.lib.ext.comprev2");
-    if (std.mem.eql(u8, macro_name, "bind") and receiverTargetIsNamespace(self, call.target, "cel")) {
-        if (call.args.len != 3) return ErrorType.InvalidMacro;
-        const binding_name = self.extractSimpleIdent(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
-        const binding_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
-        try self.local_bindings.append(self.allocator, .{
-            .name = .{ .ident = binding_name },
-            .ty = binding_ty,
-        });
-        defer _ = self.local_bindings.pop();
-
-        const body_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 2]);
-        self.resolutions[@intFromEnum(index)] = .{ .macro = .bind };
-        return body_ty;
-    }
     if (!std.mem.eql(u8, macro_name, "all") and
         !std.mem.eql(u8, macro_name, "exists") and
         !std.mem.eql(u8, macro_name, "exists_one") and
@@ -164,17 +127,14 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
 
     if (std.mem.eql(u8, macro_name, "optMap") or std.mem.eql(u8, macro_name, "optFlatMap")) {
         if (call.args.len != 2) return ErrorType.InvalidMacro;
-        const binding_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
+        const binding_name = scope_mod.bindingRefOf(self.ast, self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
         const binding_ty = target_optional_inner orelse switch (target_spec) {
             .dyn, .type_param => self.env.types.builtins.dyn_type,
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.local_bindings.append(self.allocator, .{
-            .name = binding_name,
-            .ty = binding_ty,
-        });
-        defer _ = self.local_bindings.pop();
+        try self.scope.pushName(self.allocator, binding_name, binding_ty);
+        defer _ = self.scope.popName();
 
         const body_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
         if (std.mem.eql(u8, macro_name, "optMap")) {
@@ -191,18 +151,15 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
 
     if (has_list_library and std.mem.eql(u8, macro_name, "sortBy")) {
         if (call.args.len != 2) return ErrorType.InvalidMacro;
-        const iter_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
+        const iter_name = scope_mod.bindingRefOf(self.ast, self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
         const element_ty = switch (target_spec) {
             .list => |elem_ty| elem_ty,
             .dyn => self.env.types.builtins.dyn_type,
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.local_bindings.append(self.allocator, .{
-            .name = iter_name,
-            .ty = element_ty,
-        });
-        defer _ = self.local_bindings.pop();
+        try self.scope.pushName(self.allocator, iter_name, element_ty);
+        defer _ = self.scope.popName();
 
         const key_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
         if (!self.env.types.isSimpleComparable(key_ty) and self.env.types.spec(key_ty) != .dyn) {
@@ -219,7 +176,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
         std.mem.eql(u8, macro_name, "existsOne"))
     {
         if (call.args.len == 2) {
-            const iter_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
+            const iter_name = scope_mod.bindingRefOf(self.ast, self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
             const element_ty = switch (target_spec) {
                 .list => |elem_ty| elem_ty,
                 .map => |m| m.key,
@@ -227,11 +184,8 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
                 else => return ErrorType.InvalidMacro,
             };
 
-            try self.local_bindings.append(self.allocator, .{
-                .name = iter_name,
-                .ty = element_ty,
-            });
-            defer _ = self.local_bindings.pop();
+            try self.scope.pushName(self.allocator, iter_name, element_ty);
+            defer _ = self.scope.popName();
 
             const pred_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
             if (!self.isBoolish(pred_ty)) return ErrorType.InvalidMacro;
@@ -246,8 +200,8 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
         }
 
         if (call.args.len != 3) return ErrorType.InvalidMacro;
-        const first_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
-        const second_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start + 1]) orelse return ErrorType.InvalidMacro;
+        const first_name = scope_mod.bindingRefOf(self.ast, self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
+        const second_name = scope_mod.bindingRefOf(self.ast, self.ast.expr_ranges.items[call.args.start + 1]) orelse return ErrorType.InvalidMacro;
         const bindings = switch (target_spec) {
             .list => |elem_ty| BindingPair{
                 .first = self.env.types.builtins.int_type,
@@ -264,16 +218,10 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.local_bindings.append(self.allocator, .{
-            .name = first_name,
-            .ty = bindings.first,
-        });
-        defer _ = self.local_bindings.pop();
-        try self.local_bindings.append(self.allocator, .{
-            .name = second_name,
-            .ty = bindings.second,
-        });
-        defer _ = self.local_bindings.pop();
+        try self.scope.pushName(self.allocator, first_name, bindings.first);
+        defer _ = self.scope.popName();
+        try self.scope.pushName(self.allocator, second_name, bindings.second);
+        defer _ = self.scope.popName();
 
         const pred_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 2]);
         if (!self.isBoolish(pred_ty)) return ErrorType.InvalidMacro;
@@ -289,7 +237,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
 
     if (std.mem.eql(u8, macro_name, "filter")) {
         if (call.args.len != 2) return ErrorType.InvalidMacro;
-        const iter_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
+        const iter_name = scope_mod.bindingRefOf(self.ast, self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
         const element_ty = switch (target_spec) {
             .list => |elem_ty| elem_ty,
             .map => |m| m.key,
@@ -297,11 +245,8 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.local_bindings.append(self.allocator, .{
-            .name = iter_name,
-            .ty = element_ty,
-        });
-        defer _ = self.local_bindings.pop();
+        try self.scope.pushName(self.allocator, iter_name, element_ty);
+        defer _ = self.scope.popName();
 
         const pred_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
         if (!self.isBoolish(pred_ty)) return ErrorType.InvalidMacro;
@@ -317,7 +262,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
 
     if (std.mem.eql(u8, macro_name, "map")) {
         if (call.args.len < 2 or call.args.len > 3) return ErrorType.InvalidMacro;
-        const iter_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
+        const iter_name = scope_mod.bindingRefOf(self.ast, self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
         const element_ty = switch (target_spec) {
             .list => |elem_ty| elem_ty,
             .map => |m| m.key,
@@ -325,11 +270,8 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.local_bindings.append(self.allocator, .{
-            .name = iter_name,
-            .ty = element_ty,
-        });
-        defer _ = self.local_bindings.pop();
+        try self.scope.pushName(self.allocator, iter_name, element_ty);
+        defer _ = self.scope.popName();
 
         const result_ty = if (call.args.len == 2) blk: {
             break :blk try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
@@ -350,8 +292,8 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
         const expects_map = std.mem.eql(u8, macro_name, "transformMap") or std.mem.eql(u8, macro_name, "transformMapEntry");
         const entry_map = std.mem.eql(u8, macro_name, "transformMapEntry");
         if (call.args.len < 3 or call.args.len > 4) return ErrorType.InvalidMacro;
-        const first_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
-        const second_name = try self.extractBindingRef(self.ast.expr_ranges.items[call.args.start + 1]) orelse return ErrorType.InvalidMacro;
+        const first_name = scope_mod.bindingRefOf(self.ast, self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
+        const second_name = scope_mod.bindingRefOf(self.ast, self.ast.expr_ranges.items[call.args.start + 1]) orelse return ErrorType.InvalidMacro;
         const bindings = switch (target_spec) {
             .list => |elem_ty| BindingPair{
                 .first = self.env.types.builtins.int_type,
@@ -368,16 +310,10 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
             else => return ErrorType.InvalidMacro,
         };
 
-        try self.local_bindings.append(self.allocator, .{
-            .name = first_name,
-            .ty = bindings.first,
-        });
-        defer _ = self.local_bindings.pop();
-        try self.local_bindings.append(self.allocator, .{
-            .name = second_name,
-            .ty = bindings.second,
-        });
-        defer _ = self.local_bindings.pop();
+        try self.scope.pushName(self.allocator, first_name, bindings.first);
+        defer _ = self.scope.popName();
+        try self.scope.pushName(self.allocator, second_name, bindings.second);
+        defer _ = self.scope.popName();
 
         const transform_index: ast.Index = if (call.args.len == 3)
             self.ast.expr_ranges.items[call.args.start + 2]

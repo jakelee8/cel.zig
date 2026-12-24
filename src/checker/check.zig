@@ -9,6 +9,7 @@ const InlineList = @import("../util/inline_list.zig").InlineList;
 const parser = @import("../parse/parser.zig");
 const repeated = @import("../parse/test_source.zig").repeated;
 const resolve = @import("resolve.zig");
+const scope_mod = @import("../compiler/scope.zig");
 const stdlib = @import("../library/stdlib.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
@@ -40,10 +41,6 @@ pub const CallResolution = compiler_program.CallResolution;
 pub const Program = compiler_program.Program;
 pub const PrepareError = compile_prepare.PrepareError;
 pub const bindingRefEql = compiler_program.bindingRefEql;
-
-fn bindingMatchesIdent(binding: BindingRef, id: strings.StringTable.Id) bool {
-    return compiler_program.bindingMatchesIdent(binding, id);
-}
 
 pub fn compile(
     allocator: std.mem.Allocator,
@@ -132,7 +129,7 @@ fn compileParsedMode(
                 .node_types = node_types,
             };
             defer {
-                typed_checker.local_bindings.deinit(analysis_allocator);
+                typed_checker.scope.deinit(analysis_allocator);
                 typed_checker.type_mappings.deinit(analysis_allocator);
             }
             const raw_result = try typed_checker.check(tree.root.?);
@@ -147,7 +144,6 @@ fn compileParsedMode(
                 .node_types = node_types,
                 .resolutions = resolutions.items,
             };
-            defer untyped.local_bindings.deinit(analysis_allocator);
             break :blk try untyped.walk(tree.root.?);
         },
     };
@@ -199,7 +195,6 @@ const UncheckedCompiler = struct {
     ast: *const ast.Ast,
     node_types: []types.TypeRef,
     resolutions: []CallResolution,
-    local_bindings: std.ArrayListUnmanaged(Checker.LocalBinding) = .empty,
 
     fn walk(self: *UncheckedCompiler, index: ast.Index) parser.Error!types.TypeRef {
         const idx = @intFromEnum(index);
@@ -278,15 +273,6 @@ const UncheckedCompiler = struct {
     }
 
     fn walkIdent(self: *UncheckedCompiler, name_ref: ast.NameRef) parser.Error!types.TypeRef {
-        if (!name_ref.absolute and name_ref.segments.len == 1) {
-            const id = self.ast.name_segments.items[name_ref.segments.start];
-            var i = self.local_bindings.items.len;
-            while (i > 0) {
-                i -= 1;
-                const binding = self.local_bindings.items[i];
-                if (bindingMatchesIdent(binding.name, id)) return binding.ty;
-            }
-        }
         var joined_storage: std.ArrayListUnmanaged(u8) = .empty;
         defer joined_storage.deinit(self.allocator);
         var joined_small: [256]u8 = undefined;
@@ -495,16 +481,11 @@ const Checker = struct {
     ast: *const ast.Ast,
     resolutions: []CallResolution,
     operator_resolutions: []?env.ResolutionRef,
-    local_bindings: std.ArrayListUnmanaged(LocalBinding) = .empty,
+    /// The type of each binding.
+    scope: scope_mod.Scope(types.TypeRef) = .{},
     type_mappings: typing.TypeMappings = .{},
     free_type_var_counter: u32 = 0,
-    block_depth: u32 = 0,
     node_types: []types.TypeRef,
-
-    const LocalBinding = struct {
-        name: BindingRef,
-        ty: types.TypeRef,
-    };
 
     pub const TypeMapping = typing.TypeMapping;
 
@@ -557,12 +538,7 @@ const Checker = struct {
     fn checkIdent(self: *Checker, name_ref: ast.NameRef) Error!types.TypeRef {
         if (!name_ref.absolute and name_ref.segments.len == 1) {
             const id = self.ast.name_segments.items[name_ref.segments.start];
-            var i = self.local_bindings.items.len;
-            while (i > 0) {
-                i -= 1;
-                const binding = self.local_bindings.items[i];
-                if (bindingMatchesIdent(binding.name, id)) return binding.ty;
-            }
+            if (self.scope.lookupName(.{ .ident = id })) |ty| return ty;
         }
         var name_storage: std.ArrayListUnmanaged(u8) = .empty;
         defer name_storage.deinit(self.allocator);
@@ -584,19 +560,24 @@ const Checker = struct {
     }
 
     fn checkUnary(self: *Checker, index: ast.Index, unary: ast.Unary) Error!types.TypeRef {
-        const operand_ty = try self.check(unary.expr);
+        return self.unaryType(index, unary.op, try self.check(unary.expr));
+    }
+
+    /// The type of a unary operator on an operand of `operand_ty`. Records the
+    /// overload that it runs when that is a host's.
+    fn unaryType(self: *Checker, index: ast.Index, op: ast.UnaryOp, operand_ty: types.TypeRef) Error!types.TypeRef {
         const operand_base = self.unwrapWrapperType(operand_ty) orelse operand_ty;
-        return switch (unary.op) {
+        return switch (op) {
             .logical_not => if (self.isBoolish(operand_ty))
                 self.env.types.builtins.bool_type
-            else if (try self.resolveUnaryOperator(index, unary.op, operand_ty)) |resolved|
+            else if (try self.resolveUnaryOperator(index, op, operand_ty)) |resolved|
                 resolved
             else
                 Error.InvalidUnaryOperand,
             .negate => switch (self.env.types.spec(operand_base)) {
                 .int, .double => operand_base,
                 .dyn, .type_param => self.env.types.builtins.dyn_type,
-                else => if (try self.resolveUnaryOperator(index, unary.op, operand_ty)) |resolved|
+                else => if (try self.resolveUnaryOperator(index, op, operand_ty)) |resolved|
                     resolved
                 else
                     Error.InvalidUnaryOperand,
@@ -607,6 +588,13 @@ const Checker = struct {
     fn checkBinary(self: *Checker, index: ast.Index, binary: ast.Binary) Error!types.TypeRef {
         const lhs = try self.check(binary.left);
         const rhs = try self.check(binary.right);
+        return self.binaryType(index, binary.op, lhs, rhs);
+    }
+
+    /// The type of a binary operator on operands of these types. Records the
+    /// overload that it runs when that is a host's: one for `==` or `!=`, and
+    /// else one that the built-in rule rejects the operands for.
+    fn binaryType(self: *Checker, index: ast.Index, op: ast.BinaryOp, lhs: types.TypeRef, rhs: types.TypeRef) Error!types.TypeRef {
         const lhs_spec = self.env.types.spec(lhs);
         const rhs_spec = self.env.types.spec(rhs);
         const lhs_base = self.unwrapWrapperType(lhs) orelse lhs;
@@ -614,14 +602,14 @@ const Checker = struct {
         const lhs_base_spec = self.env.types.spec(lhs_base);
         const rhs_base_spec = self.env.types.spec(rhs_base);
 
-        return switch (binary.op) {
+        return switch (op) {
             .logical_or, .logical_and => if (self.isBoolish(lhs) and self.isBoolish(rhs))
                 self.env.types.builtins.bool_type
-            else if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved|
+            else if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
                 resolved
             else
                 Error.InvalidBinaryOperand,
-            .equal, .not_equal => if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved|
+            .equal, .not_equal => if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
                 resolved
             else
                 self.env.types.builtins.bool_type,
@@ -633,7 +621,7 @@ const Checker = struct {
                     break :blk self.env.types.builtins.bool_type;
                 }
                 if (lhs_base_spec == .type_param or rhs_base_spec == .type_param) break :blk self.env.types.builtins.bool_type;
-                if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved| break :blk resolved;
+                if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved| break :blk resolved;
                 break :blk Error.InvalidBinaryOperand;
             },
             .add => blk: {
@@ -655,11 +643,11 @@ const Checker = struct {
                 if (lhs_base == self.env.types.builtins.duration_type and rhs_base == self.env.types.builtins.timestamp_type) break :blk rhs_base;
                 if (lhs_base == self.env.types.builtins.duration_type and rhs_base == self.env.types.builtins.duration_type) break :blk lhs_base;
                 if (lhs_spec == .dyn or rhs_spec == .dyn or lhs_base_spec == .dyn or rhs_base_spec == .dyn) break :blk self.env.types.builtins.dyn_type;
-                if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved| break :blk resolved;
+                if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved| break :blk resolved;
                 break :blk Error.InvalidBinaryOperand;
             },
             .subtract, .multiply, .divide, .remainder => blk: {
-                if (binary.op == .subtract) {
+                if (op == .subtract) {
                     if (lhs_base == self.env.types.builtins.timestamp_type and rhs_base == self.env.types.builtins.timestamp_type) break :blk self.env.types.builtins.duration_type;
                     if (lhs_base == self.env.types.builtins.timestamp_type and rhs_base == self.env.types.builtins.duration_type) break :blk lhs_base;
                     if (lhs_base == self.env.types.builtins.duration_type and rhs_base == self.env.types.builtins.duration_type) break :blk lhs_base;
@@ -668,24 +656,24 @@ const Checker = struct {
                 if (try self.joinMatching(lhs_base, rhs_base, types.TypeProvider.isNumeric)) |joined| break :blk joined;
                 if (lhs_base_spec == .type_param or rhs_base_spec == .type_param) break :blk self.env.types.builtins.dyn_type;
                 if (lhs_spec == .dyn or rhs_spec == .dyn or lhs_base_spec == .dyn or rhs_base_spec == .dyn) break :blk self.env.types.builtins.dyn_type;
-                if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved| break :blk resolved;
+                if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved| break :blk resolved;
                 break :blk Error.InvalidBinaryOperand;
             },
             .in_set => switch (rhs_spec) {
                 .list => |elem_ty| if (lhs == elem_ty or lhs_base == (self.unwrapWrapperType(elem_ty) orelse elem_ty) or lhs_spec == .dyn or self.env.types.spec(elem_ty) == .dyn or self.env.types.spec(elem_ty) == .type_param)
                     self.env.types.builtins.bool_type
-                else if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved|
+                else if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
                     resolved
                 else
                     Error.InvalidBinaryOperand,
                 .map => |m| if (lhs == m.key or lhs_base == (self.unwrapWrapperType(m.key) orelse m.key) or lhs_spec == .dyn or self.env.types.spec(m.key) == .dyn or self.env.types.spec(m.key) == .type_param)
                     self.env.types.builtins.bool_type
-                else if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved|
+                else if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
                     resolved
                 else
                     Error.InvalidBinaryOperand,
                 .dyn => self.env.types.builtins.bool_type,
-                else => if (try self.resolveBinaryOperator(index, binary.op, lhs, rhs)) |resolved|
+                else => if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
                     resolved
                 else
                     Error.InvalidBinaryOperand,
@@ -943,6 +931,9 @@ const Checker = struct {
                 .args = call.args,
             };
             const field_name = self.ast.strings.get(call.name);
+            if (std.mem.eql(u8, field_name, "bind")) {
+                return self.checkBindMacro(index, synthetic);
+            }
             if (std.mem.eql(u8, field_name, "block")) {
                 return self.checkBlockMacro(index, synthetic);
             }
@@ -1123,63 +1114,8 @@ const Checker = struct {
         return typing.isValidMapKey(self, ref);
     }
 
-    pub fn lookupBinding(self: *Checker, name: BindingRef) ?types.TypeRef {
-        var i = self.local_bindings.items.len;
-        while (i > 0) {
-            i -= 1;
-            const binding = self.local_bindings.items[i];
-            if (bindingRefEql(binding.name, name)) return binding.ty;
-        }
-        return null;
-    }
-
     pub fn parseU32LiteralArg(self: *Checker, index: ast.Index) Error!u32 {
-        return switch (self.ast.node(index).data) {
-            .literal_int => |v| blk: {
-                if (v < 0 or v > std.math.maxInt(u32)) return Error.InvalidMacro;
-                break :blk @intCast(v);
-            },
-            else => Error.InvalidMacro,
-        };
-    }
-
-    pub fn extractBindingRef(self: *Checker, index: ast.Index) Error!?BindingRef {
-        if (self.extractSimpleIdent(index)) |id| return .{ .ident = id };
-        return self.extractIterVarBinding(index);
-    }
-
-    fn extractIterVarBinding(self: *Checker, index: ast.Index) Error!?BindingRef {
-        return switch (self.ast.node(index).data) {
-            .call => |call| blk: {
-                if (call.name.absolute or call.args.len != 2) break :blk null;
-                var joined_storage: std.ArrayListUnmanaged(u8) = .empty;
-                defer joined_storage.deinit(self.allocator);
-                var joined_small: [256]u8 = undefined;
-                const joined = try self.joinNameRefInto(call.name, &joined_storage, joined_small[0..]);
-                if (!std.mem.eql(u8, joined, "cel.iterVar")) break :blk null;
-                break :blk self.extractIterVarBindingFromCall(call);
-            },
-            .receiver_call => |call| blk: {
-                if (!self.receiverTargetIsNamespace(call.target, "cel")) break :blk null;
-                if (!std.mem.eql(u8, self.ast.strings.get(call.name), "iterVar")) break :blk null;
-                break :blk self.extractIterVarBindingFromArgs(call.args);
-            },
-            else => null,
-        };
-    }
-
-    pub fn extractIterVarBindingFromCall(self: *Checker, call: ast.Call) ?BindingRef {
-        return self.extractIterVarBindingFromArgs(call.args);
-    }
-
-    fn extractIterVarBindingFromArgs(self: *Checker, args: ast.Range) ?BindingRef {
-        if (args.len != 2) return null;
-        const depth = self.parseU32LiteralArg(self.ast.expr_ranges.items[args.start]) catch return null;
-        const slot = self.parseU32LiteralArg(self.ast.expr_ranges.items[args.start + 1]) catch return null;
-        return .{ .iter_var = .{
-            .depth = depth,
-            .slot = slot,
-        } };
+        return scope_mod.u32Literal(self.ast, index) orelse Error.InvalidMacro;
     }
 
     pub fn extractSimpleIdent(self: *Checker, index: ast.Index) ?strings.StringTable.Id {

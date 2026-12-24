@@ -5,6 +5,7 @@
 const std = @import("std");
 const ast = @import("../parse/ast.zig");
 const program_mod = @import("program.zig");
+const scope_mod = @import("scope.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
@@ -28,7 +29,7 @@ pub const Bindings = struct {
         self.bound = try .initEmpty(allocator, program.ast.nodes.items.len);
         self.open = try .initEmpty(allocator, program.ast.nodes.items.len);
         var walk: Walk = .{ .allocator = allocator, .program = program, .out = &self, .variables = variables };
-        defer walk.names.deinit(allocator);
+        defer walk.scope.deinit(allocator);
         defer walk.qualified.deinit(allocator);
         if (program.ast.root) |root| _ = try walk.node(root);
         return self;
@@ -56,7 +57,8 @@ pub const Bindings = struct {
 };
 
 /// The lowest scope position that a subtree reads: 0 for a variable, i + 1
-/// for the binding at position i, `none` for neither.
+/// for the binding at position i, `none` for neither. The position of a name or
+/// of a block is the number of both that were open when it was added.
 const none = std.math.maxInt(usize);
 
 const Walk = struct {
@@ -64,12 +66,17 @@ const Walk = struct {
     program: *const Program,
     out: *Bindings,
     variables: bool,
-    names: std.ArrayListUnmanaged(strings.StringTable.Id) = .empty,
+    /// The position of each binding.
+    scope: scope_mod.Scope(usize) = .{},
     qualified: std.ArrayListUnmanaged(u8) = .empty,
+
+    fn position(self: *const Walk) usize {
+        return self.scope.names.items.len + self.scope.frames.items.len;
+    }
 
     fn node(self: *Walk, index: ast.Index) std.mem.Allocator.Error!usize {
         const tree = &self.program.ast;
-        const depth = self.names.items.len;
+        const depth = self.position();
         const lowest: usize = switch (tree.node(index).data) {
             .literal_int,
             .literal_uint,
@@ -119,13 +126,9 @@ const Walk = struct {
         if (name_ref.segments.len != 1) return none;
         const id = tree.name_segments.items[name_ref.segments.start];
         if (!name_ref.absolute) {
-            var i = self.names.items.len;
-            while (i > 0) {
-                i -= 1;
-                if (self.names.items[i] == id) {
-                    self.out.bound.set(@backingInt(index));
-                    return i + 1;
-                }
+            if (self.scope.lookupName(.{ .ident = id })) |at| {
+                self.out.bound.set(@backingInt(index));
+                return at + 1;
             }
         }
         if (self.variables and try self.program.env.lookupVarScoped(self.allocator, tree.strings.get(id), name_ref.absolute) != null) return 0;
@@ -146,41 +149,61 @@ const Walk = struct {
         const tree = &self.program.ast;
         const args = tree.expr_ranges.items[range.start..][0..range.len];
         var low: usize = if (target) |t| try self.node(t) else none;
-        // The leading arguments of a macro that binds names, and the
-        // position of the first argument that sees them.
-        var names: usize = 0;
-        var body: usize = 0;
-        if (macroOf(self.program, index)) |macro| switch (macro) {
-            .has, .block => {},
-            .bind => {
-                names = 1;
-                body = 2;
-            },
-            .all, .exists, .exists_one, .transform_list, .transform_list_filter, .transform_map, .transform_map_filter, .transform_map_entry, .transform_map_entry_filter => {
-                names = if (args.len >= 3) 2 else 1;
-                body = names;
-            },
-            .opt_map, .opt_flat_map, .map, .map_filter, .sort_by, .filter => {
-                names = 1;
-                body = 1;
-            },
+        const macro = switch (self.program.call_resolution.items[@backingInt(index)]) {
+            .macro => |macro| macro,
+            // `cel.iterVar` and `cel.index` read a binding, as a name does.
+            .iter_var => |ref| return @min(low, readAt(self.scope.lookupName(.{ .iter_var = ref })), try self.each(args)),
+            .block_index => |ref| return @min(low, readAt(self.scope.slot(ref.depth, ref.index)), try self.each(args)),
+            else => return @min(low, try self.each(args)),
         };
+        if (macro == .block) return @min(low, try self.block(args));
 
-        const mark = self.names.items.len;
-        defer self.names.shrinkRetainingCapacity(mark);
+        const shape = program_mod.macroArguments(macro, args.len);
         // `cel.bind` evaluates its value outside the binding.
-        for (args[names..body]) |arg| low = @min(low, try self.node(arg));
-        for (args[0..names]) |arg| {
+        low = @min(low, try self.each(args[shape.binders..shape.body]));
+
+        var bound: usize = 0;
+        defer for (0..bound) |_| {
+            _ = self.scope.popName();
+        };
+        for (args[0..shape.binders]) |arg| {
             self.out.bound.set(@backingInt(arg));
-            switch (tree.node(arg).data) {
-                .ident => |name_ref| if (name_ref.segments.len == 1) {
-                    try self.names.append(self.allocator, tree.name_segments.items[name_ref.segments.start]);
-                },
-                else => {},
-            }
+            const ref = scope_mod.bindingRefOf(tree, arg) orelse continue;
+            try self.scope.pushName(self.allocator, ref, self.position());
+            bound += 1;
         }
-        for (args[body..]) |arg| low = @min(low, try self.node(arg));
+        return @min(low, try self.each(args[shape.body..]));
+    }
+
+    /// The lowest position that a read of a binding at `at` reaches. A read
+    /// that finds nothing fails wherever it is evaluated.
+    fn readAt(at: ?usize) usize {
+        return if (at) |found| found + 1 else none;
+    }
+
+    fn each(self: *Walk, args: []const ast.Index) std.mem.Allocator.Error!usize {
+        var low: usize = none;
+        for (args) |arg| low = @min(low, try self.node(arg));
         return low;
+    }
+
+    /// `cel.block`: the items of its list are its slots, each in the scope of
+    /// those before it.
+    fn block(self: *Walk, args: []const ast.Index) std.mem.Allocator.Error!usize {
+        const tree = &self.program.ast;
+        const slots = switch (tree.node(args[0]).data) {
+            .list => |list| list,
+            else => return self.each(args),
+        };
+        const at = self.position();
+        try self.scope.openFrame(self.allocator);
+        defer self.scope.closeFrame();
+        var low: usize = none;
+        for (tree.list_items.items[slots.start..][0..slots.len]) |item| {
+            low = @min(low, try self.node(item.value));
+            try self.scope.appendSlot(self.allocator, at);
+        }
+        return @min(low, try self.node(args[1]));
     }
 };
 
