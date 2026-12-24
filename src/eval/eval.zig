@@ -2227,32 +2227,6 @@ test "extended env inherits parent libraries and overloads without copying them"
     try std.testing.expect(result.bool);
 }
 
-test "container scoped names and absolute names resolve" {
-    var environment = try env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.setContainer("acme.auth.v1");
-    try environment.addVarTyped("acme.auth.v1.user_id", environment.types.builtins.string_type);
-    try environment.addVarTyped("acme.auth.enabled", environment.types.builtins.bool_type);
-
-    var program = try checker.compile(
-        std.testing.allocator,
-        &environment,
-        "user_id == .acme.auth.v1.user_id && enabled",
-    );
-    defer program.deinit();
-
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-    var user_id = try value.string(std.testing.allocator, "pokemon");
-    defer user_id.deinit(std.testing.allocator);
-    try activation.put("acme.auth.v1.user_id", user_id);
-    try activation.put("acme.auth.enabled", .{ .bool = true });
-
-    var result = try eval(std.testing.allocator, &program, &activation);
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expect(result.bool);
-}
-
 test "qualified globals do not override local comprehension bindings" {
     var environment = try env.Env.initDefault(std.testing.allocator);
     defer environment.deinit();

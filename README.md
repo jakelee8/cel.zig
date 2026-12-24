@@ -35,7 +35,7 @@ Beyond the CEL standard library:
 |---------|-----------|
 | **strings** | charAt, indexOf, lastIndexOf, lowerAscii, upperAscii, replace, split, substring, trim, join, reverse, format ([text](#strings-and-numbers-as-text)), `strings.quote` |
 | **math** | abs, ceil, floor, round, sign, sqrt, trunc, greatest, least, isNaN, isInf, isFinite, bitAnd/Or/Xor/Not, bitShiftLeft/Right |
-| **lists** | sort, sortBy, flatten, slice, distinct, reverse, range, zip, first, last, sum, min, max, indexOf, lastIndexOf, isSorted, hasAll, hasAny, hasExactly, hasOnly, `lists.setAtIndex`, `lists.insertAtIndex`, `lists.removeAtIndex`. `cel.listsWith(.{ .max_range = n })` is this library with a cap for `lists.range` |
+| **lists** | sort, sortBy, flatten, slice, distinct, reverse, range, zip, first, last, sum, min, max, indexOf, lastIndexOf, isSorted, `list.range` (a second name of `lists.range`), hasAll, hasAny, hasExactly, hasOnly, `lists.setAtIndex`, `lists.insertAtIndex`, `lists.removeAtIndex`. `cel.listsWith(.{ .max_range = n })` is this library with a cap for `lists.range` |
 | **sets** | contains, equivalent, intersects |
 | **regex** | find, findAll, `regex.replace`, `regex.replaceN`, `regex.extract`, `regex.extractAll`; includes **re2** |
 | **re2** | [RE2 syntax for `matches`](#regular-expressions) |
@@ -44,7 +44,7 @@ Beyond the CEL standard library:
 | **format** | the named formats of Kubernetes, such as `format.dns1123Label`, `format.uri` and `format.uuid`, `format.named` and validate |
 | **hash** | fnv64a, md5, sha256 |
 | **network** | [ip](#addresses), cidr, isIP, isCIDR, `ip.isCanonical`, string, family, isUnspecified, isLoopback, isGlobalUnicast, isLinkLocalMulticast, isLinkLocalUnicast, containsIP, containsCIDR, masked, isMask, prefixLength. A CIDR keeps its address as written, which `ip()`, `string()` and `==` read |
-| **semver** | [semver](#semantic-versions), isSemver, major, minor, patch, compareTo, isGreaterThan, isLessThan |
+| **semver** | [semver](#semantic-versions), isSemver, string, major, minor, patch, compareTo, isGreaterThan, isLessThan |
 | **url** | [url](#urls), isURL, getScheme, getHost, getHostname, getPort, getEscapedPath, getQuery |
 | **jsonpatch** | `jsonpatch.escapeKey`, which escapes a key for a JSON Pointer. It builds and applies no patch |
 | **encoders** (standard) | base64.encode, base64.decode, base64.encodeUrl, base64.decodeUrl |
@@ -552,7 +552,7 @@ These are the differences that are left. cel.zig follows cel-spec where the two 
 
 ### Compile
 
-`2 == li`, `true != [0.1][0]` and `(b ? 1 : 'a')` are accepted. `{1.5: 2}`, which cel-spec forbids, `--s1` for a string, `null['a']`, and `optional.of(2)` below a macro variable `optional` are rejected. `optional.of(1).orValue(dyn('s'))` has the type `int`, and `dyn` in cel-go. `--` before the smallest int is an overflow, because cel-go drops the two signs.
+`2 == li`, `true != [0.1][0]` and `(b ? 1 : 'a')` are accepted. `{1.5: 2}`, which cel-spec forbids, `--s1` for a string, `null['a']`, and `optional.of(2)` below a macro variable `optional` are rejected. `optional.of(1).orValue(dyn('s'))` has the type `int`, and `dyn` in cel-go. `--(-9223372036854775808)` is an overflow, where cel-go drops the two signs.
 
 ```zig
 var env = try cel.Env.init(allocator, &.{
@@ -576,7 +576,7 @@ try std.testing.expectError(error.InvalidCall, env.compile("[1].map(optional, op
 - An overload is searched under every prefix of the container, not only under the nearest one that has the name.
 - Two dynamic functions of a host cannot be told apart by values, and the first runs.
 - An operator that a host declares is found by the exact static types.
-- An argument whose type nothing has fixed, such as `o.value()` of a `dyn` that holds an optional, leaves every overload of the function a candidate. cel-go finds none for a host's `f(int)` and `f(string)`.
+- An argument whose type nothing has fixed, such as `o.value()` of a `dyn` that holds an optional, leaves every overload of the function a candidate. cel-go keeps the first declared one that accepts the argument: with a host's `f(int)` before `f(string)`, a string finds none.
 - Without strong enums, an enum parameter accepts every `int`.
 
 ```zig top

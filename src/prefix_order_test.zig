@@ -60,10 +60,7 @@ test "each lookup takes the most qualified prefix of the container" {
 
             var program = try cel.compile(gpa, &environment, source);
             defer program.deinit();
-            // A constant is found only where no value has the name.
-            var empty = cel.Activation.init(gpa);
-            defer empty.deinit();
-            var result = try cel.evaluate(gpa, &program, if (kind == .variable) &activation else &empty, .{});
+            var result = try cel.evaluate(gpa, &program, &activation, .{});
             defer result.deinit(gpa);
 
             switch (kind) {

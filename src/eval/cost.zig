@@ -301,7 +301,7 @@ test "static cost estimation" {
         .{ .expr = "x + y + 1", .expected_min = 4, .expected_max = 4 },
         .{ .expr = "x == y", .expected_min = 3, .expected_max = 3 },
 
-        // Conditional (1 + cond + max(then, else))
+        // Conditional (1 + cond + the smaller or the larger branch)
         .{ .expr = "flag ? x : y", .expected_min = 3, .expected_max = 3 },
         .{ .expr = "flag ? 1 + 2 : 3", .expected_min = 2, .expected_max = 3 },
 

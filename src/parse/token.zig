@@ -74,46 +74,6 @@ pub fn isReservedWord(text: []const u8) bool {
         std.mem.eql(u8, text, "while");
 }
 
-pub fn tagName(tag: Tag) []const u8 {
-    return switch (tag) {
-        .eof => "eof",
-        .identifier => "identifier",
-        .int_lit => "int",
-        .uint_lit => "uint",
-        .float_lit => "double",
-        .string_lit => "string",
-        .bytes_lit => "bytes",
-        .bool_true => "true",
-        .bool_false => "false",
-        .null_lit => "null",
-        .in_kw => "in",
-        .l_paren => "(",
-        .r_paren => ")",
-        .l_bracket => "[",
-        .r_bracket => "]",
-        .l_brace => "{",
-        .r_brace => "}",
-        .comma => ",",
-        .dot => ".",
-        .question => "?",
-        .colon => ":",
-        .plus => "+",
-        .minus => "-",
-        .star => "*",
-        .slash => "/",
-        .percent => "%",
-        .bang => "!",
-        .logical_and => "&&",
-        .logical_or => "||",
-        .equal_equal => "==",
-        .bang_equal => "!=",
-        .less => "<",
-        .less_equal => "<=",
-        .greater => ">",
-        .greater_equal => ">=",
-    };
-}
-
 test "isReservedWord takes the reserved words and no other text" {
     const reserved = [_][]const u8{
         "as",  "break",  "const", "continue", "else",    "for",       "function",

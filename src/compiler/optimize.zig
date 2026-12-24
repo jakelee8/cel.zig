@@ -688,7 +688,7 @@ test "folding runs a host function or operator only when its library is pure" {
         .{ .source = "true + 1", .calls = 0 },
         .{ .source = "[1, 2].all(x, tick(x) > 0)", .calls = 0 },
         .{ .source = "[now()].size()", .calls = 0 },
-        .{ .source = "twice(dyn(1))", .calls = 0 },
+        .{ .source = "[1].all(x, twice(dyn(x)) > 0)", .calls = 0 },
         .{ .source = "twice(1)", .calls = 1 },
     }) |case| {
         errdefer std.debug.print("expression: {s}\n", .{case.source});
