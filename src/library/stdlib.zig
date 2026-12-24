@@ -536,11 +536,21 @@ pub fn parseDecimal(comptime T: type, text: []const u8) std.fmt.ParseIntError!T 
     return std.fmt.parseInt(T, text, 10);
 }
 
-/// A double as Go's `strconv.ParseFloat` reads it, where a hexadecimal one has
-/// its exponent.
+/// A double as Go's `strconv.ParseFloat` reads it. `std.fmt.parseFloat` also
+/// takes a hexadecimal number without its exponent, gives an infinity for a
+/// number beyond the range of a double and takes a sign before `nan`.
 pub fn parseGoFloat(text: []const u8) ?f64 {
     if (std.mem.findAny(u8, text, "xX") != null and std.mem.findAny(u8, text, "pP") == null) return null;
-    return std.fmt.parseFloat(f64, text) catch null;
+    const number = std.fmt.parseFloat(f64, text) catch return null;
+    if (std.math.isFinite(number)) return number;
+    // Only a word gives one of these.
+    const signed = text[0] == '+' or text[0] == '-';
+    const word = text[@intFromBool(signed)..];
+    const spelled = if (std.math.isNan(number))
+        !signed
+    else
+        std.ascii.eqlIgnoreCase(word, "inf") or std.ascii.eqlIgnoreCase(word, "infinity");
+    return if (spelled) number else null;
 }
 
 fn evalDouble(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {

@@ -343,7 +343,12 @@ test "json.parse converts by the name of the type" {
         "json.parse('\"1__0\"', type(timestamp(0))) == optional.none()",
         "json.parse('\"aR=\"', bytes) == optional.none()",
         "uint('18') == 18u && int('+18') == 18 && double('0x1p4') == 16.0",
+        "double('Infinity') > 0.0 && double('+inf') > 0.0 && double('-inf') < 0.0 && double('-INFINITY') < 0.0",
+        "double('nan') != double('NaN') && double('1e-900') == 0.0",
     });
+    for ([_][]const u8{ "double('9e900')", "double('-9e900')", "double('0x1p9999')", "double('+nan')", "double('-NaN')" }) |source| {
+        try expectEvalError(error.TypeMismatch, &environment, source);
+    }
     for ([_][]const u8{
         "int('1_0')",          "int('1__0')",          "uint('1_0')",             "uint('+1')",              "uint('-0')",
         "double('0x10')",      "base64.decode('aR=')", "base64.decodeUrl('aR=')", "base64.decode('a\\na=')", "cidr('1.0.0.0/08')",
