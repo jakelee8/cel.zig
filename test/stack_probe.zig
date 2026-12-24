@@ -63,6 +63,9 @@ const shapes = [_]Shape{
     .{ .kind = .receiver_call, .core = "i", .close = ".g()" },
     .{ .kind = .receiver_call, .core = "optional.none()", .close = ".or(optional.none())" },
     .{ .kind = .receiver_call, .open = "optional.none().orValue(", .core = "i", .close = ")" },
+    // An exhaustive evaluation reads these arguments too.
+    .{ .kind = .receiver_call, .open = "optional.of(i).orValue(", .core = "i", .close = ")" },
+    .{ .kind = .receiver_call, .open = "optional.of(i).or(", .core = "optional.of(i)", .close = ")" },
     .{ .kind = .receiver_call, .open = "string(s.matches(", .core = "s", .close = "))", .others = &.{.call} },
     .{ .kind = .select, .core = "x", .close = ".a" },
     .{ .kind = .select, .core = "x", .close = ".?a" },

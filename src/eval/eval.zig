@@ -944,14 +944,14 @@ const Evaluator = struct {
             try args.append(try self.evalNode(target));
         }
         // `or` and `orValue` read their argument only when the optional holds
-        // nothing. The operands are evaluated here as those of any call, so
-        // that a level takes no frame of a helper.
-        const read = if (resolution == .optional_or)
-            try self.argumentsAfter(args.items()[0], args_range)
-        else
-            args_range.len;
+        // nothing, or in an exhaustive evaluation, which then drops it. The
+        // operands are evaluated here as those of any call, so that a level
+        // takes no frame of a helper.
+        const optional_or = resolution == .optional_or;
+        const read = if (optional_or) self.argumentsAfter(args.items()[0]) else args_range.len;
         for (0..read) |i| {
-            try args.append(try self.evalNode(self.program.ast.expr_ranges.items[args_range.start + i]));
+            const index = self.program.ast.expr_ranges.items[args_range.start + i];
+            try args.append(self.evalNode(index) catch |err| try droppedOperand(optional_or, args.items(), err));
         }
 
         if (resolution != .optional_or and argsContainUnknown(args.items())) {
@@ -982,18 +982,23 @@ const Evaluator = struct {
         };
     }
 
-    /// How many arguments of `or` or `orValue` to read after the target: one
-    /// when the optional holds nothing. An exhaustive evaluation evaluates it
-    /// also otherwise, here, and drops its value and its CEL error.
-    noinline fn argumentsAfter(self: *Evaluator, target: value.Value, args_range: ast.Range) env.EvalError!u32 {
+    /// How many arguments of `or` or `orValue` to read after the target.
+    fn argumentsAfter(self: *const Evaluator, target: value.Value) u32 {
         if (target != .optional) return 0;
-        if (target.optional.value == null) return 1;
-        if (self.exhaustive) {
-            const argument = self.program.ast.expr_ranges.items[args_range.start];
-            var dropped = try self.outcomeOf(self.evalNode(argument));
-            dropped.deinit(self.allocator);
-        }
-        return 0;
+        return @intFromBool(target.optional.value == null or self.exhaustive);
+    }
+
+    /// What stands for an operand that failed: nothing, so the call fails, but
+    /// a CEL error of an argument that the target of `or` or `orValue` makes
+    /// unused is dropped.
+    fn droppedOperand(
+        optional_or: bool,
+        operands: []const value.Value,
+        err: env.EvalError,
+    ) env.EvalError!value.Value {
+        const unused = optional_or and operands[0] == .optional and operands[0].optional.value != null;
+        if (unused and !env.isResourceError(err)) return .null;
+        return err;
     }
 
     /// What `or`, or with `unwrap` `orValue`, gives for the target and, when

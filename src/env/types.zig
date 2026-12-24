@@ -265,8 +265,9 @@ pub const TypeProvider = struct {
     enums: std.ArrayListUnmanaged(EnumDecl) = .empty,
     enum_index: std.StringHashMapUnmanaged(u32) = .empty,
     /// Guards `index` and the length of `items` of a table that several
-    /// threads use: compiles add their result types to the table of their
-    /// environment, while the compiles of its children search it. An entry
+    /// threads use: a compile adds its result type to the table of its
+    /// environment, because a host reads `Program.result_type` there, while
+    /// the compiles of the children search that table. An entry
     /// never moves, so reading the type of a number needs no lock. An overlay
     /// belongs to one thread, which adds to it without the lock.
     lock: std.atomic.Mutex = .unlocked,
