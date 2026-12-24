@@ -277,21 +277,18 @@ fn coerceRepeated(
         else => return value.RuntimeError.TypeMismatch,
     };
 
-    var out: std.ArrayListUnmanaged(value.Value) = .empty;
-    errdefer {
-        for (out.items) |*entry| entry.deinit(allocator);
-        out.deinit(allocator);
-    }
-    try out.ensureTotalCapacity(allocator, items.len);
+    var out: value.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
+    try out.list.ensureTotalCapacity(allocator, items.len);
     const elem_ty = switch (environment.types.spec(field_ty)) {
         .list => |inner| inner,
         else => null,
     };
     for (items) |item| {
         const coerced = try coerceSingular(allocator, environment, elem_ty, repeated.element, item, false) orelse continue;
-        out.appendAssumeCapacity(coerced);
+        out.list.appendAssumeCapacity(coerced);
     }
-    return .{ .list = out };
+    return out;
 }
 
 fn coerceMap(
@@ -306,36 +303,26 @@ fn coerceMap(
         else => return value.RuntimeError.TypeMismatch,
     };
 
-    var out: std.ArrayListUnmanaged(value.MapEntry) = .empty;
-    errdefer {
-        for (out.items) |*entry| {
-            entry.key.deinit(allocator);
-            entry.value.deinit(allocator);
-        }
-        out.deinit(allocator);
-    }
-    try out.ensureTotalCapacity(allocator, entries.len);
+    var out: value.Value = .{ .map = .empty };
+    errdefer out.deinit(allocator);
+    try out.map.ensureTotalCapacity(allocator, entries.len);
     const value_ty = switch (environment.types.spec(field_ty)) {
         .map => |pair| pair.value,
         else => null,
     };
     for (entries) |entry| {
-        const key = try coerceMapKey(allocator, map_decl.key, entry.key);
-        errdefer {
-            var temp_key = key;
-            temp_key.deinit(allocator);
-        }
+        var key = try coerceMapKey(allocator, map_decl.key, entry.key);
+        errdefer key.deinit(allocator);
         const coerced_value = try coerceSingular(allocator, environment, value_ty, map_decl.value, entry.value, false) orelse {
-            var temp_key = key;
-            temp_key.deinit(allocator);
+            key.deinit(allocator);
             continue;
         };
-        out.appendAssumeCapacity(.{
+        out.map.appendAssumeCapacity(.{
             .key = key,
             .value = coerced_value,
         });
     }
-    return .{ .map = out };
+    return out;
 }
 
 fn coerceMapKey(
@@ -571,14 +558,11 @@ fn coerceJsonList(
         .list => |list| list.items,
         else => return value.RuntimeError.TypeMismatch,
     };
-    var out: std.ArrayListUnmanaged(value.Value) = .empty;
-    errdefer {
-        for (out.items) |*entry| entry.deinit(allocator);
-        out.deinit(allocator);
-    }
-    try out.ensureTotalCapacity(allocator, items.len);
-    for (items) |item| out.appendAssumeCapacity(try coerceJsonValue(allocator, environment, item));
-    return .{ .list = out };
+    var out: value.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
+    try out.list.ensureTotalCapacity(allocator, items.len);
+    for (items) |item| out.list.appendAssumeCapacity(try coerceJsonValue(allocator, environment, item));
+    return out;
 }
 
 fn coerceJsonMap(
@@ -590,30 +574,21 @@ fn coerceJsonMap(
         .map => |map| map.items,
         else => return value.RuntimeError.TypeMismatch,
     };
-    var out: std.ArrayListUnmanaged(value.MapEntry) = .empty;
-    errdefer {
-        for (out.items) |*entry| {
-            entry.key.deinit(allocator);
-            entry.value.deinit(allocator);
-        }
-        out.deinit(allocator);
-    }
-    try out.ensureTotalCapacity(allocator, entries.len);
+    var out: value.Value = .{ .map = .empty };
+    errdefer out.deinit(allocator);
+    try out.map.ensureTotalCapacity(allocator, entries.len);
     for (entries) |entry| {
-        const key = switch (entry.key) {
+        var key = switch (entry.key) {
             .string => |text| try value.string(allocator, text),
             else => return value.RuntimeError.TypeMismatch,
         };
-        errdefer {
-            var temp_key = key;
-            temp_key.deinit(allocator);
-        }
-        out.appendAssumeCapacity(.{
+        errdefer key.deinit(allocator);
+        out.map.appendAssumeCapacity(.{
             .key = key,
             .value = try coerceJsonValue(allocator, environment, entry.value),
         });
     }
-    return .{ .map = out };
+    return out;
 }
 
 fn defaultProtoValue(

@@ -263,25 +263,8 @@ fn decodeQueryText(allocator: std.mem.Allocator, text: []const u8) std.mem.Alloc
     return allocator.realloc(out, decoded.len);
 }
 
-fn expectAllTrue(exprs: []const []const u8) !void {
-    var environment = try cel_env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(urls_library);
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    for (exprs) |expr| {
-        errdefer std.debug.print("expression: {s}\n", .{expr});
-        var program = try compile_mod.compile(std.testing.allocator, &environment, expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expect(result.bool);
-    }
-}
-
 test "urls library exposes parsed components" {
-    try expectAllTrue(&.{
+    try expectAllTrue(urls_library, &.{
         "isURL('https://example.com/path?k=a&k=b')",
         "url('https://[::1]:80/path?k=a&k=b').getHost() == '[::1]:80'",
         "url('https://[::1]:80/path?k=a&k=b').getHostname() == '::1'",
@@ -337,7 +320,7 @@ test "url helpers decode queries and expose empty hosts" {
 }
 
 test "url-decode-before-split: escaped separators stay inside their part" {
-    try expectAllTrue(&.{
+    try expectAllTrue(urls_library, &.{
         "url('https://h/?x=1%26approved=true').getQuery() == {'x': ['1&approved=true']}",
         "url('/p?x=1%26approved=true').getQuery() == {'x': ['1&approved=true']}",
         "url('/p?role=%61dmin&a%3Db=c').getQuery() == {'role': ['admin'], 'a=b': ['c']}",
@@ -363,5 +346,6 @@ test "allocation-failure-double-free: url values report OutOfMemory" {
     }
 }
 
+const expectAllTrue = @import("../util/eval_check.zig").expectAllTrue;
 const callAndFree = @import("../util/alloc_check.zig").callAndFree;
 const cloneAndFree = @import("../util/alloc_check.zig").cloneAndFree;

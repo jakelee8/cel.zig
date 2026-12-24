@@ -242,7 +242,11 @@ const Parser = struct {
                 ')', '|' => break,
                 '*', '+', '?' => blk: {
                     self.pos += 1;
-                    break :blk .{ .min = @intFromBool(c == '+'), .max = if (c == '?') 1 else null };
+                    break :blk switch (c) {
+                        '*' => .{ .min = 0, .max = null },
+                        '+' => .{ .min = 1, .max = null },
+                        else => .{ .min = 0, .max = 1 },
+                    };
                 },
                 '{' => try self.parseBraces() orelse blk: {
                     // Where nothing can repeat, a brace that starts no count

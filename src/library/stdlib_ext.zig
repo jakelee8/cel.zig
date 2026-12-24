@@ -335,12 +335,12 @@ fn evalReplaceImpl(
 
 fn evalSplit(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 2) return value.RuntimeError.NoMatchingOverload;
-    return .{ .list = try splitString(allocator, args[0], args[1], null) };
+    return splitString(allocator, args[0], args[1], null);
 }
 
 fn evalSplitN(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 3) return value.RuntimeError.NoMatchingOverload;
-    return .{ .list = try splitString(allocator, args[0], args[1], args[2]) };
+    return splitString(allocator, args[0], args[1], args[2]);
 }
 
 fn evalSubstringFrom(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -711,7 +711,7 @@ fn splitString(
     text_val: value.Value,
     sep_val: value.Value,
     count_val: ?value.Value,
-) cel_env.EvalError!std.ArrayListUnmanaged(value.Value) {
+) cel_env.EvalError!value.Value {
     if (text_val != .string or sep_val != .string) return value.RuntimeError.TypeMismatch;
     const text = text_val.string;
     const sep = sep_val.string;
@@ -720,16 +720,13 @@ fn splitString(
         break :blk count.int;
     } else null;
 
-    var out: std.ArrayListUnmanaged(value.Value) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(allocator);
-        out.deinit(allocator);
-    }
+    var out: value.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
 
     if (limit) |n| {
         if (n == 0) return out;
         if (n == 1) {
-            try appendString(allocator, &out, text);
+            try appendString(allocator, &out.list, text);
             return out;
         }
     }
@@ -740,12 +737,12 @@ fn splitString(
         while (cursor < text.len) {
             if (limit) |n| {
                 if (n > 0 and count + 1 >= @as(usize, @intCast(n))) {
-                    try appendString(allocator, &out, text[cursor..]);
+                    try appendString(allocator, &out.list, text[cursor..]);
                     return out;
                 }
             }
             const len = utf8UnitLen(text[cursor..]);
-            try appendString(allocator, &out, text[cursor..][0..len]);
+            try appendString(allocator, &out.list, text[cursor..][0..len]);
             cursor += len;
             count += 1;
         }
@@ -761,11 +758,11 @@ fn splitString(
         }
         finder.seek(cursor);
         const next = finder.next() orelse break;
-        try appendString(allocator, &out, text[cursor..next]);
+        try appendString(allocator, &out.list, text[cursor..next]);
         cursor = next + sep.len;
         pieces += 1;
     }
-    try appendString(allocator, &out, text[cursor..]);
+    try appendString(allocator, &out.list, text[cursor..]);
     return out;
 }
 

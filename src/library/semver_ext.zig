@@ -139,14 +139,14 @@ fn normalizeSemverText(allocator: std.mem.Allocator, text: []const u8) std.mem.A
     var normalized: std.ArrayListUnmanaged(u8) = .empty;
     errdefer normalized.deinit(allocator);
 
-    for (0..@max(count, 3)) |i| {
+    for (0..3) |i| {
         if (i != 0) try normalized.append(allocator, '.');
         const part = if (i < count) parts[i] else "0";
         const trimmed = std.mem.trimStart(u8, part, "0");
         if (trimmed.len == 0 or !std.ascii.isDigit(trimmed[0])) {
             try normalized.append(allocator, '0');
         }
-        try normalized.appendSlice(allocator, if (trimmed.len == 0) "" else trimmed);
+        try normalized.appendSlice(allocator, trimmed);
     }
 
     return normalized.toOwnedSlice(allocator);
@@ -187,25 +187,8 @@ fn eqlSemverValue(lhs: *const anyopaque, rhs: *const anyopaque) bool {
     return left.version.order(right.version) == .eq;
 }
 
-fn expectAllTrue(exprs: []const []const u8) !void {
-    var environment = try cel_env.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(semver_library);
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    for (exprs) |expr| {
-        errdefer std.debug.print("expression: {s}\n", .{expr});
-        var program = try compile_mod.compile(std.testing.allocator, &environment, expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expect(result.bool);
-    }
-}
-
 test "semver library supports validation and comparison" {
-    try expectAllTrue(&.{
+    try expectAllTrue(semver_library, &.{
         "isSemver('v1.0', true)",
         "semver('v01.01', true) == semver('1.1.0')",
         "semver('1.2.3').compareTo(semver('2.0.0')) == -1",
@@ -249,7 +232,7 @@ test "semver-component-cast: a component above the int range is an overflow" {
 }
 
 test "semver-normalize-truncation: normalization keeps the text after the third dot" {
-    try expectAllTrue(&.{
+    try expectAllTrue(semver_library, &.{
         "semver('1.2.3-rc.1', true) != semver('1.2.3-rc.9', true)",
         "semver('1.2.3-rc.1', true).isLessThan(semver('1.2.3-rc.9', true))",
         "semver('v01.2.3-rc.1', true) == semver('1.2.3-rc.1')",
@@ -272,5 +255,6 @@ test "allocation-failure-double-free: semver values report OutOfMemory" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneAndFree, .{source});
 }
 
+const expectAllTrue = @import("../util/eval_check.zig").expectAllTrue;
 const callAndFree = @import("../util/alloc_check.zig").callAndFree;
 const cloneAndFree = @import("../util/alloc_check.zig").cloneAndFree;

@@ -476,12 +476,8 @@ fn cidrContainsIP(cidr: CIDRValue, ip: IPValue) bool {
 }
 
 fn cidrContainsCIDR(outer: CIDRValue, inner: CIDRValue) bool {
-    if (outer.family != inner.family) return false;
-    if (outer.prefix_len > inner.prefix_len) return false;
-    return switch (outer.family) {
-        .ipv4 => std.mem.eql(u8, maskedBytes(inner.bytes, .ipv4, outer.prefix_len)[12..16], outer.bytes[12..16]),
-        .ipv6 => std.mem.eql(u8, &maskedBytes(inner.bytes, .ipv6, outer.prefix_len), &outer.bytes),
-    };
+    return outer.prefix_len <= inner.prefix_len and
+        cidrContainsIP(outer, .{ .family = inner.family, .bytes = inner.bytes });
 }
 
 fn isIPUnspecified(ip: IPValue) bool {

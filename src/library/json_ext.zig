@@ -167,8 +167,7 @@ fn evalJsonMarshal(allocator: std.mem.Allocator, args: []const value.Value) cel_
     };
 
     stringifyValueAsJson(allocator, args[0], &jws, 0) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.WriteFailed => return error.OutOfMemory,
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
         error.UnsupportedJsonValue => return value.RuntimeError.TypeMismatch,
     };
 
