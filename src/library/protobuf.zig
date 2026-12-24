@@ -870,7 +870,7 @@ fn decodePlainMessage(
                     .list => |inner| inner,
                     else => environment.types.builtins.dyn_type,
                 } };
-                const idx = try ensureAggregateField(allocator, &out.message, field.name, .list);
+                const idx = try ensureAggregateField(allocator, &out.message, field.name, .{ .list = .empty });
                 const target = &out.message.fields.items[idx].value.list;
                 switch (repeated.element) {
                     .message => |name| {
@@ -902,7 +902,7 @@ fn decodePlainMessage(
                     .map => |pair| pair.value,
                     else => environment.types.builtins.dyn_type,
                 } };
-                const idx = try ensureAggregateField(allocator, &out.message, field.name, .map);
+                const idx = try ensureAggregateField(allocator, &out.message, field.name, .{ .map = .empty });
                 const target = &out.message.fields.items[idx].value.map;
                 try target.ensureUnusedCapacity(allocator, 1);
                 target.appendAssumeCapacity(try decodeMapEntry(allocator, environment, value_ty, map_decl, wire.value.bytes, depth));
@@ -920,19 +920,15 @@ fn decodePlainMessage(
     return out;
 }
 
-const AggregateKind = enum { list, map };
-
+/// The index of the field `name`, which is added as `empty` when it is new.
 fn ensureAggregateField(
     allocator: std.mem.Allocator,
     out: *value.DynamicMessage,
     name: []const u8,
-    kind: AggregateKind,
+    empty: value.Value,
 ) std.mem.Allocator.Error!usize {
     if (findFieldIndex(out.fields.items, name)) |idx| return idx;
-    try appendField(allocator, out, name, switch (kind) {
-        .list => .{ .list = .empty },
-        .map => .{ .map = .empty },
-    });
+    try appendField(allocator, out, name, empty);
     return out.fields.items.len - 1;
 }
 
