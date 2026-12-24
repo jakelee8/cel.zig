@@ -33,7 +33,9 @@ const Program = compiler_program.Program;
 const MacroCall = compiler_program.MacroCall;
 const CallResolution = compiler_program.CallResolution;
 
-/// Walk a checked Program's AST and produce a static cost estimate.
+/// Walk a checked Program's AST and produce a static cost estimate. It counts
+/// nodes: the size of the data is not in the estimate, while an evaluation's
+/// budget also counts the bytes that it allocates and compares.
 pub fn estimateCost(program: *const Program) CostEstimate {
     const root = program.ast.root orelse return .{ .min = 0, .max = 0 };
     return estimateNode(program, root);

@@ -2,6 +2,7 @@ const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
+const limits = @import("../eval/limits.zig");
 
 pub const set_library = cel_env.Library{
     .name = "cel.lib.ext.sets",
@@ -33,22 +34,8 @@ fn isListLike(environment: *const cel_env.Env, actual: types.TypeRef) bool {
 // ---------------------------------------------------------------------------
 
 fn evalSetsContains(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
     if (args.len != 2 or args[0] != .list or args[1] != .list) return value.RuntimeError.TypeMismatch;
-    const haystack = args[0].list.items;
-    const needles = args[1].list.items;
-
-    for (needles) |needle| {
-        var found = false;
-        for (haystack) |hay| {
-            if (needle.eql(hay)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) return .{ .bool = false };
-    }
-    return .{ .bool = true };
+    return .{ .bool = try containsAll(allocator, args[0].list.items, args[1].list.items) };
 }
 
 // ---------------------------------------------------------------------------
@@ -56,34 +43,10 @@ fn evalSetsContains(allocator: std.mem.Allocator, args: []const value.Value) cel
 // ---------------------------------------------------------------------------
 
 fn evalSetsEquivalent(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
     if (args.len != 2 or args[0] != .list or args[1] != .list) return value.RuntimeError.TypeMismatch;
     const a = args[0].list.items;
     const b = args[1].list.items;
-
-    // Every element of a must be in b.
-    for (a) |item_a| {
-        var found = false;
-        for (b) |item_b| {
-            if (item_a.eql(item_b)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) return .{ .bool = false };
-    }
-    // Every element of b must be in a.
-    for (b) |item_b| {
-        var found = false;
-        for (a) |item_a| {
-            if (item_b.eql(item_a)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) return .{ .bool = false };
-    }
-    return .{ .bool = true };
+    return .{ .bool = try containsAll(allocator, b, a) and try containsAll(allocator, a, b) };
 }
 
 // ---------------------------------------------------------------------------
@@ -91,17 +54,25 @@ fn evalSetsEquivalent(allocator: std.mem.Allocator, args: []const value.Value) c
 // ---------------------------------------------------------------------------
 
 fn evalSetsIntersects(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
     if (args.len != 2 or args[0] != .list or args[1] != .list) return value.RuntimeError.TypeMismatch;
-    const a = args[0].list.items;
-    const b = args[1].list.items;
-
-    for (a) |item_a| {
-        for (b) |item_b| {
-            if (item_a.eql(item_b)) return .{ .bool = true };
-        }
+    for (args[0].list.items) |item| {
+        if (try contains(allocator, args[1].list.items, item)) return .{ .bool = true };
     }
     return .{ .bool = false };
+}
+
+fn containsAll(allocator: std.mem.Allocator, haystack: []const value.Value, needles: []const value.Value) limits.Error!bool {
+    for (needles) |needle| {
+        if (!try contains(allocator, haystack, needle)) return false;
+    }
+    return true;
+}
+
+fn contains(allocator: std.mem.Allocator, haystack: []const value.Value, needle: value.Value) limits.Error!bool {
+    for (haystack) |item| {
+        if (try value.Value.equal(.rounded, allocator, needle, item)) return true;
+    }
+    return false;
 }
 
 // ===========================================================================

@@ -17,6 +17,7 @@
 //!   - Counted repeats may nest up to the program size limit.
 
 const std = @import("std");
+const limits = @import("../eval/limits.zig");
 
 pub const Error = std.mem.Allocator.Error || error{
     InvalidPattern,
@@ -686,6 +687,10 @@ pub const Searcher = struct {
     /// and at the next one, each with the earliest start first.
     threads: []Thread,
     best: ?Match = null,
+    /// Carries the meter that the steps of a search are charged to.
+    allocator: std.mem.Allocator,
+    /// Steps that are not charged yet.
+    steps: u32 = 0,
 
     /// `text` must be valid UTF-8, or the result is `InvalidPattern`.
     pub fn init(allocator: std.mem.Allocator, program: *const Program, text: []const u8) Error!Searcher {
@@ -704,6 +709,7 @@ pub const Searcher = struct {
             .seen = seen,
             .stack = stack,
             .threads = threads,
+            .allocator = allocator,
         };
     }
 
@@ -714,16 +720,18 @@ pub const Searcher = struct {
     }
 
     /// Whether there is a match anywhere in the text.
-    pub fn exists(self: *Searcher) bool {
-        return self.search(0, .first) != null;
+    pub fn exists(self: *Searcher) Error!bool {
+        return try self.search(0, .first) != null;
     }
 
     /// The longest match at the leftmost start at or after `from`.
-    pub fn find(self: *Searcher, from: usize) ?Match {
+    pub fn find(self: *Searcher, from: usize) Error!?Match {
         return self.search(from, .longest);
     }
 
-    fn search(self: *Searcher, from: usize, mode: enum { first, longest }) ?Match {
+    /// A refused charge reads as a refused allocation: the meter keeps the
+    /// error that says which limit it was.
+    fn search(self: *Searcher, from: usize, mode: enum { first, longest }) Error!?Match {
         self.best = null;
         self.generation += 1;
         const n = self.program.insts.len;
@@ -735,6 +743,9 @@ pub const Searcher = struct {
             // A match may start here until one is found. It comes last, so
             // that an earlier start keeps each instruction it reached.
             if (self.best == null) self.addThread(current, &count, 0, pos, pos);
+            // One position takes at most one step per instruction.
+            limits.charge(self.allocator, self.steps) catch return error.OutOfMemory;
+            self.steps = 0;
             if (mode == .first and self.best != null) break;
             if (pos == self.text.len or (count == 0 and self.best != null)) break;
 
@@ -772,6 +783,7 @@ pub const Searcher = struct {
             self.seen[pc] = self.generation;
             // One step: each instruction passes here once per text position.
             // All work of a search is proportional to the number of steps.
+            self.steps += 1;
             switch (self.program.insts[pc]) {
                 .jmp => |target| {
                     self.stack[depth] = target;

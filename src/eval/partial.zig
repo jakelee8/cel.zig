@@ -1,4 +1,6 @@
 const std = @import("std");
+const limits = @import("limits.zig");
+const mergeSort = @import("../util/sort.zig").mergeSort;
 
 pub const Qualifier = union(enum) {
     wildcard,
@@ -226,6 +228,123 @@ pub const UnknownSet = struct {
     }
 };
 
+/// Gathers the causes of many unknown sets. `UnknownSet.merge` compares each
+/// cause with every other one; this removes duplicates by a sort.
+pub const UnknownCollector = struct {
+    causes: std.ArrayListUnmanaged(UnknownCause) = .empty,
+
+    pub fn deinit(self: *UnknownCollector, allocator: std.mem.Allocator) void {
+        for (self.causes.items) |*cause| cause.trail.deinit(allocator);
+        self.causes.deinit(allocator);
+    }
+
+    pub fn append(self: *UnknownCollector, allocator: std.mem.Allocator, set: *const UnknownSet) !void {
+        if (self.causes.items.len + set.causes.items.len > self.causes.capacity) {
+            // Before the list grows, so that its size stays near the number of
+            // distinct causes. Room for twice that keeps removals far apart.
+            try self.removeDuplicates(allocator);
+            try self.causes.ensureTotalCapacity(allocator, 2 * (self.causes.items.len + set.causes.items.len));
+        }
+        for (set.causes.items) |cause| {
+            self.causes.appendAssumeCapacity(.{
+                .expr_id = cause.expr_id,
+                .trail = try cause.trail.clone(allocator),
+            });
+        }
+    }
+
+    /// The distinct causes, each where it was first appended. Leaves the
+    /// collector empty.
+    pub fn finish(self: *UnknownCollector, allocator: std.mem.Allocator) !UnknownSet {
+        try self.removeDuplicates(allocator);
+        const set: UnknownSet = .{ .causes = self.causes };
+        self.causes = .empty;
+        return set;
+    }
+
+    fn removeDuplicates(self: *UnknownCollector, allocator: std.mem.Allocator) !void {
+        const causes = self.causes.items;
+        if (causes.len < 2) return;
+        const order = try allocator.alloc(u32, causes.len);
+        defer allocator.free(order);
+        for (order, 0..) |*index, i| index.* = @intCast(i);
+        const context: SortContext = .{ .causes = causes, .allocator = allocator };
+        try mergeSort(u32, limits.Error, allocator, order, context, SortContext.lessThan);
+
+        // The sort is stable, so a run of equal causes starts with the first.
+        // The others are moved to the front of `order`.
+        var first = order[0];
+        var dropped: usize = 0;
+        for (order[1..]) |index| {
+            if (try context.compare(first, index) == .eq) {
+                order[dropped] = index;
+                dropped += 1;
+            } else {
+                first = index;
+            }
+        }
+        if (dropped == 0) return;
+        std.mem.sortUnstable(u32, order[0..dropped], {}, std.sort.asc(u32));
+        var kept: usize = 0;
+        var next: usize = 0;
+        for (causes, 0..) |cause, i| {
+            if (next < dropped and order[next] == i) {
+                var duplicate = cause;
+                duplicate.trail.deinit(allocator);
+                next += 1;
+            } else {
+                causes[kept] = cause;
+                kept += 1;
+            }
+        }
+        self.causes.shrinkRetainingCapacity(kept);
+    }
+
+    const SortContext = struct {
+        causes: []const UnknownCause,
+        /// Carries the meter that the comparisons charge.
+        allocator: std.mem.Allocator,
+
+        fn lessThan(self: SortContext, a: u32, b: u32) limits.Error!bool {
+            return try self.compare(a, b) == .lt;
+        }
+
+        /// `.eq` exactly where `UnknownSet.add` keeps one of the two.
+        fn compare(self: SortContext, a: u32, b: u32) limits.Error!std.math.Order {
+            const left = &self.causes[a];
+            const right = &self.causes[b];
+            try limits.charge(self.allocator, 1 + left.trail.qualifiers.items.len);
+            var order = std.math.order(left.expr_id, right.expr_id);
+            if (order != .eq) return order;
+            order = std.mem.order(u8, left.trail.variable, right.trail.variable);
+            if (order != .eq) return order;
+            const lhs = left.trail.qualifiers.items;
+            const rhs = right.trail.qualifiers.items;
+            const shared = @min(lhs.len, rhs.len);
+            for (lhs[0..shared], rhs[0..shared]) |x, y| {
+                order = orderQualifiers(x, y);
+                if (order != .eq) return order;
+            }
+            return std.math.order(lhs.len, rhs.len);
+        }
+    };
+};
+
+fn orderQualifiers(a: Qualifier, b: Qualifier) std.math.Order {
+    const tags = std.math.order(@intFromEnum(a), @intFromEnum(b));
+    if (tags != .eq) return tags;
+    return switch (a) {
+        .wildcard => .eq,
+        .string => |text| std.mem.order(u8, text, b.string),
+        .int => |v| std.math.order(v, b.int),
+        .uint => |v| std.math.order(v, b.uint),
+        // By bits, so that NaN has a place. Adding zero makes -0.0 the 0.0
+        // that it equals.
+        .double => |v| std.math.order(@as(u64, @bitCast(v + 0.0)), @as(u64, @bitCast(b.double + 0.0))),
+        .bool => |v| std.math.order(@intFromBool(v), @intFromBool(b.bool)),
+    };
+}
+
 pub fn singletonUnknown(
     allocator: std.mem.Allocator,
     expr_id: i64,
@@ -251,6 +370,30 @@ test "unknown sets merge and dedupe" {
     try set.merge(std.testing.allocator, &other);
 
     try std.testing.expectEqual(@as(usize, 1), set.causes.items.len);
+}
+
+test "a collector keeps the first of each cause, in order" {
+    const allocator = std.testing.allocator;
+    var collector: UnknownCollector = .{};
+    defer collector.deinit(allocator);
+    var expected: UnknownSet = .{};
+    defer expected.deinit(allocator);
+
+    var prng = std.Random.DefaultPrng.init(3);
+    for (0..200) |_| {
+        const id = prng.random().uintLessThan(u8, 40);
+        var set = try singletonUnknown(allocator, id % 4, "x", &.{.{ .int = id }});
+        defer set.deinit(allocator);
+        try collector.append(allocator, &set);
+        try expected.merge(allocator, &set);
+    }
+    var actual = try collector.finish(allocator);
+    defer actual.deinit(allocator);
+    try std.testing.expectEqual(expected.causes.items.len, actual.causes.items.len);
+    for (expected.causes.items, actual.causes.items) |a, b| {
+        try std.testing.expectEqual(a.expr_id, b.expr_id);
+        try std.testing.expect(a.trail.eql(&b.trail));
+    }
 }
 
 test "attribute pattern overlap handles prefix and numeric qualifiers" {

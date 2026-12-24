@@ -2,6 +2,7 @@ pub const activation = @import("eval/activation.zig");
 pub const cost = @import("eval/cost.zig");
 pub const decorator = @import("eval/decorator.zig");
 pub const eval = @import("eval/eval.zig");
+pub const limits = @import("eval/limits.zig");
 pub const partial = @import("eval/partial.zig");
 pub const residual = @import("eval/residual.zig");
 pub const scratch = @import("eval/scratch.zig");
@@ -20,6 +21,7 @@ test {
     _ = cost;
     _ = decorator;
     _ = eval;
+    _ = limits;
     _ = partial;
     _ = residual;
     _ = scratch;

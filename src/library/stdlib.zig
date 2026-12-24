@@ -1,4 +1,6 @@
 const std = @import("std");
+const limits = @import("../eval/limits.zig");
+const search = @import("../util/search.zig");
 const cel_env = @import("../env/env.zig");
 const cel_regex = @import("cel_regex.zig");
 const cel_time = @import("cel_time.zig");
@@ -330,7 +332,7 @@ fn evalEndsWith(allocator: std.mem.Allocator, args: []const value.Value) cel_env
 fn evalContains(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     _ = allocator;
     if (args.len != 2 or args[0] != .string or args[1] != .string) return value.RuntimeError.TypeMismatch;
-    return .{ .bool = std.mem.indexOf(u8, args[0].string, args[1].string) != null };
+    return .{ .bool = search.find(args[0].string, args[1].string) != null };
 }
 
 fn evalMatches(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -513,84 +515,91 @@ const TimestampField = enum {
 };
 
 fn evalTimestampGetDate(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
-    return evalTimestampAccessor(args, .date);
+    return evalTimestampAccessor(allocator, args, .date);
 }
 
 fn evalTimestampGetDayOfMonth(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
-    return evalTimestampAccessor(args, .day_of_month);
+    return evalTimestampAccessor(allocator, args, .day_of_month);
 }
 
 fn evalTimestampGetDayOfWeek(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
-    return evalTimestampAccessor(args, .day_of_week);
+    return evalTimestampAccessor(allocator, args, .day_of_week);
 }
 
 fn evalTimestampGetDayOfYear(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
-    return evalTimestampAccessor(args, .day_of_year);
+    return evalTimestampAccessor(allocator, args, .day_of_year);
 }
 
 fn evalTimestampGetFullYear(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
-    return evalTimestampAccessor(args, .full_year);
+    return evalTimestampAccessor(allocator, args, .full_year);
 }
 
 fn evalTimestampGetMonth(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
-    return evalTimestampAccessor(args, .month);
+    return evalTimestampAccessor(allocator, args, .month);
 }
 
 fn evalGetHours(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
     return switch (args[0]) {
-        .timestamp => evalTimestampAccessor(args, .hours),
+        .timestamp => evalTimestampAccessor(allocator, args, .hours),
         .duration => evalDurationHours(args),
         else => value.RuntimeError.TypeMismatch,
     };
 }
 
 fn evalGetMilliseconds(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
     return switch (args[0]) {
-        .timestamp => evalTimestampAccessor(args, .milliseconds),
+        .timestamp => evalTimestampAccessor(allocator, args, .milliseconds),
         .duration => evalDurationMilliseconds(args),
         else => value.RuntimeError.TypeMismatch,
     };
 }
 
 fn evalGetMinutes(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
     return switch (args[0]) {
-        .timestamp => evalTimestampAccessor(args, .minutes),
+        .timestamp => evalTimestampAccessor(allocator, args, .minutes),
         .duration => evalDurationMinutes(args),
         else => value.RuntimeError.TypeMismatch,
     };
 }
 
 fn evalGetSeconds(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
     return switch (args[0]) {
-        .timestamp => evalTimestampAccessor(args, .seconds),
+        .timestamp => evalTimestampAccessor(allocator, args, .seconds),
         .duration => evalDurationSeconds(args),
         else => value.RuntimeError.TypeMismatch,
     };
 }
 
-fn evalTimestampAccessor(args: []const value.Value, field: TimestampField) value.RuntimeError!value.Value {
+/// The units of a named time zone, which is read from a file on each call.
+const time_zone_read_cost = 36;
+
+fn evalTimestampAccessor(
+    allocator: std.mem.Allocator,
+    args: []const value.Value,
+    field: TimestampField,
+) cel_env.EvalError!value.Value {
     if (args.len != 1 and args.len != 2) return value.RuntimeError.TypeMismatch;
     if (args[0] != .timestamp) return value.RuntimeError.TypeMismatch;
     const timezone: ?[]const u8 = if (args.len == 2) blk: {
         if (args[1] != .string) return value.RuntimeError.TypeMismatch;
         break :blk args[1].string;
     } else null;
+    if (timezone) |name| {
+        // A name that is no offset is that of a zone.
+        _ = cel_time.parseTimeZone(name) catch
+            try limits.charge(allocator, time_zone_read_cost * limits.unit / limits.step);
+    }
+    // Each arm resolves the zone once.
+    switch (field) {
+        .day_of_week => return .{ .int = cel_time.timestampDayOfWeek(args[0].timestamp, timezone) catch return value.RuntimeError.TypeMismatch },
+        .day_of_year => return .{ .int = cel_time.timestampDayOfYear(args[0].timestamp, timezone) catch return value.RuntimeError.TypeMismatch },
+        else => {},
+    }
     const fields = cel_time.timestampFields(args[0].timestamp, timezone) catch return value.RuntimeError.TypeMismatch;
     return switch (field) {
         .date => .{ .int = fields.day },
         .day_of_month => .{ .int = @as(i64, fields.day) - 1 },
-        .day_of_week => .{ .int = cel_time.timestampDayOfWeek(args[0].timestamp, timezone) catch return value.RuntimeError.TypeMismatch },
-        .day_of_year => .{ .int = cel_time.timestampDayOfYear(args[0].timestamp, timezone) catch return value.RuntimeError.TypeMismatch },
+        .day_of_week, .day_of_year => unreachable,
         .full_year => .{ .int = fields.year },
         .hours => .{ .int = fields.hour },
         .milliseconds => .{ .int = @divTrunc(@as(i64, args[0].timestamp.nanos), cel_time.nanos_per_millisecond) },
