@@ -2,6 +2,7 @@ const std = @import("std");
 const ast = @import("../parse/ast.zig");
 const env_mod = @import("../env/env.zig");
 const eval_mod = @import("../eval/eval.zig");
+const limits = @import("../eval/limits.zig");
 const program_mod = @import("program.zig");
 const value_mod = @import("../env/value.zig");
 const activation_mod = @import("../eval/activation.zig");
@@ -24,6 +25,13 @@ pub fn optimize(
 ) !void {
     for (passes) |pass| try pass(allocator, program, env);
 }
+
+/// The units that constant folding may spend in one pass over a program: at
+/// most 10 MiB of allocation and some milliseconds.
+const folding_budget = 10_000;
+
+/// The longest string or bytes value that becomes a literal.
+const max_folded_len = 4096;
 
 /// Returns true when a node's tag denotes a compile-time literal.
 fn isLiteral(tag: ast.Tag) bool {
@@ -55,8 +63,8 @@ fn valueToData(
         .double => |v| if (std.math.isFinite(v)) .{ .literal_double = v } else null,
         .bool => |v| .{ .literal_bool = v },
         .null => .literal_null,
-        .string => |s| if (std.unicode.utf8ValidateSlice(s)) .{ .literal_string = try tree.strings.intern(tree.allocator, s) } else null,
-        .bytes => |b| .{ .literal_bytes = try tree.strings.intern(tree.allocator, b) },
+        .string => |s| if (s.len <= max_folded_len and std.unicode.utf8ValidateSlice(s)) .{ .literal_string = try tree.strings.intern(tree.allocator, s) } else null,
+        .bytes => |b| if (b.len <= max_folded_len) .{ .literal_bytes = try tree.strings.intern(tree.allocator, b) } else null,
         else => null,
     };
 }
@@ -103,6 +111,9 @@ fn destroyPrepared(program: *Program, i: usize) void {
 /// constants, evaluates the sub-expression and replaces the AST node with
 /// the resulting literal.
 ///
+/// The evaluations of one pass share one budget. When it is spent, the
+/// remaining sub-expressions stay as they are.
+///
 /// Also handles:
 /// - Logical short-circuit: `true || x` -> `true`, `false && x` -> `false`
 /// - Identity elimination: `true && x` -> `x`, `false || x` -> `x`
@@ -118,10 +129,11 @@ pub fn constantFolding(
     const root = program.ast.root orelse return;
     var bindings = try static_bool.Bindings.init(allocator, program, true);
     defer bindings.deinit(allocator);
+    var meter = limits.Meter.init(allocator, folding_budget, null).?;
     var iterations: u32 = 0;
     while (iterations < 100) : (iterations += 1) {
         var changed = false;
-        _ = try foldNode(allocator, program, &bindings, root, .other, &changed);
+        _ = try foldNode(&meter, program, &bindings, root, .other, &changed);
         if (!changed) break;
     }
 }
@@ -134,13 +146,14 @@ const Place = enum { target, other };
 /// whose children are all constant). The `changed` flag is set whenever
 /// a node is replaced, signaling the multi-pass loop to re-run.
 fn foldNode(
-    allocator: std.mem.Allocator,
+    meter: *limits.Meter,
     program: *Program,
     bindings: *static_bool.Bindings,
     index: ast.Index,
     place: Place,
     changed: *bool,
 ) anyerror!bool {
+    const allocator = meter.child;
     const node = program.ast.node(index);
     switch (node.data) {
         .literal_int,
@@ -174,20 +187,20 @@ fn foldNode(
         },
 
         .unary => |u| {
-            const child_is_lit = try foldNode(allocator, program, bindings, u.expr, .other, changed);
+            const child_is_lit = try foldNode(meter, program, bindings, u.expr, .other, changed);
             if (child_is_lit) {
-                return tryEvalAndReplace(allocator, program, index, changed);
+                return tryEvalAndReplace(meter, program, index, changed);
             }
             return false;
         },
 
         .binary => |b| {
-            const left_is_lit = try foldNode(allocator, program, bindings, b.left, .other, changed);
-            const right_is_lit = try foldNode(allocator, program, bindings, b.right, .other, changed);
+            const left_is_lit = try foldNode(meter, program, bindings, b.left, .other, changed);
+            const right_is_lit = try foldNode(meter, program, bindings, b.right, .other, changed);
 
             // Both literal: evaluate whole expression.
             if (left_is_lit and right_is_lit) {
-                return tryEvalAndReplace(allocator, program, index, changed);
+                return tryEvalAndReplace(meter, program, index, changed);
             }
 
             // `x in []` is false for every x, so only an x that can fail
@@ -202,16 +215,16 @@ fn foldNode(
 
             // Partial folding for logical operators.
             if (b.op == .logical_and or b.op == .logical_or) {
-                return tryFoldLogical(allocator, program, bindings, index, b, place, changed);
+                return tryFoldLogical(meter.child, program, bindings, index, b, place, changed);
             }
 
             return false;
         },
 
         .conditional => |c| {
-            const cond_is_lit = try foldNode(allocator, program, bindings, c.condition, .other, changed);
-            _ = try foldNode(allocator, program, bindings, c.then_expr, .other, changed);
-            _ = try foldNode(allocator, program, bindings, c.else_expr, .other, changed);
+            const cond_is_lit = try foldNode(meter, program, bindings, c.condition, .other, changed);
+            _ = try foldNode(meter, program, bindings, c.then_expr, .other, changed);
+            _ = try foldNode(meter, program, bindings, c.else_expr, .other, changed);
 
             if (cond_is_lit) {
                 const cond_node = program.ast.node(c.condition);
@@ -238,20 +251,20 @@ fn foldNode(
                 // `has` reads the form of its argument, so only what is inside
                 // that select or index may become a literal.
                 for (arg_indices) |arg_idx| switch (program.ast.node(arg_idx).data) {
-                    .select => |sel| all_lit = try foldNode(allocator, program, bindings, sel.target, .target, changed) and all_lit,
+                    .select => |sel| all_lit = try foldNode(meter, program, bindings, sel.target, .target, changed) and all_lit,
                     .index => |acc| {
-                        const target_is_lit = try foldNode(allocator, program, bindings, acc.target, .other, changed);
-                        const idx_is_lit = try foldNode(allocator, program, bindings, acc.index, .other, changed);
+                        const target_is_lit = try foldNode(meter, program, bindings, acc.target, .other, changed);
+                        const idx_is_lit = try foldNode(meter, program, bindings, acc.index, .other, changed);
                         all_lit = all_lit and target_is_lit and idx_is_lit;
                     },
                     else => all_lit = false,
                 };
             } else for (arg_indices) |arg_idx| {
-                const is_lit = try foldNode(allocator, program, bindings, arg_idx, .other, changed);
+                const is_lit = try foldNode(meter, program, bindings, arg_idx, .other, changed);
                 if (!is_lit) all_lit = false;
             }
             if (all_lit) {
-                return tryEvalAndReplace(allocator, program, index, changed);
+                return tryEvalAndReplace(meter, program, index, changed);
             }
             return false;
         },
@@ -259,15 +272,15 @@ fn foldNode(
         .receiver_call => |call| {
             // A namespace such as `math` or `cel` is not an expression.
             const target_is_lit = targetIsValue(program, index) and
-                try foldNode(allocator, program, bindings, call.target, .target, changed);
+                try foldNode(meter, program, bindings, call.target, .target, changed);
             var all_lit = target_is_lit;
             const arg_indices = program.ast.expr_ranges.items[call.args.start..][0..call.args.len];
             for (arg_indices) |arg_idx| {
-                const is_lit = try foldNode(allocator, program, bindings, arg_idx, .other, changed);
+                const is_lit = try foldNode(meter, program, bindings, arg_idx, .other, changed);
                 if (!is_lit) all_lit = false;
             }
             if (all_lit) {
-                return tryEvalAndReplace(allocator, program, index, changed);
+                return tryEvalAndReplace(meter, program, index, changed);
             }
             // Comprehension macros (.all, .exists, .map, .filter, etc.)
             // bind their loop variable internally during evaluation, so
@@ -276,7 +289,7 @@ fn foldNode(
             // A predicate that also reads a variable, or a name that an outer
             // macro binds, cannot be evaluated on its own.
             if (target_is_lit and static_bool.macroOf(program, index) != null and bindings.isClosed(index)) {
-                return tryEvalAndReplace(allocator, program, index, changed);
+                return tryEvalAndReplace(meter, program, index, changed);
             }
             return false;
         },
@@ -284,18 +297,18 @@ fn foldNode(
         .select => |sel| {
             // `a.b` can be one declared name; its `a` is then no expression.
             if (!sel.optional and try namesDeclaration(allocator, program, bindings, index)) return false;
-            const target_is_lit = try foldNode(allocator, program, bindings, sel.target, .target, changed);
+            const target_is_lit = try foldNode(meter, program, bindings, sel.target, .target, changed);
             if (target_is_lit) {
-                return tryEvalAndReplace(allocator, program, index, changed);
+                return tryEvalAndReplace(meter, program, index, changed);
             }
             return false;
         },
 
         .index => |acc| {
-            const target_is_lit = try foldNode(allocator, program, bindings, acc.target, .other, changed);
-            const idx_is_lit = try foldNode(allocator, program, bindings, acc.index, .other, changed);
+            const target_is_lit = try foldNode(meter, program, bindings, acc.target, .other, changed);
+            const idx_is_lit = try foldNode(meter, program, bindings, acc.index, .other, changed);
             if (target_is_lit and idx_is_lit) {
-                return tryEvalAndReplace(allocator, program, index, changed);
+                return tryEvalAndReplace(meter, program, index, changed);
             }
             return false;
         },
@@ -305,7 +318,7 @@ fn foldNode(
             var all_lit = true;
             for (items) |item| {
                 if (item.optional) all_lit = false;
-                const is_lit = try foldNode(allocator, program, bindings, item.value, .other, changed);
+                const is_lit = try foldNode(meter, program, bindings, item.value, .other, changed);
                 if (!is_lit) all_lit = false;
             }
             return all_lit;
@@ -316,8 +329,8 @@ fn foldNode(
             var all_lit = true;
             for (entries) |entry| {
                 if (entry.optional) all_lit = false;
-                const k = try foldNode(allocator, program, bindings, entry.key, .other, changed);
-                const v = try foldNode(allocator, program, bindings, entry.value, .other, changed);
+                const k = try foldNode(meter, program, bindings, entry.key, .other, changed);
+                const v = try foldNode(meter, program, bindings, entry.value, .other, changed);
                 if (!k or !v) all_lit = false;
             }
             return all_lit;
@@ -328,7 +341,7 @@ fn foldNode(
             var all_lit = true;
             for (fields) |field| {
                 if (field.optional) all_lit = false;
-                const is_lit = try foldNode(allocator, program, bindings, field.value, .other, changed);
+                const is_lit = try foldNode(meter, program, bindings, field.value, .other, changed);
                 if (!is_lit) all_lit = false;
             }
             return all_lit;
@@ -481,11 +494,13 @@ fn isEmptyAggregate(program: *const Program, index: ast.Index) bool {
 /// Try to evaluate a sub-expression rooted at `index` and replace the node
 /// with the resulting literal. Returns true on success.
 fn tryEvalAndReplace(
-    allocator: std.mem.Allocator,
+    meter: *limits.Meter,
     program: *Program,
     index: ast.Index,
     changed: *bool,
 ) !bool {
+    if (meter.err != null) return false;
+    const allocator = meter.child;
     const original_root = program.ast.root;
     program.ast.root = index;
     defer program.ast.root = original_root;
@@ -493,8 +508,10 @@ fn tryEvalAndReplace(
     var activation = activation_mod.Activation.init(allocator);
     defer activation.deinit();
 
-    var result = eval_mod.eval(allocator, program, &activation) catch |err| {
-        if (env_mod.isResourceError(err)) return err;
+    var result = eval_mod.evalMetered(meter, allocator, program, &activation) catch |err| {
+        // The budget of the pass is the optimizer's own: once spent, it only
+        // leaves the node as it is.
+        if (meter.err == null and env_mod.isResourceError(err)) return err;
         return false;
     };
     defer result.deinit(allocator);
@@ -1139,5 +1156,44 @@ test "a value without a literal form is not folded" {
         defer program.deinit();
         const tag = program.ast.node(program.ast.root.?).tag();
         try testing.expect(tag != .literal_double and tag != .literal_string);
+    }
+}
+
+test "optimizer-unbounded-constant-folding: folding stops at its budget" {
+    var environment = try Env.initDefault(testing.allocator);
+    defer environment.deinit();
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    const levels = 12;
+    for (0..levels) |i| try source.print(testing.allocator, "[0,1,2,3,4,5,6,7,8,9].all(v{d}, ", .{i});
+    try source.appendSlice(testing.allocator, "v0 < 10");
+    try source.appendNTimes(testing.allocator, ')', levels);
+
+    const cel = @import("../cel.zig");
+    const start = limits.monotonicNowNs();
+    var program = try cel.compileOptimized(testing.allocator, &environment, source.items);
+    defer program.deinit();
+    try testing.expect(limits.monotonicNowNs() - start < std.time.ns_per_s);
+
+    // Left as it was, and still the expression it was.
+    var activation = activation_mod.Activation.init(testing.allocator);
+    defer activation.deinit();
+    try testing.expectError(error.CostBudgetExceeded, eval_mod.evalWithBudget(testing.allocator, &program, &activation, 1000));
+}
+
+test "optimizer-unbounded-constant-folding: a long string is not folded" {
+    var environment = try Env.initDefault(testing.allocator);
+    defer environment.deinit();
+    const letters: [max_folded_len / 2]u8 = @splat('a');
+    const half = "'" ++ letters ++ "'";
+    for ([_]struct { source: []const u8, folded: bool }{
+        .{ .source = half ++ " + " ++ half, .folded = true },
+        .{ .source = half ++ " + " ++ half ++ " + 'b'", .folded = false },
+        .{ .source = "b" ++ half ++ " + b" ++ half ++ " + b'b'", .folded = false },
+    }) |case| {
+        var program = try compile_mod.compile(testing.allocator, &environment, case.source);
+        defer program.deinit();
+        try constantFolding(testing.allocator, &program, &environment);
+        try testing.expectEqual(case.folded, isLiteral(program.ast.node(program.ast.root.?).tag()));
     }
 }
