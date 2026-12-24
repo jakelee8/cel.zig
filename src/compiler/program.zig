@@ -85,6 +85,9 @@ pub const Name = struct {
 pub const CallResolution = union(enum) {
     none,
     macro: MacroCall,
+    /// `or`, or with `unwrap` `orValue`, of the standard library: it reads its
+    /// argument only when the optional holds nothing.
+    optional_or: struct { unwrap: bool },
     enum_ctor: types.TypeRef,
     iter_var: IterVar,
     block_index: struct {

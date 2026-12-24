@@ -129,13 +129,13 @@ fn evalOptionalValue(allocator: std.mem.Allocator, args: []const value.Value) ce
     return inner.*.clone(allocator);
 }
 
-fn evalOptionalOr(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+pub fn evalOptionalOr(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 2 or args[0] != .optional or args[1] != .optional) return value.RuntimeError.TypeMismatch;
     if (args[0].optional.value != null) return args[0].clone(allocator);
     return args[1].clone(allocator);
 }
 
-fn evalOptionalOrValue(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+pub fn evalOptionalOrValue(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 2 or args[0] != .optional) return value.RuntimeError.TypeMismatch;
     if (args[0].optional.value) |inner| return inner.*.clone(allocator);
     return args[1].clone(allocator);
@@ -309,6 +309,9 @@ fn isTypeOrDyn(environment: *const cel_env.Env, actual: types.TypeRef, expected:
     return actual == expected or environment.types.spec(actual) == .dyn;
 }
 
+/// The seconds of 0001-01-01T00:00:00Z since 1970.
+const year_one = -62_135_596_800;
+
 fn isZeroValue(val: value.Value) bool {
     return switch (val) {
         .int => |v| v == 0,
@@ -317,19 +320,21 @@ fn isZeroValue(val: value.Value) bool {
         .bool => |v| !v,
         .string => |text| text.len == 0,
         .bytes => |data| data.len == 0,
-        .timestamp => |ts| ts.seconds == 0 and ts.nanos == 0,
+        // Go's zero time, the first instant of the year 1.
+        .timestamp => |ts| ts.seconds == year_one and ts.nanos == 0,
         .duration => |d| d.seconds == 0 and d.nanos == 0,
         .enum_value => |enum_value| enum_value.value == 0,
         .null => true,
         .unknown => false,
-        .optional => |optional| if (optional.value) |inner| isZeroValue(inner.*) else true,
-        .type_name => |name| name.len == 0,
+        .optional, .type_name => false,
         .list => |items| items.items.len == 0,
         .map => |entries| entries.items.len == 0,
         .message => |msg| blk: {
-            for (msg.fields.items) |field| {
-                if (!isZeroValue(field.value)) break :blk false;
-            }
+            for (msg.fields.items) |field| switch (field.value) {
+                // A message field that is set is present, whatever it holds.
+                .message, .timestamp, .duration => break :blk false,
+                else => if (!isZeroValue(field.value)) break :blk false,
+            };
             break :blk true;
         },
         .host => false,

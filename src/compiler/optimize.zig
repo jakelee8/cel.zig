@@ -355,7 +355,7 @@ fn targetIsValue(program: *const Program, index: ast.Index) bool {
         .dynamic => |resolved| resolved.receiver_style,
         .macro => |macro| macro != .bind and macro != .block,
         .enum_ctor, .iter_var, .block_index => false,
-        .none => true,
+        .optional_or, .none => true,
     };
 }
 

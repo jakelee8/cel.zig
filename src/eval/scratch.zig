@@ -62,7 +62,7 @@ pub const EvalScratch = struct {
     arena: std.heap.ArenaAllocator,
     /// What the macros bind. It keeps its storage from one evaluation to the
     /// next.
-    scope: scope_mod.Scope(value.Value) = .{},
+    scope: scope_mod.Scope(@import("eval.zig").Outcome) = .{},
     tracked_values: []?value.Value = &.{},
     bindings_use_transient: bool = false,
 
@@ -108,8 +108,12 @@ pub const EvalScratch = struct {
 
     fn clearScope(self: *EvalScratch) void {
         const value_allocator = if (self.bindings_use_transient) self.transientAllocator() else self.allocator;
-        for (self.scope.names.items) |*binding| binding.val.deinit(value_allocator);
-        for (self.scope.slots.items) |*slot| slot.deinit(value_allocator);
+        for (self.scope.names.items) |*binding| {
+            if (binding.val) |*held| held.deinit(value_allocator) else |_| {}
+        }
+        for (self.scope.slots.items) |*slot| {
+            if (slot.*) |*held| held.deinit(value_allocator) else |_| {}
+        }
         self.scope.clearRetainingCapacity();
     }
 

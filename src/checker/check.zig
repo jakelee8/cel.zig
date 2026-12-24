@@ -1116,12 +1116,17 @@ const Checker = struct {
         else
             try self.resolveStaticOverloadScoped(name, absolute, false, params, arguments);
         if (static) |resolved| {
-            try self.keepTypeArguments(self.env.overloadAt(resolved.ref), arguments);
+            const overload = self.env.overloadAt(resolved.ref);
+            try self.keepTypeArguments(overload, arguments);
             if (resolved.denotes) |known| try self.call_denotes.put(self.allocator, index, known);
-            self.resolutions[@backingInt(index)] = .{ .custom = .{
-                .ref = resolved.ref,
-                .receiver_style = receiver_style,
-            } };
+            self.resolutions[@backingInt(index)] = if (overload.implementation == &stdlib.evalOptionalOr or
+                overload.implementation == &stdlib.evalOptionalOrValue)
+                .{ .optional_or = .{ .unwrap = overload.implementation == &stdlib.evalOptionalOrValue } }
+            else
+                .{ .custom = .{
+                    .ref = resolved.ref,
+                    .receiver_style = receiver_style,
+                } };
             return resolved.result;
         }
         // A matcher reads what each type is and binds none.

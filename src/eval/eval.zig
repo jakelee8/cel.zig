@@ -31,6 +31,10 @@ pub const Activation = activation_mod.Activation;
 /// and freeing a value recurse once per level, so this bounds their stack use.
 const max_value_depth = 256;
 
+/// What the expression of a binding gave. `cel.bind` and `cel.block` keep an
+/// error of CEL, which counts where the binding is read.
+pub const Outcome = env.EvalError!value.Value;
+
 pub const EvalState = scratch_mod.EvalState;
 pub const EvalScratch = scratch_mod.EvalScratch;
 pub const TrackedResult = scratch_mod.TrackedResult;
@@ -212,8 +216,8 @@ const Evaluator = struct {
     program: *const checker.Program,
     activation: *const Activation,
     state: ?*EvalState = null,
-    /// The value of each binding.
-    scope: scope_mod.Scope(value.Value) = .{},
+    /// What each binding holds.
+    scope: scope_mod.Scope(Outcome) = .{},
     borrowed_bindings: bool = false,
     /// Set when the evaluation has a limit. `allocator` is then its allocator.
     meter: ?*limits.Meter = null,
@@ -408,7 +412,7 @@ const Evaluator = struct {
     fn evalIdent(self: *Evaluator, index: ast.Index, name_ref: ast.NameRef) env.EvalError!value.Value {
         if (!name_ref.absolute and name_ref.segments.len == 1) {
             const id = self.program.ast.name_segments.items[name_ref.segments.start];
-            if (self.scope.lookupName(.{ .ident = id })) |bound| return self.cloneValue(bound);
+            if (self.scope.lookupName(.{ .ident = id })) |bound| return self.cloneValue(try bound);
         }
         if (self.activation.unknown_patterns.items.len != 0) {
             var attribute = try self.rootAttribute(index, name_ref);
@@ -909,6 +913,7 @@ const Evaluator = struct {
             .macro => |macro_call| return self.evalMacro(macro_call, args_range, maybe_target),
             .iter_var => |ref| return self.readBinding(self.scope.lookupName(.{ .iter_var = ref })),
             .block_index => |ref| return self.readBinding(self.scope.slot(ref.depth, ref.index)),
+            .optional_or => |resolved| return self.evalOptionalOr(resolved.unwrap, maybe_target.?, args_range),
             else => {},
         }
 
@@ -922,7 +927,7 @@ const Evaluator = struct {
             .custom => |resolved| resolved.receiver_style,
             .dynamic => |resolved| resolved.receiver_style,
             .enum_ctor => false,
-            .none, .macro, .iter_var, .block_index => maybe_target != null,
+            .none, .macro, .optional_or, .iter_var, .block_index => maybe_target != null,
         };
         const total_len = args_range.len + @as(u32, if (include_target) 1 else 0);
         try args.ensureTotalCapacity(total_len);
@@ -955,9 +960,42 @@ const Evaluator = struct {
                 break :blk func.implementation(self.allocator, args.items());
             },
             .macro => unreachable,
+            .optional_or => unreachable,
             .iter_var => unreachable,
             .block_index => unreachable,
         };
+    }
+
+    /// `or` and `orValue` of an optional, whose argument is read only when the
+    /// optional holds nothing.
+    fn evalOptionalOr(
+        self: *Evaluator,
+        unwrap: bool,
+        target_index: ast.Index,
+        args_range: ast.Range,
+    ) env.EvalError!value.Value {
+        const argument = self.program.ast.expr_ranges.items[args_range.start];
+        var target = try self.evalNode(target_index);
+        if (target == .unknown) return target;
+        if (target != .optional) {
+            target.deinit(self.allocator);
+            return value.RuntimeError.NoMatchingOverload;
+        }
+        if (target.optional.value != null) {
+            if (self.exhaustive) {
+                // Evaluate the argument too, and drop its value and its CEL error.
+                errdefer target.deinit(self.allocator);
+                var other = try self.outcomeOf(self.evalNode(argument));
+                other.deinit(self.allocator);
+            }
+            return if (unwrap) self.unwrapOptional(target).? else target;
+        }
+        var other = try self.evalNode(argument);
+        if (!unwrap and other != .optional and other != .unknown) {
+            other.deinit(self.allocator);
+            return value.RuntimeError.NoMatchingOverload;
+        }
+        return other;
     }
 
     fn evalEnumConstructor(self: *Evaluator, enum_ty: types.TypeRef, args: []const value.Value) env.EvalError!value.Value {
@@ -1007,30 +1045,19 @@ const Evaluator = struct {
         const binding_id = scope_mod.bindingRefOf(&self.program.ast, self.program.ast.expr_ranges.items[args_range.start]) orelse {
             return value.RuntimeError.NoMatchingOverload;
         };
-        const binding_expr = self.program.ast.expr_ranges.items[args_range.start + 1];
-        const body_expr = self.program.ast.expr_ranges.items[args_range.start + 2];
-        const bound = try self.evalNode(binding_expr);
+        const bound = try self.outcomeToBind(self.program.ast.expr_ranges.items[args_range.start + 1]);
         try self.pushBinding(binding_id, bound);
         defer self.popBinding();
-        var unknowns: ?partial.UnknownCollector = null;
-        defer if (unknowns) |*collector| collector.deinit(self.allocator);
-        try collectUnknown(self.allocator, &unknowns, bound);
-        return self.orPendingUnknown(&unknowns, try self.evalNode(body_expr));
+        return self.evalNode(self.program.ast.expr_ranges.items[args_range.start + 2]);
     }
 
-    /// `cel.bind` and `cel.block` evaluate their bindings whether or not the
-    /// body reads them, so an unknown binding, which can still turn into an
-    /// error, makes the macro unknown.
-    fn orPendingUnknown(
-        self: *Evaluator,
-        pending: *?partial.UnknownCollector,
-        result: value.Value,
-    ) env.EvalError!value.Value {
-        if (pending.* == null) return result;
-        var owned = result;
-        defer owned.deinit(self.allocator);
-        try collectUnknown(self.allocator, pending, owned);
-        return (try finishUnknown(self.allocator, pending)).?;
+    /// The outcome of the expression of a binding. An unknown or an error of
+    /// CEL counts only where the binding is read; a resource failure ends the
+    /// evaluation.
+    fn outcomeToBind(self: *Evaluator, index: ast.Index) env.EvalError!Outcome {
+        const outcome = self.evalNode(index);
+        _ = outcome catch |err| if (env.isResourceError(err)) return err;
+        return outcome;
     }
 
     fn evalBlockMacro(self: *Evaluator, args_range: ast.Range) env.EvalError!value.Value {
@@ -1044,23 +1071,22 @@ const Evaluator = struct {
 
         try self.scope.openFrame(self.binding_storage_allocator);
         defer {
-            for (self.scope.frameSlots()) |*slot| slot.deinit(self.allocator);
+            for (self.scope.frameSlots()) |*slot| self.freeOutcome(slot);
             self.scope.closeFrame();
         }
 
-        var unknowns: ?partial.UnknownCollector = null;
-        defer if (unknowns) |*collector| collector.deinit(self.allocator);
         for (0..bindings_range.len) |i| {
             const item = self.program.ast.list_items.items[bindings_range.start + i];
-            var bound = try self.evalNode(item.value);
-            {
-                errdefer bound.deinit(self.allocator);
-                try self.scope.appendSlot(self.binding_storage_allocator, bound);
-            }
-            try collectUnknown(self.allocator, &unknowns, bound);
+            var bound = try self.outcomeToBind(item.value);
+            errdefer self.freeOutcome(&bound);
+            try self.scope.appendSlot(self.binding_storage_allocator, bound);
         }
 
-        return self.orPendingUnknown(&unknowns, try self.evalNode(body_index));
+        return self.evalNode(body_index);
+    }
+
+    fn freeOutcome(self: *Evaluator, outcome: *Outcome) void {
+        if (outcome.*) |*held| held.deinit(self.allocator) else |_| {}
     }
 
     fn evalReceiverMacro(
@@ -1153,15 +1179,15 @@ const Evaluator = struct {
     };
 
     /// Binds `name` to `owned`, and frees `owned` when it cannot.
-    fn pushBinding(self: *Evaluator, name: checker.BindingRef, owned: value.Value) env.EvalError!void {
-        var val = owned;
-        errdefer val.deinit(self.allocator);
-        try self.scope.pushName(self.binding_storage_allocator, name, val);
+    fn pushBinding(self: *Evaluator, name: checker.BindingRef, owned: Outcome) env.EvalError!void {
+        var outcome = owned;
+        errdefer self.freeOutcome(&outcome);
+        try self.scope.pushName(self.binding_storage_allocator, name, outcome);
     }
 
     fn popBinding(self: *Evaluator) void {
-        var val = self.scope.popName();
-        val.deinit(self.allocator);
+        var outcome = self.scope.popName();
+        self.freeOutcome(&outcome);
     }
 
     /// Takes ownership of `bound_value`.
@@ -1488,9 +1514,10 @@ const Evaluator = struct {
                         .normal => value.RuntimeError.NoSuchField,
                     };
                 }
-                return value.RuntimeError.NoSuchField;
+                return if (mode == .presence) null else value.RuntimeError.NoSuchField;
             },
-            else => value.RuntimeError.NoSuchField,
+            // `has` on a value without fields is false.
+            else => if (mode == .presence) null else value.RuntimeError.NoSuchField,
         };
     }
 
@@ -1537,8 +1564,8 @@ const Evaluator = struct {
 
     /// A copy of what `cel.iterVar` or `cel.index` found, which fails when it
     /// found nothing.
-    fn readBinding(self: *Evaluator, bound: ?value.Value) env.EvalError!value.Value {
-        return self.cloneValue(bound orelse return value.RuntimeError.NoMatchingOverload);
+    fn readBinding(self: *Evaluator, bound: ?Outcome) env.EvalError!value.Value {
+        return self.cloneValue(try (bound orelse return value.RuntimeError.NoMatchingOverload));
     }
 
     /// The value of what the node names: null when it names nothing, or only
@@ -4209,6 +4236,13 @@ test "every allocation failure in each library function is returned and leaves n
         for (program.call_resolution.items) |resolution| switch (resolution) {
             .custom => |resolved| try called.put(std.testing.allocator, .{ false, resolved.ref.index }, {}),
             .dynamic => |resolved| try called.put(std.testing.allocator, .{ true, resolved.ref.index }, {}),
+            // The evaluator runs these itself.
+            .optional_or => |resolved| {
+                const implementation: env.FunctionImpl = if (resolved.unwrap) stdlib.evalOptionalOrValue else stdlib.evalOptionalOr;
+                for (environment.overloads.items, 0..) |overload, i| {
+                    if (overload.implementation == implementation) try called.put(std.testing.allocator, .{ false, @intCast(i) }, {});
+                }
+            },
             else => {},
         };
         try std.testing.checkAllAllocationFailures(std.testing.allocator, evaluateLimited, .{ &program, &activation });

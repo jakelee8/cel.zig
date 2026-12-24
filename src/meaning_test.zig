@@ -184,3 +184,87 @@ test "a message with an unknown field is unknown before it is built" {
     defer result.deinit(gpa);
     try std.testing.expect(result == .unknown);
 }
+
+test "a declared bool that holds another value is an error, however the program runs" {
+    var environment = try cel.Env.init(gpa, &.{
+        cel.variable("ok", cel.BoolType),
+        cel.variable("role", cel.StringType),
+    });
+    defer environment.deinit();
+    for ([_]cel.Value{ .{ .string = @constCast("no") }, .null }) |held| {
+        var activation = cel.Activation.init(gpa);
+        defer activation.deinit();
+        try activation.put("ok", held);
+        for ([_][]const u8{ "true && ok", "ok || false", "(true && ok) == dyn('yes')", "ok" }) |source| {
+            var program = try cel.compile(gpa, &environment, source);
+            defer program.deinit();
+            try std.testing.expectError(error.TypeMismatch, cel.evaluate(gpa, &program, &activation, .{}));
+            var optimized = try cel.compileOptimized(gpa, &environment, source);
+            defer optimized.deinit();
+            try std.testing.expectError(error.TypeMismatch, cel.evaluate(gpa, &optimized, &activation, .{}));
+        }
+    }
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    var optimized = try cel.compileOptimized(gpa, &environment, "!(role in [])");
+    defer optimized.deinit();
+    try std.testing.expectError(error.UndefinedVariable, cel.evaluate(gpa, &optimized, &activation, .{}));
+}
+
+test "an argument that is not needed is not read" {
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    try environment.addVarTyped("u", environment.types.builtins.bool_type);
+    try environment.addVarTyped("s", environment.types.builtins.string_type);
+    try environment.addVarTyped("m", environment.types.builtins.dyn_type);
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try activation.addUnknownVariable("u");
+    try activation.putString("s", "text");
+    try activation.put("m", int(1));
+    for ([_][]const u8{
+        "optional.of(false).orValue(1 / 0 == 1) == false",
+        "optional.of(1).or(optional.of(1 / 0)).value() == 1",
+        "optional.of(1).orValue(u ? 1 : 2) == 1",
+        "optional.none().orValue(2) == 2",
+        "cel.bind(x, 1 / 0, true)",
+        "cel.bind(x, u, true)",
+        "cel.bind(x, 1 / 0, false && x == 1) == false",
+        "cel.block([1 / 0, u], true)",
+        "cel.block([1 / 0, cel.index(0) + 1], true)",
+        "!has(dyn(s).a)",
+        "!has(m.a)",
+        "!has(dyn([1]).a)",
+        "!has(dyn(null).a)",
+    }) |source| try expectBool(&environment, &activation, source, true);
+
+    for ([_][]const u8{ "cel.bind(x, 1 / 0, x == 1)", "cel.block([1 / 0], cel.index(0) == 1)", "optional.none().orValue(1 / 0) == 1" }) |source| {
+        var program = try cel.compile(gpa, &environment, source);
+        defer program.deinit();
+        try std.testing.expectError(error.DivisionByZero, cel.evaluate(gpa, &program, &activation, .{}));
+    }
+    var program = try cel.compile(gpa, &environment, "cel.bind(x, u, x || false)");
+    defer program.deinit();
+    var result = try cel.evaluate(gpa, &program, &activation, .{});
+    defer result.deinit(gpa);
+    try std.testing.expect(result == .unknown);
+    // A limit is not an error that waits for a reader.
+    var limited = try cel.compile(gpa, &environment, "cel.bind(x, [1, 2, 3].map(i, i), true)");
+    defer limited.deinit();
+    try std.testing.expectError(error.CostBudgetExceeded, cel.evaluate(gpa, &limited, &activation, .{ .budget = 3 }));
+}
+
+test "optional.ofNonZeroValue knows the zero values of cel-go" {
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    for ([_][]const u8{
+        "optional.ofNonZeroValue(timestamp(0)).hasValue()",
+        "optional.ofNonZeroValue(optional.of(false)).hasValue()",
+        "optional.ofNonZeroValue(optional.none()).hasValue()",
+        "!optional.ofNonZeroValue(timestamp('0001-01-01T00:00:00Z')).hasValue()",
+        "!optional.ofNonZeroValue(-0.0).hasValue()",
+        "!optional.ofNonZeroValue(duration('0s')).hasValue()",
+    }) |source| try expectBool(&environment, &activation, source, true);
+}
