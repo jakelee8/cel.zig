@@ -7,6 +7,7 @@ const cel_regex = @import("cel_regex.zig");
 const corpus = @import("regex_corpus.zig");
 const re2 = @import("re2/regexp.zig");
 const limits = @import("../eval/limits.zig");
+const cpu_time = @import("../util/cpu_time.zig");
 
 const gpa = std.testing.allocator;
 
@@ -248,6 +249,42 @@ test "the attack patterns of the small engine finish on cel.re2" {
     defer largest.deinit();
     try std.testing.expectEqual(10_000, largest.prog.insts.len);
     try std.testing.expectError(error.TooLarge, re2.compile(gpa, repeated("a{1000}", 9) ++ "a{999}"));
+}
+
+test "the one-pass analysis gives up where its tables would multiply a class" {
+    var scratch = re2.Scratch.init(gpa);
+    defer scratch.deinit();
+    // Each of the capture instructions before the class would copy its ranges.
+    for ([_]struct { pattern: []const u8, one_pass: bool }{
+        .{ .pattern = "^" ++ repeated("(", 10) ++ "\\pL" ++ repeated(")", 10) ++ "$", .one_pass = true },
+        .{ .pattern = "^" ++ repeated("(", 400) ++ "\\pL" ++ repeated(")", 400) ++ "$", .one_pass = false },
+    }) |case| {
+        var regexp = try re2.compile(gpa, case.pattern);
+        defer regexp.deinit();
+        try std.testing.expectEqual(case.one_pass, regexp.onepass != null);
+        try std.testing.expect(try regexp.matchScratch(&scratch, "é"));
+        try std.testing.expect(!try regexp.matchScratch(&scratch, "1"));
+    }
+}
+
+test "a pattern of many `[:` without `:]` compiles in linear time" {
+    var times: [2]u64 = undefined;
+    for (&times, [_]usize{ 9_000, 90_000 }) |*time, count| {
+        const pattern = try gpa.alloc(u8, 2 * count + 3);
+        defer gpa.free(pattern);
+        for (0..count) |i| pattern[1 + 2 * i ..][0..2].* = "[:".*;
+        pattern[0] = '[';
+        pattern[pattern.len - 2 ..][0..2].* = "x]".*;
+        time.* = std.math.maxInt(u64);
+        for (0..3) |_| {
+            const start = cpu_time.threadNanoseconds();
+            var regexp = try re2.compile(gpa, pattern);
+            time.* = @min(time.*, cpu_time.threadNanoseconds() - start);
+            regexp.deinit();
+        }
+    }
+    // Ten times the length: 10 times the time when linear, 100 when not.
+    try std.testing.expect(times[1] < 30 * times[0]);
 }
 
 test "budget and deadline stop each search loop of cel.re2" {

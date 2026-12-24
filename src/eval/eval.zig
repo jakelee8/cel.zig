@@ -4174,6 +4174,7 @@ const library_calls = [_][]const u8{
     "['abab'.matches('a(b)'), matches('abab', 'ab'), 'abab'.matches('(?i)' + 'AB'), matches('abab', '^' + 'a')]",
     "['abab'.find('ab'), 'abab'.findAll('ab'), 'abab'.findAll('ab', 1), regex.extract('abab', 'ab')]",
     "[regex.extractAll('abab', 'ab'), regex.replace('abab', 'ab', 'c'), regex.replaceN('abab', 'ab', 'c', 1)]",
+    "[regex.extractAll('abab', 'a(b)'), [regex.extract('abab', 'a(b)').value()], [regex.replace('abab', 'a(b)', 'x\\\\1\\\\\\\\', 2)]]",
     // json, hash, jsonpatch
     "[json.unmarshal('{\"a\": [1, \"b\", null]}'), json.marshal({'a': [1, b'x', duration('1s'), timestamp(1)]})]",
     "[hash.fnv64a('a'), hash.sha256('a'), hash.md5('a')]",
