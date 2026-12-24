@@ -744,6 +744,75 @@ test "what a template can and cannot say" {
 }
 
 // ---------------------------------------------------------------------------
+// The rank of a dynamic function, with the other rules of its lookup
+// ---------------------------------------------------------------------------
+
+const Rank = cel.env.env.Rank;
+
+fn returns(comptime number: i64) cel.env.env.FunctionImpl {
+    return struct {
+        fn call(_: std.mem.Allocator, _: []const cel.Value) cel.env.EvalError!cel.Value {
+            return .{ .int = number };
+        }
+    }.call;
+}
+
+fn matchInt(environment: *const cel.Env, _: []const cel.TypeRef) ?cel.TypeRef {
+    return environment.types.builtins.int_type;
+}
+
+fn matchOptional(environment: *const cel.Env, _: []const cel.TypeRef) ?cel.TypeRef {
+    return environment.types.optionalOf(environment.types.builtins.int_type) catch null;
+}
+
+/// The host functions return their number, whatever type their matcher gives.
+fn expectFound(expected: i64, environment: *cel.Env, source: []const u8) !void {
+    errdefer std.debug.print("source: {s}\n", .{source});
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    inline for (.{ cel.compile, cel.compileUnchecked }) |compile| {
+        var program = try compile(gpa, environment, source);
+        defer program.deinit();
+        var result = try cel.evaluate(gpa, &program, &activation, .{});
+        defer result.deinit(gpa);
+        try std.testing.expectEqual(expected, result.int);
+    }
+}
+
+test "optional types off hide a function in each rank, also from a child" {
+    for (std.enums.values(Rank)) |rank| {
+        var parent = try cel.Env.initDefault(gpa);
+        defer parent.deinit();
+        _ = try parent.addRankedFunction("only", false, matchOptional, returns(1), null, rank);
+        _ = try parent.addRankedFunction("both", false, matchOptional, returns(1), null, rank);
+        _ = try parent.addRankedFunction("both", false, matchInt, returns(2), null, .default);
+        var child = try parent.extend(gpa);
+        defer child.deinit();
+        child.setOptionalTypes(false);
+
+        try expectFound(1, &parent, "only(0)");
+        try expectFound(1, &parent, "both(0)");
+        try expectCompileError(error.InvalidCall, &child, "only(0)");
+        try expectFound(2, &child, "both(0)");
+    }
+}
+
+test "all prefixes of one rank come before the next rank" {
+    var parent = try cel.Env.init(gpa, &.{cel.container("a.b")});
+    defer parent.deinit();
+    var child = try parent.extend(gpa);
+    defer child.deinit();
+    _ = try child.addRankedFunction("a.b.f", false, matchInt, returns(1), null, .default);
+    _ = try parent.addRankedFunction("a.f", false, matchInt, returns(2), null, .engine);
+    try expectFound(2, &child, "f(0)");
+    _ = try parent.addRankedFunction("f", false, matchInt, returns(3), null, .ordinary);
+    try expectFound(3, &child, "f(0)");
+    _ = try parent.addRankedFunction("a.b.f", false, matchInt, returns(4), null, .ordinary);
+    try expectFound(4, &child, "f(0)");
+    try expectFound(3, &child, ".f(0)");
+}
+
+// ---------------------------------------------------------------------------
 // Allocation failures
 // ---------------------------------------------------------------------------
 
