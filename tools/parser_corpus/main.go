@@ -13,6 +13,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"net/url"
@@ -527,6 +528,25 @@ func protobufTable() {
 	user("$.inners.map(i, [i.a, i.b])", "\x32\x02\x08\x01\x32\x02\x10\x02")
 	user("$.role", "\x0a\x01\xff")
 	user("$.role", "\x0a\x05a")
+	// Two messages are equal by what Go's proto.Equal says of them.
+	equal := func(a, b string) {
+		x, y := dynamicpb.NewMessage(descriptor), dynamicpb.NewMessage(descriptor)
+		if err := errors.Join(proto.Unmarshal([]byte(a), x), proto.Unmarshal([]byte(b), y)); err != nil {
+			panic(err)
+		}
+		expr := packed("t.User", []byte(a)) + " == " + packed("t.User", []byte(b))
+		if !proto.Equal(x, y) {
+			expr = "!(" + expr + ")"
+		}
+		t.trues = append(t.trues, expr)
+	}
+	// Fields 7 and 8 are unknown, and so is `role` as a number.
+	equal("\x38\x01", "")
+	equal("\x38\x01\x40\x02", "\x40\x02\x38\x01")
+	equal("\x38\x01\x38\x02", "\x38\x02\x38\x01")
+	equal("\x3b\x08\x01\x3c", "")
+	equal("\x08\x01", "")
+	equal("\x32\x02\x38\x01", "\x32\x00")
 	g := "google.protobuf."
 	for _, c := range [][2]string{
 		{"BoolValue", "\x08\x01\x08\x00"}, {"BoolValue", "\x08\x01\xff\xff"}, {"StringValue", "\x0a\x04user\x0a\x05admin"},

@@ -20,6 +20,11 @@ pub const MapEntry = struct {
     value: Value,
 };
 
+/// The name of the entry of a message's fields that holds, as bytes, the
+/// fields of the wire that its declaration does not read. No declared field has
+/// it, so `has` and a select cannot name it.
+pub const unknown_fields_name = "";
+
 pub const MessageField = struct {
     name: []u8,
     value: Value,
@@ -28,6 +33,11 @@ pub const MessageField = struct {
     /// field for its absence. A field that a host builds without it is equal
     /// to one that holds the same value only.
     implicit: bool = false,
+
+    /// Whether this is the entry of `unknown_fields_name`.
+    pub fn isUnknownFields(self: MessageField) bool {
+        return self.name.len == unknown_fields_name.len;
+    }
 
     /// Whether a message without this field equals one with it.
     fn standsForAbsent(self: MessageField) bool {

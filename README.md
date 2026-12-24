@@ -733,7 +733,7 @@ program.deinit();
 
 ### Limits that differ
 
-[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). A message drops the unknown fields of the wire, so `==` does not see them, where cel-spec compares them. `proto.getExt`, `proto.hasExt` and `google.protobuf.Any` fields have the limits that [Protobuf](#protobuf) names.
+[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). Some values drop the [unknown fields](#protobuf) of the wire, where cel-spec compares them. `proto.getExt`, `proto.hasExt` and `google.protobuf.Any` fields have the limits that [Protobuf](#protobuf) names.
 
 ## Changes that a caller has to expect
 
@@ -746,6 +746,8 @@ Code that used an earlier version of the library has to expect these:
 - An error or unknown of a binding that nothing reads does not count. `orValue` and `or` do not fail for an argument that they do not need.
 - `has(x.a)` on a value without fields is `NoSuchField`, and `has` of a proto3 `double` field that holds -0.0 is `true`.
 - `optional.ofNonZeroValue` keeps `timestamp(0)` and `optional.of(false)`.
+- `==`, `!=`, `in`, `distinct`, the set functions and `optional.ofNonZeroValue` see the [unknown fields](#protobuf) of a message from the wire. A host that declares only a part of its schema meets this. `DynamicMessage.fields` of such a message has an entry with the empty name.
+- A declaration of a field with an empty name is the error `EmptyFieldName`.
 - Messages are equal by proto3: a field without presence that holds its default equals an absent one, so `t.User{nums: []} == t.User{}`.
 - `string(1e6)` is `'1e+06'`, and the infinities are `'+Inf'` and `'-Inf'`.
 - The time zone `Z` and a precision above 100 are errors.
@@ -804,6 +806,8 @@ Descriptor-driven protobuf support:
 - Proto2 extensions via `proto.hasExt` and `proto.getExt`
 
 A message on the wire, from an `Any`, is read as protobuf reads it. The last value of a scalar field wins, a message field that occurs again is merged, and a map entry replaces the one of its key. A field with another wire type than its declaration is an unknown field. Repeated numbers are read packed or not. An enum keeps 32 bits, and a string must be UTF-8. An `Any` of a type that the `Env` does not have stays as its `type_url` and `value`, and one of a known type whose payload does not decode is an error. The seconds and nanos of a `Timestamp` or `Duration` must be in their range, as protobuf requires, where cel-go carries the nanos over.
+
+A message keeps the fields of the wire that its declaration does not read, and `==` compares them as bytes: each tag in its shortest form, each payload as it stands, the fields in the order of their numbers and those of one number as they came. They are one entry of `DynamicMessage.fields`, with the empty name `cel.value.unknown_fields_name`, which `has` and a select cannot name and JSON leaves out. No literal holds them, so a residual keeps the expression of such a message. A `Struct`, `Value`, `ListValue`, wrapper, `Timestamp` or `Duration` becomes a value of CEL, which has no place for them, and an `Any` and a map entry drop their own.
 
 A declared message has no `oneof`, so two members of one can both be present.
 
