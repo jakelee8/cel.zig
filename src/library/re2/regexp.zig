@@ -8,7 +8,7 @@
 //! search takes a `Scratch`, whose allocator holds the engine storage and
 //! carries the limits of an evaluation.
 //!
-//! Ownership and thread-safety rules (see also `docs/usage.md`):
+//! Ownership and thread-safety rules:
 //! - A `Regexp` is a value that owns its arena through a pointer. Never copy
 //!   it and `deinit` both copies (a double free); pass `*const Regexp` around
 //!   instead. Exactly one `deinit` per `compile`.

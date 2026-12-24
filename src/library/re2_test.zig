@@ -11,11 +11,10 @@ const cpu_time = @import("../util/cpu_time.zig");
 
 const gpa = std.testing.allocator;
 
-/// Whether the small engine may accept what Go rejects: it takes a repeat of a
-/// repeat in a group and counts whose product is above 1000.
+/// Whether the small engine may accept what Go rejects: it takes counts whose
+/// product is above 1000.
 fn smallAcceptsMore(rejection: []const u8) bool {
-    return std.mem.eql(u8, rejection, "invalid repeat count") or
-        std.mem.eql(u8, rejection, "invalid nested repetition operator");
+    return std.mem.eql(u8, rejection, "invalid repeat count");
 }
 
 /// Whether `pattern` holds a count with a leading zero, which Go reads as

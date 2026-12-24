@@ -277,7 +277,7 @@ The `regex` functions follow [cel-go](https://github.com/google/cel-go/tree/mast
 
 The Unicode tables of `cel.re2` follow Unicode 17. A Go release with older tables differs on the characters that changed since.
 
-Code that used `cel.regex` before these engines has to expect these changes: `matches` runs on `cel.re2`; `regex.replace` changes every match and reads backslashes; `regex.extract` returns an optional; `find` can return a shorter match, as for `a|ab`; an empty match directly after a match is not found; invalid UTF-8 in a text is no error.
+Code that used `cel.regex` before these engines has to expect these changes: `matches` runs on `cel.re2`; `regex.replace` changes every match and reads backslashes; `regex.replaceN` with a negative count replaces all matches in place of an error; `regex.extract` returns an optional; `find` can return a shorter match, as for `a|ab`; an empty match directly after a match is not found; invalid UTF-8 in a text is no error.
 
 #### Size and Unicode tables
 
