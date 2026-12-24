@@ -541,3 +541,46 @@ test "a tracked evaluation reports its cost also when its first allocation fails
     try std.testing.expectError(error.OutOfMemory, cel.eval.eval.evalTrackedWithScratchOptions(&scratch, &program, &activation, .{ .cost = &cost }));
     try std.testing.expectEqual(0, cost);
 }
+
+/// Compiles a list or map literal nested seven deep for each of `rounds`
+/// numbers, whose bits choose the levels, so that each compile adds types to
+/// the table of `environment`. Then it reads its result type there.
+fn compileNested(environment: *cel.Env, rounds: u32, failed: *std.atomic.Value(bool)) void {
+    var source: [64]u8 = undefined;
+    for (0..rounds) |n| {
+        var len: usize = 0;
+        for (0..7) |level| {
+            const open: []const u8 = if (n >> @intCast(level) & 1 == 0) "[" else "{1:";
+            @memcpy(source[len..][0..open.len], open);
+            len += open.len;
+        }
+        source[len] = '1';
+        len += 1;
+        for (0..7) |level| {
+            source[len] = if (n >> @intCast(6 - level) & 1 == 0) ']' else '}';
+            len += 1;
+        }
+        var program = cel.compile(gpa, environment, source[0..len]) catch return failed.store(true, .monotonic);
+        defer program.deinit();
+        const found = std.meta.activeTag(environment.types.spec(program.result_type));
+        if (found != @as(@TypeOf(found), if (n & 1 == 0) .list else .map)) failed.store(true, .monotonic);
+        var child = environment.extend(gpa) catch return failed.store(true, .monotonic);
+        child.deinit();
+    }
+}
+
+test "threads compile in an environment, its parent and its child at once" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var parent = try cel.Env.init(gpa, &.{});
+    defer parent.deinit();
+    try cel.prepareEnvironment(&parent);
+    var child = try parent.extend(gpa);
+    defer child.deinit();
+    var failed: std.atomic.Value(bool) = .init(false);
+    var threads: [4]std.Thread = undefined;
+    for (&threads, [_]*cel.Env{ &parent, &parent, &child, &child }) |*thread, environment| {
+        thread.* = try std.Thread.spawn(.{}, compileNested, .{ environment, 128, &failed });
+    }
+    for (threads) |thread| thread.join();
+    try std.testing.expect(!failed.load(.monotonic));
+}

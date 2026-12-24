@@ -12,7 +12,7 @@ A Zig implementation of the [Common Expression Language](https://cel.dev/) (CEL)
 
 [CEL](https://cel.dev/) is a lightweight expression language designed for security, policy, and configuration. It's used across the cloud-native ecosystem: Kubernetes (validation rules, admission policies, CRD defaulting), Istio (authorization policies), Tekton (pipeline conditions), Google Cloud IAM (policy bindings), Firebase (security rules), Envoy (RBAC filters), and many others. Implementations exist in [Go](https://github.com/google/cel-go), [C++](https://github.com/google/cel-cpp), [Rust](https://github.com/clarkmcc/cel-rust), [Java](https://github.com/google/cel-java), and [Python](https://github.com/cloud-custodian/cel-python).
 
-This implementation brings CEL to Zig with explicit allocator control, zero hidden heap allocations, and predictable performance. Compiled programs are immutable and safe for concurrent evaluation. Evaluation and partial evaluation may also run while another thread compiles in the same `Env`, when the `Env` was prepared first, by a compile or `cel.checker.prepareEnvironment`. Two compiles in one `Env` may not run at once. Scalar expressions evaluate with a single heap allocation vs cel-go's 3-5, and compilation is 5-21x faster.
+This implementation brings CEL to Zig with explicit allocator control, zero hidden heap allocations, and predictable performance. Compiled programs are immutable and safe for concurrent evaluation. When an `Env` was prepared first, by a compile or `cel.prepareEnvironment`, any number of threads may at once compile in it, in its parent and in its children, extend them and evaluate. The allocator of an `Env` that threads share must be safe for concurrent use. Scalar expressions evaluate with a single heap allocation vs cel-go's 3-5, and compilation is 5-21x faster.
 
 ## Features
 
@@ -114,7 +114,7 @@ A field of `cel.message` holds a bool, an int, a uint, a double, a string, bytes
 
 An `Env` installs a library name once, and counts what its parents hold. A library that is installed again is left as it is, and another library under an installed name, such as `cel.listsWith` beside `cel.lists` or two different caps, is `error.LibraryExists`.
 
-`cel.container("acme.v1")` makes a name be looked up under `acme.v1`, then under `acme`, then as it is written. A name with a leading dot is only the name as it is written. A child made with `env.extend` has the options of its parent and takes more through the methods of `Env`. It also finds what its parent gets later: a variable, a function, a message field, a library. A parent must not get declarations while a child compiles or evaluates.
+`cel.container("acme.v1")` makes a name be looked up under `acme.v1`, then under `acme`, then as it is written. A name with a leading dot is only the name as it is written. A child made with `env.extend` has the options of its parent and takes more through the methods of `Env`. It also finds what its parent gets later: a variable, a function, a message field, a library. Threads may at once compile and evaluate in a prepared parent and in its children and extend them, but no `Env` of them may get declarations then.
 
 ### Names
 

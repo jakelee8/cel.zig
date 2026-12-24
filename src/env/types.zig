@@ -204,12 +204,14 @@ pub fn Declared(comptime Decl: type) type {
 /// The entries of a `TypeProvider`, in blocks that never move, so that reading
 /// an entry does not meet a thread that adds one. Block `k` holds 64 << k
 /// entries.
-const Items = struct {
+const Entries = struct {
     /// Enough for each number of a `TypeRef`.
-    blocks: [26]?[*]TypeSpec = @splat(null),
+    blocks: [26]?[*]Entry = @splat(null),
     len: u32 = 0,
 
     const first_block = 64;
+
+    const Entry = struct { spec: TypeSpec, extent: Extent };
 
     fn blockOf(index: u32) struct { block: u5, offset: u32 } {
         const block = std.math.log2_int(u32, index / first_block + 1);
@@ -217,23 +219,23 @@ const Items = struct {
     }
 
     /// Reads no length, which `append` writes.
-    fn at(self: *const Items, index: u32) TypeSpec {
+    fn at(self: *const Entries, index: u32) Entry {
         // The types of most environments are all here.
         if (index < first_block) return self.blocks[0].?[index];
         const place = blockOf(index);
         return self.blocks[place.block].?[place.offset];
     }
 
-    fn append(self: *Items, allocator: std.mem.Allocator, item: TypeSpec) std.mem.Allocator.Error!void {
+    fn append(self: *Entries, allocator: std.mem.Allocator, item: Entry) std.mem.Allocator.Error!void {
         const place = blockOf(self.len);
         if (self.blocks[place.block] == null) {
-            self.blocks[place.block] = (try allocator.alloc(TypeSpec, @as(usize, first_block) << place.block)).ptr;
+            self.blocks[place.block] = (try allocator.alloc(Entry, @as(usize, first_block) << place.block)).ptr;
         }
         self.blocks[place.block].?[place.offset] = item;
         self.len += 1;
     }
 
-    fn deinit(self: *Items, allocator: std.mem.Allocator) void {
+    fn deinit(self: *Entries, allocator: std.mem.Allocator) void {
         for (self.blocks, 0..) |block, k| {
             if (block) |held| allocator.free(held[0 .. @as(usize, first_block) << @intCast(k)]);
         }
@@ -244,12 +246,10 @@ pub const TypeProvider = struct {
     allocator: std.mem.Allocator,
     parent: ?*const TypeProvider = null,
     parent_len: u32 = 0,
-    items: Items = .{},
+    items: Entries = .{},
     /// Finds the type of each entry of `items`, by its `TypeKey`. Expression
     /// text chooses the types that a compile derives.
     index: PrefixIndex = .{},
-    /// The extent of each entry of `items`.
-    extents: std.ArrayListUnmanaged(Extent) = .empty,
     /// Whether a type above `max_derived_type_depth` or `max_derived_type_size`
     /// is not added, so that its constructor returns `dyn`. A compile sets it
     /// on the overlay that it derives types in. Types that a host declares have
@@ -264,6 +264,12 @@ pub const TypeProvider = struct {
     message_index: std.StringHashMapUnmanaged(u32) = .empty,
     enums: std.ArrayListUnmanaged(EnumDecl) = .empty,
     enum_index: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Guards `index` and the length of `items` of a table that several
+    /// threads use: compiles add their result types to the table of their
+    /// environment, while the compiles of its children search it. An entry
+    /// never moves, so reading the type of a number needs no lock. An overlay
+    /// belongs to one thread, which adds to it without the lock.
+    lock: std.atomic.Mutex = .unlocked,
 
     pub fn init(allocator: std.mem.Allocator) !TypeProvider {
         var arena = TypeProvider{ .allocator = allocator };
@@ -284,7 +290,17 @@ pub const TypeProvider = struct {
         return arena;
     }
 
+    fn acquire(self: *const TypeProvider) void {
+        while (!@constCast(&self.lock).tryLock()) std.atomic.spinLoopHint();
+    }
+
+    fn release(self: *const TypeProvider) void {
+        @constCast(&self.lock).unlock();
+    }
+
     pub fn extend(self: *const TypeProvider, allocator: std.mem.Allocator) TypeProvider {
+        self.acquire();
+        defer self.release();
         return .{
             .allocator = allocator,
             .parent = self,
@@ -294,10 +310,9 @@ pub const TypeProvider = struct {
     }
 
     pub fn deinit(self: *TypeProvider) void {
-        for (0..self.items.len) |i| freeSpec(self.allocator, self.items.at(@intCast(i)));
+        for (0..self.items.len) |i| freeSpec(self.allocator, self.items.at(@intCast(i)).spec);
         self.items.deinit(self.allocator);
         self.index.deinit(self.allocator);
-        self.extents.deinit(self.allocator);
         for (self.messages.items) |*msg| msg.deinit();
         self.messages.deinit(self.allocator);
         self.message_index.deinit(self.allocator);
@@ -310,9 +325,9 @@ pub const TypeProvider = struct {
         const idx = @backingInt(ref);
         if (self.parent) |parent| {
             if (idx < self.parent_len) return parent.spec(ref);
-            return self.items.at(idx - self.parent_len);
+            return self.items.at(idx - self.parent_len).spec;
         }
-        return self.items.at(idx);
+        return self.items.at(idx).spec;
     }
 
     /// Whether `ref` holds no `dyn` and no type parameter.
@@ -331,7 +346,7 @@ pub const TypeProvider = struct {
     pub fn isDeclared(self: *const TypeProvider, ref: TypeRef) bool {
         if (self.parent == null) return false;
         const idx = @backingInt(ref);
-        return idx < self.parent_len or self.extents.items[idx - self.parent_len].declared;
+        return idx < self.parent_len or self.items.at(idx - self.parent_len).extent.declared;
     }
 
     /// Below this number a type of `owner`, this provider or one that it
@@ -532,10 +547,8 @@ pub const TypeProvider = struct {
         const owned = try dupeSpec(self.allocator, candidate);
         errdefer freeSpec(self.allocator, owned);
         const idx: u31 = @intCast(self.len());
-        try self.items.append(self.allocator, owned);
+        try self.items.append(self.allocator, .{ .spec = owned, .extent = extent });
         errdefer self.items.len -= 1;
-        try self.extents.append(self.allocator, extent);
-        errdefer _ = self.extents.pop();
         // `key` borrows the slices of `candidate`, which equal those of `owned`.
         try self.index.insert(self.allocator, key, missing, idx);
         return @fromBackingInt(@intCast(idx));
@@ -561,17 +574,21 @@ pub const TypeProvider = struct {
         const idx = @backingInt(ref);
         if (self.parent) |parent| {
             if (idx < self.parent_len) return parent.extentOf(ref);
-            return self.extents.items[idx - self.parent_len];
+            return self.items.at(idx - self.parent_len).extent;
         }
-        return self.extents.items[idx];
+        return self.items.at(idx).extent;
     }
 
     /// The type of `key` among the first `limit` types of this provider and its
     /// parents.
     fn findBelow(self: *const TypeProvider, key: TypeKey, limit: u32) ?TypeRef {
-        switch (self.index.find(TypeKeys{ .provider = self }, key)) {
-            .item => |idx| if (idx < limit) return @fromBackingInt(@intCast(idx)),
-            .missing => {},
+        {
+            self.acquire();
+            defer self.release();
+            switch (self.index.find(TypeKeys{ .provider = self }, key)) {
+                .item => |idx| if (idx < limit) return @fromBackingInt(@intCast(idx)),
+                .missing => {},
+            }
         }
         const parent = self.parent orelse return null;
         return parent.findBelow(key, @min(limit, self.parent_len));
@@ -581,6 +598,8 @@ pub const TypeProvider = struct {
     /// provider that `extend` made from this one.
     pub fn adopt(self: *TypeProvider, overlay: *const TypeProvider, ref: TypeRef) !TypeRef {
         std.debug.assert(overlay.parent == self);
+        self.acquire();
+        defer self.release();
         return self.copyType(overlay, overlay.parent_len, ref);
     }
 
