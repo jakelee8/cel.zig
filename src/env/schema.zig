@@ -294,5 +294,11 @@ test "each wrapper has the scalar of its width" {
         .{ .string_wrapper, .string }, .{ .uint32_wrapper, .uint32 }, .{ .uint64_wrapper, .uint64 },
     };
     for (wrappers) |wrapper| try std.testing.expectEqual(wrapper[1], wrapperScalar(wrapper[0]).?);
-    for ([_]MessageKind{ .plain, .timestamp }) |kind| try std.testing.expect(!isWrapperKind(kind));
+    for ([_]MessageKind{ .plain, .timestamp }) |kind| {
+        try std.testing.expect(!isWrapperKind(kind));
+        try std.testing.expect(!isDynamicWellKnownKind(kind));
+    }
+    for ([_]MessageKind{ .bool_wrapper, .any, .value, .struct_value, .list_value }) |kind| {
+        try std.testing.expect(isDynamicWellKnownKind(kind));
+    }
 }

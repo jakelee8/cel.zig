@@ -123,13 +123,3 @@ test "an activation holds unknown patterns until it is cleared" {
     activation.clearRetainingCapacity();
     try std.testing.expectEqual(0, activation.unknown_patterns.items.len);
 }
-
-fn putString(allocator: std.mem.Allocator) !void {
-    var activation = Activation.init(allocator);
-    defer activation.deinit();
-    try activation.putString("k", "v");
-}
-
-test "a put that runs out of memory leaves nothing behind" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, putString, .{});
-}

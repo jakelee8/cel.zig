@@ -326,6 +326,17 @@ test "homogeneous literals, the cases of cel-go" {
 // Parse limits
 // ---------------------------------------------------------------------------
 
+const many_selects = 200;
+/// The receiver under `many_selects` selects.
+const selects = blk: {
+    var chain: Template = .target;
+    for (0..many_selects) |_| {
+        const inner = chain;
+        chain = .{ .select = .{ .target = &inner, .field = "a" } };
+    }
+    break :blk chain;
+};
+
 fn expectLimit(limits: cel.ParseLimits, expected: ?anyerror, source: []const u8) !void {
     if (cel.parse.parseWithOptions(gpa, source, .{ .limits = limits })) |parsed| {
         var tree = parsed;
@@ -345,13 +356,18 @@ test "each parse limit at its bound and one beyond" {
     const two_additions = 2 * cel.parse.parser.stackWeight(.arithmetic);
     try expectLimit(.{ .stack_bytes = two_additions }, null, "1 + 1 + 1");
     try expectLimit(.{ .stack_bytes = two_additions - 1 }, error.ExpressionNestingExceeded, "1 + 1 + 1");
-    // No limit: a weight above u32 saturates. A chain of selects takes the
-    // fewest nodes to get there.
-    const selects = std.math.maxInt(u32) / cel.parse.parser.stackWeight(.select) + 1;
+    // No limit: a weight above u32 saturates. A macro makes the selects that
+    // get there, so that the source, which takes most of the memory, is short.
+    const calls = std.math.maxInt(u32) / cel.parse.parser.stackWeight(.select) / many_selects + 1;
     {
-        const endless = try repeated("", "x", ".a", selects);
+        const endless = try repeated("", "x", ".m()", calls);
         defer gpa.free(endless);
-        try expectLimit(.{ .stack_bytes = std.math.maxInt(u32) }, null, endless);
+        const unlimited = std.math.maxInt(u32);
+        var tree = try cel.parse.parseWithOptions(gpa, endless, .{
+            .limits = .{ .stack_bytes = unlimited, .macro_nodes = unlimited },
+            .macros = &.{.{ .name = "m", .receiver = true, .args = 0, .expand = gives(&selects) }},
+        });
+        tree.deinit();
     }
 
     // The defaults, and limits above them.

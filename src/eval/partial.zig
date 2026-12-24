@@ -444,6 +444,11 @@ test "an attribute pattern overlaps a trail of its variable up to the shorter en
     try wild.wildcard(allocator);
     try std.testing.expectEqual(2, wild.overlapMatch(&trail));
 
+    var short = try AttributePattern.init(allocator, "req");
+    defer short.deinit(allocator);
+    try short.qualString(allocator, "auth");
+    try std.testing.expectEqual(1, short.overlapMatch(&trail));
+
     var elsewhere = try AttributePattern.init(allocator, "other");
     defer elsewhere.deinit(allocator);
     try std.testing.expectEqual(null, elsewhere.overlapMatch(&trail));

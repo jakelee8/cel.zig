@@ -449,7 +449,7 @@ test "the comparisons of two lists are charged" {
         defer program.deinit();
         var activation = cel.Activation.init(gpa);
         defer activation.deinit();
-        try std.testing.expectError(error.CostBudgetExceeded, cel.evaluate(gpa, &program, &activation, .{ .budget = 1000 }));
+        try std.testing.expectError(error.CostBudgetExceeded, cel.evaluate(gpa, &program, &activation, .{ .budget = 10_000 }));
     }
 }
 

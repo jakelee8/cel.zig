@@ -1339,6 +1339,7 @@ test "each scoped lookup tries the container, unless the name is absolute" {
 
     try env.addVarTyped("com.example.x", int_type);
     try env.addVarTyped("global_x", int_type);
+    try env.addVarTyped("com.other.y", int_type);
     try env.addConst("com.example.MAX", int_type, .{ .int = 100 });
     _ = try env.addMessage("com.example.MyMessage");
     _ = try env.addEnum("com.example.Status");
@@ -1356,6 +1357,7 @@ test "each scoped lookup tries the container, unless the name is absolute" {
     // Another container replaces this one, and null takes it away.
     try env.setContainer("com.other");
     try std.testing.expect(try env.lookupVarScoped(gpa, "x", false) == null);
+    try std.testing.expect(try env.lookupVarScoped(gpa, "y", false) != null);
     try env.setContainer("com.example");
     try env.setContainer(null);
     try std.testing.expect(try env.lookupVarScoped(gpa, "x", false) == null);
