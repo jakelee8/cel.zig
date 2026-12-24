@@ -113,46 +113,39 @@ fn buildPlainMessageLiteral(
     return out;
 }
 
-fn buildTimestampLiteral(inits: []const MessageFieldInit) env.EvalError!value.Value {
-    var seconds: i64 = 0;
-    var nanos: i64 = 0;
+const SecondsNanos = struct { seconds: i64 = 0, nanos: i64 = 0 };
+
+/// The fields of a Timestamp or Duration literal.
+fn secondsNanos(inits: []const MessageFieldInit) env.EvalError!SecondsNanos {
+    var out: SecondsNanos = .{};
     for (inits) |init| {
-        if (std.mem.eql(u8, init.field.name, "seconds")) {
-            seconds = switch (init.value) {
-                .int => |v| v,
-                else => return value.RuntimeError.TypeMismatch,
-            };
+        const field = if (std.mem.eql(u8, init.field.name, "seconds"))
+            &out.seconds
+        else if (std.mem.eql(u8, init.field.name, "nanos"))
+            &out.nanos
+        else
             continue;
-        }
-        if (std.mem.eql(u8, init.field.name, "nanos")) {
-            nanos = switch (init.value) {
-                .int => |v| v,
-                else => return value.RuntimeError.TypeMismatch,
-            };
-        }
+        field.* = switch (init.value) {
+            .int => |v| v,
+            else => return value.RuntimeError.TypeMismatch,
+        };
     }
-    return .{ .timestamp = cel_time.Timestamp.fromComponents(seconds, @intCast(nanos)) catch return value.RuntimeError.Overflow };
+    return out;
+}
+
+// A literal states the fields of its message, so `nanos` outside its range is
+// an error and is not carried into the seconds.
+
+fn buildTimestampLiteral(inits: []const MessageFieldInit) env.EvalError!value.Value {
+    const fields = try secondsNanos(inits);
+    if (fields.nanos < 0 or fields.nanos >= cel_time.nanos_per_second) return value.RuntimeError.Overflow;
+    return .{ .timestamp = cel_time.Timestamp.fromComponents(fields.seconds, fields.nanos) catch return value.RuntimeError.Overflow };
 }
 
 fn buildDurationLiteral(inits: []const MessageFieldInit) env.EvalError!value.Value {
-    var seconds: i64 = 0;
-    var nanos: i64 = 0;
-    for (inits) |init| {
-        if (std.mem.eql(u8, init.field.name, "seconds")) {
-            seconds = switch (init.value) {
-                .int => |v| v,
-                else => return value.RuntimeError.TypeMismatch,
-            };
-            continue;
-        }
-        if (std.mem.eql(u8, init.field.name, "nanos")) {
-            nanos = switch (init.value) {
-                .int => |v| v,
-                else => return value.RuntimeError.TypeMismatch,
-            };
-        }
-    }
-    return .{ .duration = cel_time.Duration.fromComponents(seconds, @intCast(nanos)) catch return value.RuntimeError.Overflow };
+    const fields = try secondsNanos(inits);
+    if (!cel_time.isValidDuration(fields.seconds, fields.nanos)) return value.RuntimeError.Overflow;
+    return .{ .duration = .{ .seconds = fields.seconds, .nanos = @intCast(fields.nanos) } };
 }
 
 fn buildWrapperLiteral(
@@ -1324,6 +1317,41 @@ test "timestamp and duration well-known type literals" {
     try std.testing.expect(dur_val == .duration);
     try std.testing.expectEqual(@as(i64, 60), dur_val.duration.seconds);
     try std.testing.expectEqual(@as(i32, 0), dur_val.duration.nanos);
+}
+
+test "a timestamp or duration literal refuses nanos that do not fit its seconds" {
+    const compile = @import("../compiler/compile.zig").compile;
+    const eval = @import("../eval/eval.zig").eval;
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+    var activation = @import("../eval/activation.zig").Activation.init(std.testing.allocator);
+    defer activation.deinit();
+
+    const cases = [_]struct { source: []const u8, valid: bool }{
+        .{ .source = "google.protobuf.Duration{seconds: 1, nanos: 999999999}", .valid = true },
+        .{ .source = "google.protobuf.Duration{seconds: -1, nanos: -999999999}", .valid = true },
+        .{ .source = "google.protobuf.Duration{nanos: -1}", .valid = true },
+        .{ .source = "google.protobuf.Duration{nanos: 1000000000}", .valid = false },
+        .{ .source = "google.protobuf.Duration{nanos: -1000000000}", .valid = false },
+        .{ .source = "google.protobuf.Duration{seconds: 1, nanos: -1}", .valid = false },
+        .{ .source = "google.protobuf.Duration{seconds: -1, nanos: 1}", .valid = false },
+        .{ .source = "google.protobuf.Timestamp{seconds: -1, nanos: 999999999}", .valid = true },
+        .{ .source = "google.protobuf.Timestamp{nanos: 1000000000}", .valid = false },
+        .{ .source = "google.protobuf.Timestamp{seconds: -1, nanos: -1}", .valid = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case.source});
+        var program = try compile(std.testing.allocator, &environment, case.source);
+        defer program.deinit();
+        if (eval(std.testing.allocator, &program, &activation)) |result| {
+            var owned = result;
+            owned.deinit(std.testing.allocator);
+            try std.testing.expect(case.valid);
+        } else |err| {
+            try std.testing.expectEqual(value.RuntimeError.Overflow, err);
+            try std.testing.expect(!case.valid);
+        }
+    }
 }
 
 test "wrapper type literals for all well-known wrapper types" {
