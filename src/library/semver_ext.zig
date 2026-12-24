@@ -1,9 +1,6 @@
 const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const value = @import("../env/value.zig");
-const compile_mod = @import("../compiler/compile.zig");
-const eval_impl = @import("../eval/eval.zig");
-const Activation = @import("../eval/activation.zig").Activation;
 
 pub const semver_library = cel_env.Library{
     .name = "cel.lib.ext.semver",
