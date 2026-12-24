@@ -90,9 +90,11 @@ const JsonReader = struct {
         var out: value.Value = .{ .list = .empty };
         errdefer out.deinit(self.allocator);
         while (true) {
+            // Before the token is read: it can own a string that only `read`
+            // takes.
+            try out.list.ensureUnusedCapacity(self.allocator, 1);
             const token = try self.next();
             if (token == .array_end) return out;
-            try out.list.ensureUnusedCapacity(self.allocator, 1);
             out.list.appendAssumeCapacity(try self.read(token, depth));
         }
     }
@@ -101,9 +103,10 @@ const JsonReader = struct {
         var out: value.Value = .{ .map = .empty };
         errdefer out.deinit(self.allocator);
         while (true) {
+            // Before the token is read, as for an array.
+            try out.map.ensureUnusedCapacity(self.allocator, 1);
             const token = try self.next();
             if (token == .object_end) break;
-            try out.map.ensureUnusedCapacity(self.allocator, 1);
             var key = try self.read(token, depth);
             errdefer key.deinit(self.allocator);
             out.map.appendAssumeCapacity(.{ .key = key, .value = try self.read(try self.next(), depth) });
@@ -343,8 +346,14 @@ test "json-marshal-depth-panic: a value nested above 250 is an error" {
 }
 
 test "allocation-failure-double-free: json reports OutOfMemory without leaks" {
-    var text = "{\"a\":[\"b\",{\"c\":\"d\"}],\"e\":\"f\"}".*;
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ evalJsonUnmarshal, @as([]const value.Value, &.{.{ .string = &text }}) });
+    // A string with an escape is one that the scanner allocates.
+    for ([_][]const u8{
+        "{\"a\":[\"b\",{\"c\":\"d\"}],\"e\":\"f\"}",
+        "[\"a\\nb\"]",
+        "{\"a\\nb\":\"c\\nd\",\"a\\nb\":1}",
+    }) |text| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, callAndFree, .{ evalJsonUnmarshal, @as([]const value.Value, &.{.{ .string = @constCast(text) }}) });
+    }
 }
 
 const callAndFree = @import("../util/alloc_check.zig").callAndFree;
