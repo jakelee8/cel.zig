@@ -105,10 +105,10 @@ test "limits: factor recursion boundary (height 250)" {
 }
 
 fn expectDeepFactorError(failure: *?anyerror) void {
-    expectErr(&.{ .{ .s = ".", .n = 2000 }, .{ .s = "x|" }, .{ .s = ".", .n = 2000 }, .{ .s = "y" } }, .perl, error.NestingDepth) catch |err| {
+    expectErr(&.{ .{ .s = ".", .n = 5000 }, .{ .s = "x|" }, .{ .s = ".", .n = 5000 }, .{ .s = "y" } }, .perl, error.NestingDepth) catch |err| {
         failure.* = err;
     };
-    expectErr(&.{ .{ .s = "(?:" }, .{ .s = "[ab]", .n = 2000 }, .{ .s = "x|" }, .{ .s = "[ab]", .n = 2000 }, .{ .s = "y)" } }, .perl, error.NestingDepth) catch |err| {
+    expectErr(&.{ .{ .s = "(?:" }, .{ .s = "[ab]", .n = 5000 }, .{ .s = "x|" }, .{ .s = "[ab]", .n = 5000 }, .{ .s = "y)" } }, .perl, error.NestingDepth) catch |err| {
         failure.* = err;
     };
 }
@@ -178,17 +178,8 @@ test "limits: a recycled node keeps its stale size" {
     try expectParses(&.{ .{ .s = "x{1000}y{1000}(?:(?:" }, .{ .s = "a{1000}", .n = 1600 }, .{ .s = "|q)|ab|ac)" } });
 }
 
-test "limits: a long flat pattern is accepted" {
-    // Node reuse keeps numRegexp tiny for a long literal, so the size check
-    // never starts: Go accepts 'a'*3400000, over maxSize. Without reuse the
-    // arena holds a node for each character.
-    const literal = try build(&.{.{ .s = "a", .n = 100_000 }});
-    defer ta.free(literal);
-    var arena = std.heap.ArenaAllocator.init(ta);
-    defer arena.deinit();
-    _ = try parse.parse(arena.allocator(), literal, ast.Perl);
-    try std.testing.expect(arena.queryCapacity() < 8 << 20);
-    // Each '.' stays on the parse stack, up to the limit on instructions.
+test "limits: a flat pattern up to the limit on instructions is accepted" {
+    // Each '.' stays on the parse stack.
     try expectOk(&.{.{ .s = ".", .n = 9998 }}, .perl, 10_000);
     try expectOk(&.{ .{ .s = "(?:" }, .{ .s = ".", .n = 9998 }, .{ .s = ")" } }, .perl, 10_000);
 }

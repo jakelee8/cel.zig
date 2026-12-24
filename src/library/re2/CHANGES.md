@@ -43,4 +43,4 @@ With `cel_options.regex_unicode = false` in the root file (`../../options.zig`),
 - Upstream tests that the corpus against Go (`../regex_corpus.zig`) or another test covers are gone, and others are merged.
 - The tests with programs above 10,000 instructions use smaller programs, and one of them expects `TooLarge`.
 - The tests of the height boundary use 250 in place of 1000.
-- The tests of long flat patterns and of long alternations bound the memory of the parse arena in place of using patterns of millions of characters.
+- In place of patterns of millions of characters, a test reads the parser's node count for a long literal, and the test of long alternations bounds the memory of the parse arena.

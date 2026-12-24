@@ -152,6 +152,7 @@ test "simplify expands a repeat" {
     try std.testing.expectEqual(Op.concat, inner.op);
     try std.testing.expectEqual(@as(usize, 2), inner.sub.len);
     try std.testing.expectEqual(Op.quest, inner.sub[1].op);
+    try std.testing.expectEqual(Op.literal, inner.sub[1].sub[0].op);
 
     // a{3,} -> aaa+ : two literals then a plus.
     const open = try parseAndSimplify(al, "a{3,}");

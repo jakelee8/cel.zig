@@ -1795,6 +1795,18 @@ fn posixGroup(token: []const u8) ?CharGroup {
     return .{ .sign = sign, .class = class };
 }
 
+test "a long literal reuses its nodes, so its size is never counted" {
+    // Go accepts 'a'*3400000, over maxSize: node reuse keeps numRegexp tiny,
+    // so the size check never starts.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var p = Parser{ .al = al, .ranges = .{ .al = al }, .flags = ast.Perl };
+    _ = try parseInto(&p, &@as([1000]u8, @splat('a')));
+    try std.testing.expect(p.num_regexp < 10);
+    try std.testing.expect(!p.size_tracking);
+}
+
 test "cleanClass sorts and merges overlapping/abutting ranges" {
     const gpa = std.testing.allocator;
     var list: std.ArrayList(u21) = .empty;

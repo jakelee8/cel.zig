@@ -44,6 +44,10 @@ test "invalid patterns fail with Go's error code" {
         .{ .p = "(?<\xff", .code = "invalid UTF-8", .err = error.InvalidUTF8 },
         .{ .p = "\\p{\xff}", .code = "invalid UTF-8", .err = error.InvalidUTF8 },
     };
+    // No pattern of this table reaches these three.
+    try std.testing.expectEqualStrings("invalid character class", regex.errorString(error.InvalidCharClass));
+    try std.testing.expectEqualStrings("expression nests too deeply", regex.errorString(error.NestingDepth));
+    try std.testing.expectEqualStrings("expression too large", regex.errorString(error.TooLarge));
     for (bad) |c| {
         try std.testing.expectEqualStrings(c.code, regex.errorString(c.err));
         if (regex.compile(ta, c.p)) |compiled| {
@@ -102,6 +106,16 @@ test "first-byte acceleration preserves semantics" {
         try std.testing.expectEqual(@as(usize, 0), re.first_bytes.len);
         try std.testing.expect(try testing.match(re, ta, "\u{212A}ilo"));
     }
+}
+
+test "one-pass engine under flag i" {
+    var re = try regex.compile(ta, "\\A(?i)performance\\z");
+    defer re.deinit();
+    try std.testing.expect(re.onepass != null);
+    try std.testing.expect(try testing.match(re, ta, "PERFORMANCE"));
+    try std.testing.expect(try testing.match(re, ta, "Performance"));
+    try std.testing.expect(!try testing.match(re, ta, "performances"));
+    try std.testing.expect(!try testing.match(re, ta, "xperformance"));
 }
 
 test "one-pass literal-prefix skip" {
