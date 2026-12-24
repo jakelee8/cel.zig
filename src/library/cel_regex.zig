@@ -1,10 +1,15 @@
-//! The `matches` builtin and the regex extension library. `regex_engine.zig`
-//! holds the syntax and the matcher.
+//! The `matches` builtin, the `cel.re2` library and the regex extension
+//! library. Two engines serve `matches`: `regex_engine.zig`, the small one of
+//! the standard library, and `re2/`, which `cel.re2` adds. Only the functions
+//! of the two libraries refer to `re2/`, so a program that names neither holds
+//! none of it.
 
 const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const value_mod = @import("../env/value.zig");
 const engine = @import("regex_engine.zig");
+const re2 = @import("re2/regexp.zig");
+const stdlib = @import("stdlib.zig");
 const alloc_check = @import("../util/alloc_check.zig");
 const cpu_time = @import("../util/cpu_time.zig");
 const limits = @import("../eval/limits.zig");
@@ -12,9 +17,6 @@ const limits = @import("../eval/limits.zig");
 const Program = engine.Program;
 
 pub const Error = engine.Error;
-
-/// A match span in byte coordinates.
-pub const Match = engine.Match;
 
 /// The error that an expression sees.
 pub fn evalError(err: Error) cel_env.EvalError {
@@ -27,13 +29,7 @@ pub fn evalError(err: Error) cel_env.EvalError {
 pub fn matches(allocator: std.mem.Allocator, text: []const u8, pattern_text: []const u8) Error!bool {
     var program = try Program.compile(allocator, pattern_text);
     defer program.deinit(allocator);
-    return programMatches(allocator, &program, text);
-}
-
-fn programMatches(allocator: std.mem.Allocator, program: *const Program, text: []const u8) Error!bool {
-    var searcher = try engine.Searcher.init(allocator, program, text);
-    defer searcher.deinit(allocator);
-    return searcher.exists();
+    return program.matches(allocator, text);
 }
 
 // ---------------------------------------------------------------------------
@@ -67,7 +63,7 @@ pub fn evalMatchesPrepared(
 ) cel_env.EvalError!value_mod.Value {
     const program: *const Program = @ptrCast(@alignCast(ctx));
     if (args.len < 1 or args[0] != .string) return value_mod.RuntimeError.TypeMismatch;
-    const result = programMatches(allocator, program, args[0].string) catch |err| return evalError(err);
+    const result = program.matches(allocator, args[0].string) catch |err| return evalError(err);
     return .{ .bool = result };
 }
 
@@ -84,55 +80,74 @@ pub const matches_precompile = cel_env.Precompile{
     .destroy = destroyMatchesPattern,
 };
 
-/// The program of a function that returns match spans. A quantifier that
-/// prefers the shorter match has no meaning under longest match.
-fn compileLongest(allocator: std.mem.Allocator, pattern_text: []const u8) Error!Program {
-    var program = try Program.compile(allocator, pattern_text);
-    if (program.has_lazy) {
-        program.deinit(allocator);
-        return error.InvalidPattern;
+// ---------------------------------------------------------------------------
+// The `cel.re2` library
+// ---------------------------------------------------------------------------
+
+pub const re2_library = cel_env.Library{
+    .name = "cel.lib.ext.re2",
+    .install = installRe2Library,
+};
+
+fn installRe2Library(environment: *cel_env.Env) !void {
+    for ([_]bool{ true, false }) |receiver_style| {
+        _ = try environment.addRankedFunction("matches", receiver_style, stdlib.matchStringBinaryReceiver, evalRe2Matches, re2_precompile, .engine);
     }
-    return program;
 }
 
-/// Find the first match of `pattern_text` in `text`: the longest one at the
-/// leftmost start. Returns null if no match.
-pub fn findFirst(allocator: std.mem.Allocator, text: []const u8, pattern_text: []const u8) Error!?Match {
-    var program = try compileLongest(allocator, pattern_text);
-    defer program.deinit(allocator);
-    var searcher = try engine.Searcher.init(allocator, &program, text);
-    defer searcher.deinit(allocator);
-    return searcher.find(0);
+const re2_precompile = cel_env.Precompile{
+    .prepare = prepareRe2,
+    .eval = evalRe2Prepared,
+    .destroy = destroyRe2,
+};
+
+fn compileRe2(allocator: std.mem.Allocator, pattern: []const u8) Error!re2.Regexp {
+    return re2.compile(allocator, pattern) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidPattern,
+    };
 }
 
-/// Find all non-overlapping matches of `pattern_text` in `text`. An empty
-/// match may follow a match directly.
-pub fn findAll(allocator: std.mem.Allocator, text: []const u8, pattern_text: []const u8) Error![]Match {
-    var program = try compileLongest(allocator, pattern_text);
-    defer program.deinit(allocator);
-    var searcher = try engine.Searcher.init(allocator, &program, text);
-    defer searcher.deinit(allocator);
+/// The scratch is on the allocator of the function, which carries the limits
+/// that the searches charge.
+fn re2Matches(allocator: std.mem.Allocator, regexp: *const re2.Regexp, text: []const u8) cel_env.EvalError!value_mod.Value {
+    var scratch = re2.Scratch.init(allocator);
+    defer scratch.deinit();
+    return .{ .bool = try regexp.matchScratch(&scratch, text) };
+}
 
-    var results: std.ArrayListUnmanaged(Match) = .empty;
-    errdefer results.deinit(allocator);
-    var from: usize = 0;
-    while (from <= text.len) {
-        const match = try searcher.find(from) orelse break;
-        try results.append(allocator, match);
-        from = match.end;
-        // Step over one character after an empty match.
-        if (match.end == match.start) {
-            from += if (from < text.len) std.unicode.utf8ByteSequenceLength(text[from]) catch unreachable else 1;
-        }
-    }
-    return results.toOwnedSlice(allocator);
+fn evalRe2Matches(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
+    if (args.len != 2 or args[0] != .string or args[1] != .string) return value_mod.RuntimeError.TypeMismatch;
+    var regexp = compileRe2(allocator, args[1].string) catch |err| return evalError(err);
+    defer regexp.deinit();
+    return re2Matches(allocator, &regexp, args[0].string);
+}
+
+fn prepareRe2(allocator: std.mem.Allocator, args: []const ?value_mod.Value) anyerror!*anyopaque {
+    if (args.len != 2) return error.Skip;
+    const pattern = args[1] orelse return error.Skip;
+    if (pattern != .string) return error.Skip;
+    const regexp = try allocator.create(re2.Regexp);
+    errdefer allocator.destroy(regexp);
+    regexp.* = try compileRe2(allocator, pattern.string);
+    return regexp;
+}
+
+fn evalRe2Prepared(allocator: std.mem.Allocator, ctx: *anyopaque, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
+    if (args.len != 2 or args[0] != .string) return value_mod.RuntimeError.TypeMismatch;
+    return re2Matches(allocator, @ptrCast(@alignCast(ctx)), args[0].string);
+}
+
+fn destroyRe2(allocator: std.mem.Allocator, ctx: *anyopaque) void {
+    const regexp: *re2.Regexp = @ptrCast(@alignCast(ctx));
+    regexp.deinit();
+    allocator.destroy(regexp);
 }
 
 // ---------------------------------------------------------------------------
-// Regex extension library (extract, extractAll, replace, replaceN)
+// Regex extension library: the functions of cel-go's `regex`, and `find` and
+// `findAll`. All run on `re2/`, with leftmost-first matches.
 // ---------------------------------------------------------------------------
-
-const types = @import("../env/types.zig");
 
 pub const regex_library = cel_env.Library{
     .name = "cel.lib.ext.regex",
@@ -144,108 +159,183 @@ fn installRegexLibrary(environment: *cel_env.Env) !void {
     const str = t.string_type;
     const int = t.int_type;
     const list_str = try environment.types.listOf(str);
+    const optional_str = try environment.types.optionalOf(str);
 
+    // The functions need captures and leftmost-first matches, so all patterns
+    // of the environment go to this engine.
+    try environment.addLibrary(re2_library);
     _ = try environment.addFunction("find", true, &.{ str, str }, str, evalFind);
-    _ = try environment.addFunction("findAll", true, &.{ str, str }, list_str, evalFindAllMatches);
+    _ = try environment.addFunction("findAll", true, &.{ str, str }, list_str, evalFindAll);
     _ = try environment.addFunction("findAll", true, &.{ str, str, int }, list_str, evalFindAllLimit);
-    _ = try environment.addFunction("regex.extract", false, &.{ str, str }, str, evalExtract);
-    _ = try environment.addFunction("regex.extractAll", false, &.{ str, str }, list_str, evalFindAllMatches);
+    _ = try environment.addFunction("regex.extract", false, &.{ str, str }, optional_str, evalExtract);
+    _ = try environment.addFunction("regex.extractAll", false, &.{ str, str }, list_str, evalExtractAll);
     _ = try environment.addFunction("regex.replace", false, &.{ str, str, str }, str, evalReplace);
-    _ = try environment.addFunction("regex.replaceN", false, &.{ str, str, str, int }, str, evalReplaceN);
+    for ([_][]const u8{ "regex.replace", "regex.replaceN" }) |name| {
+        _ = try environment.addFunction(name, false, &.{ str, str, str, int }, str, evalReplaceCount);
+    }
 }
 
-fn evalFind(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
-    if (args.len != 2 or args[0] != .string or args[1] != .string)
-        return value_mod.RuntimeError.TypeMismatch;
-    const m = findFirst(allocator, args[0].string, args[1].string) catch |err| return evalError(err);
-    if (m) |match| return .{ .string = try allocator.dupe(u8, args[0].string[match.start..match.end]) };
-    return .{ .string = try allocator.dupe(u8, "") };
-}
-
-fn evalFindAllMatches(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
-    return evalFindAllWithLimit(allocator, args, null);
-}
-
-fn evalFindAllLimit(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
-    if (args.len != 3 or args[2] != .int) return value_mod.RuntimeError.TypeMismatch;
-    return evalFindAllWithLimit(allocator, args[0..2], args[2].int);
-}
-
-fn evalFindAllWithLimit(
-    allocator: std.mem.Allocator,
-    args: []const value_mod.Value,
-    limit: ?i64,
-) cel_env.EvalError!value_mod.Value {
-    if (args.len != 2 or args[0] != .string or args[1] != .string)
-        return value_mod.RuntimeError.TypeMismatch;
-    const all = findAll(allocator, args[0].string, args[1].string) catch |err| return evalError(err);
-    defer allocator.free(all);
-
-    const bounded_len: usize = if (limit) |n|
-        if (n < 0) all.len else @min(all.len, @as(usize, @intCast(n)))
-    else
-        all.len;
-
-    var out: value_mod.Value = .{ .list = .empty };
-    errdefer out.deinit(allocator);
-    try out.list.ensureTotalCapacity(allocator, bounded_len);
-    for (all[0..bounded_len]) |m| {
-        out.list.appendAssumeCapacity(.{ .string = try allocator.dupe(u8, args[0].string[m.start..m.end]) });
+/// The arguments of a call that takes strings only.
+fn strings(comptime count: usize, args: []const value_mod.Value) cel_env.EvalError![count][]const u8 {
+    if (args.len != count) return value_mod.RuntimeError.TypeMismatch;
+    var out: [count][]const u8 = undefined;
+    for (&out, args) |*text, arg| {
+        if (arg != .string) return value_mod.RuntimeError.TypeMismatch;
+        text.* = arg.string;
     }
     return out;
 }
 
+/// The first match, or `""`.
+fn evalFind(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
+    const text, const pattern = try strings(2, args);
+    var regexp = compileRe2(allocator, pattern) catch |err| return evalError(err);
+    defer regexp.deinit();
+    var scratch = re2.Scratch.init(allocator);
+    defer scratch.deinit();
+    const found = try regexp.findIndexScratch(&scratch, text);
+    return value_mod.string(allocator, if (found) |match| text[match.start..match.end] else "");
+}
+
+/// The texts of `group` in at most `limit` matches, all for a negative limit.
+/// An empty text of a group other than 0, the whole match, is left out.
+fn matchTexts(allocator: std.mem.Allocator, regexp: *const re2.Regexp, text: []const u8, group: usize, limit: i64) cel_env.EvalError!value_mod.Value {
+    var scratch = re2.Scratch.init(allocator);
+    defer scratch.deinit();
+    var found = try regexp.matchesScratchN(&scratch, text, limit, 2 * (group + 1));
+    defer found.deinit();
+
+    var out: value_mod.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
+    while (try found.next()) |match| {
+        const start = match[2 * group];
+        const end = match[2 * group + 1];
+        // A group that did not take part has -1 for both.
+        if (group != 0 and start == end) continue;
+        try out.list.ensureUnusedCapacity(allocator, 1);
+        out.list.appendAssumeCapacity(try value_mod.string(allocator, text[@intCast(start)..@intCast(end)]));
+    }
+    return out;
+}
+
+fn evalFindAll(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
+    const text, const pattern = try strings(2, args);
+    var regexp = compileRe2(allocator, pattern) catch |err| return evalError(err);
+    defer regexp.deinit();
+    return matchTexts(allocator, &regexp, text, 0, -1);
+}
+
+fn evalFindAllLimit(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
+    if (args.len != 3 or args[2] != .int) return value_mod.RuntimeError.TypeMismatch;
+    const text, const pattern = try strings(2, args[0..2]);
+    var regexp = compileRe2(allocator, pattern) catch |err| return evalError(err);
+    defer regexp.deinit();
+    return matchTexts(allocator, &regexp, text, 0, args[2].int);
+}
+
+/// The one capture group of the pattern, or 0 for the whole match when it has
+/// none.
+fn onlyGroup(regexp: *const re2.Regexp) cel_env.EvalError!usize {
+    const groups = regexp.numSubexp();
+    if (groups > 1) return value_mod.RuntimeError.TypeMismatch;
+    return groups;
+}
+
+fn evalExtractAll(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
+    const text, const pattern = try strings(2, args);
+    var regexp = compileRe2(allocator, pattern) catch |err| return evalError(err);
+    defer regexp.deinit();
+    return matchTexts(allocator, &regexp, text, try onlyGroup(&regexp), -1);
+}
+
+/// None when nothing matches, and for an empty capture group.
 fn evalExtract(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
-    if (args.len != 2 or args[0] != .string or args[1] != .string)
-        return value_mod.RuntimeError.TypeMismatch;
-    const text = args[0].string;
-    const pattern = args[1].string;
+    const text, const pattern = try strings(2, args);
+    var regexp = compileRe2(allocator, pattern) catch |err| return evalError(err);
+    defer regexp.deinit();
+    const group = try onlyGroup(&regexp);
 
-    const found = findFirst(allocator, text, pattern) catch |err| return evalError(err);
-    const m = found orelse return value_mod.RuntimeError.NoMatchingOverload;
-
-    return .{ .string = try allocator.dupe(u8, text[m.start..m.end]) };
+    var scratch = re2.Scratch.init(allocator);
+    defer scratch.deinit();
+    const match = try regexp.findSubmatchIndexScratch(&scratch, text) orelse return value_mod.optionalNone();
+    const start = match[2 * group];
+    const end = match[2 * group + 1];
+    if (group != 0 and start == end) return value_mod.optionalNone();
+    return value_mod.optionalSomeOwned(allocator, try value_mod.string(allocator, text[@intCast(start)..@intCast(end)]));
 }
 
 fn evalReplace(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
-    if (args.len != 3 or args[0] != .string or args[1] != .string or args[2] != .string)
-        return value_mod.RuntimeError.TypeMismatch;
-    return replaceImpl(allocator, args[0].string, args[1].string, args[2].string, 1);
+    const text, const pattern, const replacement = try strings(3, args);
+    return replace(allocator, text, pattern, replacement, -1);
 }
 
-fn evalReplaceN(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
-    if (args.len != 4 or args[0] != .string or args[1] != .string or args[2] != .string or args[3] != .int)
-        return value_mod.RuntimeError.TypeMismatch;
-    const count_raw = args[3].int;
-    if (count_raw < 0) return value_mod.RuntimeError.InvalidIndex;
-    const count: usize = @intCast(count_raw);
-    return replaceImpl(allocator, args[0].string, args[1].string, args[2].string, count);
+fn evalReplaceCount(allocator: std.mem.Allocator, args: []const value_mod.Value) cel_env.EvalError!value_mod.Value {
+    if (args.len != 4 or args[3] != .int) return value_mod.RuntimeError.TypeMismatch;
+    const text, const pattern, const replacement = try strings(3, args[0..3]);
+    return replace(allocator, text, pattern, replacement, args[3].int);
 }
 
-fn replaceImpl(
+/// Replaces at most `count` matches, all for a negative count. As in cel-go, a
+/// count of 0 does not compile the pattern, and `replacement` is read only for
+/// a match.
+fn replace(
     allocator: std.mem.Allocator,
     text: []const u8,
     pattern: []const u8,
     replacement: []const u8,
-    max_count: usize,
+    count: i64,
 ) cel_env.EvalError!value_mod.Value {
-    const all = findAll(allocator, text, pattern) catch |err| return evalError(err);
-    defer allocator.free(all);
+    if (count == 0) return value_mod.string(allocator, text);
+    var regexp = compileRe2(allocator, pattern) catch |err| return evalError(err);
+    defer regexp.deinit();
+    var scratch = re2.Scratch.init(allocator);
+    defer scratch.deinit();
+    var found = try regexp.matchesScratch(&scratch, text, count);
+    defer found.deinit();
 
-    const limit = @min(all.len, max_count);
-
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
-
-    var prev_end: usize = 0;
-    for (all[0..limit]) |m| {
-        try buf.appendSlice(allocator, text[prev_end..m.start]);
-        try buf.appendSlice(allocator, replacement);
-        prev_end = m.end;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var copied: usize = 0;
+    while (try found.next()) |match| {
+        try out.appendSlice(allocator, text[copied..@intCast(match[0])]);
+        // A match costs a step, and reads the replacement again, also where it
+        // writes nothing. A literal pattern is found without the engine, which
+        // charges nothing then.
+        if (limits.Meter.of(allocator)) |meter| try meter.spend(limits.step + replacement.len);
+        try appendReplacement(allocator, &out, replacement, text, match);
+        copied = @intCast(match[1]);
     }
-    try buf.appendSlice(allocator, text[prev_end..]);
+    try out.appendSlice(allocator, text[copied..]);
+    return .{ .string = try out.toOwnedSlice(allocator) };
+}
 
-    return .{ .string = try buf.toOwnedSlice(allocator) };
+/// Appends `replacement`, with `\0` to `\9` for a group of `match` and `\\`
+/// for a backslash. Another backslash, or a group that the pattern does not
+/// have, is an error.
+fn appendReplacement(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    replacement: []const u8,
+    text: []const u8,
+    match: []const i64,
+) cel_env.EvalError!void {
+    var rest = replacement;
+    while (std.mem.indexOfScalar(u8, rest, '\\')) |at| {
+        try out.appendSlice(allocator, rest[0..at]);
+        if (at + 1 == rest.len) return value_mod.RuntimeError.TypeMismatch;
+        switch (rest[at + 1]) {
+            '\\' => try out.append(allocator, '\\'),
+            '0'...'9' => |digit| {
+                const group: usize = digit - '0';
+                if (2 * group >= match.len) return value_mod.RuntimeError.TypeMismatch;
+                const start = match[2 * group];
+                if (start >= 0) try out.appendSlice(allocator, text[@intCast(start)..@intCast(match[2 * group + 1])]);
+            },
+            else => return value_mod.RuntimeError.TypeMismatch,
+        }
+        rest = rest[at + 2 ..];
+    }
+    try out.appendSlice(allocator, rest);
 }
 
 test "regex matcher covers upstream string suite patterns" {
@@ -381,153 +471,10 @@ test "matches via CEL eval integration" {
     }
 }
 
-test "regex.extract returns first match" {
-    const compile_mod = @import("../compiler/compile.zig");
-    const eval_impl = @import("../eval/eval.zig");
-    const env_mod = @import("../env/env.zig");
-    const Activation = @import("../eval/activation.zig").Activation;
-
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(regex_library);
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: []const u8 }{
-        .{ .expr = "regex.extract('hello world', 'w..ld')", .expected = "world" },
-        .{ .expr = "regex.extract('foobar', 'o+b')", .expected = "oob" },
-        .{ .expr = "regex.extract('abcabc', 'abc')", .expected = "abc" },
-    };
-    for (cases) |case| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqualStrings(case.expected, result.string);
-    }
-}
-
-test "regex.extractAll returns all matches" {
-    const compile_mod = @import("../compiler/compile.zig");
-    const eval_impl = @import("../eval/eval.zig");
-    const env_mod = @import("../env/env.zig");
-    const Activation = @import("../eval/activation.zig").Activation;
-
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(regex_library);
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: []const []const u8 }{
-        .{ .expr = "regex.extractAll('abcabc', 'abc')", .expected = &.{ "abc", "abc" } },
-        .{ .expr = "regex.extractAll('no match here', 'xyz')", .expected = &.{} },
-        .{ .expr = "regex.extractAll('aaa', 'a')", .expected = &.{ "a", "a", "a" } },
-    };
-    for (cases) |case| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.expected.len, result.list.items.len);
-        for (case.expected, 0..) |exp, i| {
-            try std.testing.expectEqualStrings(exp, result.list.items[i].string);
-        }
-    }
-}
-
-test "regex.replace replaces first match" {
-    const compile_mod = @import("../compiler/compile.zig");
-    const eval_impl = @import("../eval/eval.zig");
-    const env_mod = @import("../env/env.zig");
-    const Activation = @import("../eval/activation.zig").Activation;
-
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(regex_library);
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: []const u8 }{
-        .{ .expr = "regex.replace('hello world', 'world', 'zig')", .expected = "hello zig" },
-        .{ .expr = "regex.replace('aaa', 'a', 'b')", .expected = "baa" },
-        .{ .expr = "regex.replace('foobar', 'xyz', 'nope')", .expected = "foobar" },
-        .{ .expr = "regex.replace('abc', 'b', '')", .expected = "ac" },
-    };
-    for (cases) |case| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqualStrings(case.expected, result.string);
-    }
-}
-
-test "regex.replaceN replaces up to N matches" {
-    const compile_mod = @import("../compiler/compile.zig");
-    const eval_impl = @import("../eval/eval.zig");
-    const env_mod = @import("../env/env.zig");
-    const Activation = @import("../eval/activation.zig").Activation;
-
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(regex_library);
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_]struct { expr: []const u8, expected: []const u8 }{
-        .{ .expr = "regex.replaceN('aaa', 'a', 'b', 2)", .expected = "bba" },
-        .{ .expr = "regex.replaceN('aaa', 'a', 'b', 0)", .expected = "aaa" },
-        .{ .expr = "regex.replaceN('aaa', 'a', 'b', 10)", .expected = "bbb" },
-        .{ .expr = "regex.replaceN('abab', 'ab', 'x', 1)", .expected = "xab" },
-    };
-    for (cases) |case| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, case.expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expectEqualStrings(case.expected, result.string);
-    }
-}
-
-test "find and findAll receiver helpers work" {
-    const compile_mod = @import("../compiler/compile.zig");
-    const eval_impl = @import("../eval/eval.zig");
-    const env_mod = @import("../env/env.zig");
-    const Activation = @import("../eval/activation.zig").Activation;
-
-    var environment = try env_mod.Env.initDefault(std.testing.allocator);
-    defer environment.deinit();
-    try environment.addLibrary(regex_library);
-    var activation = Activation.init(std.testing.allocator);
-    defer activation.deinit();
-
-    const cases = [_][]const u8{
-        "'abc ooob'.find('o+b') == 'ooob'",
-        "'foo bar foo'.findAll('foo', 1) == ['foo']",
-        "'abc'.find('z+') == ''",
-        "'foo bar foo'.findAll('foo') == ['foo', 'foo']",
-    };
-    for (cases) |expr| {
-        var program = try compile_mod.compile(std.testing.allocator, &environment, expr);
-        defer program.deinit();
-        var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-        defer result.deinit(std.testing.allocator);
-        try std.testing.expect(result.bool);
-    }
-}
-
-test "find helpers reject invalid patterns" {
-    var text = try value_mod.string(std.testing.allocator, "abc");
-    defer text.deinit(std.testing.allocator);
-    var bad_pattern = try value_mod.string(std.testing.allocator, "(");
-    defer bad_pattern.deinit(std.testing.allocator);
-
-    try std.testing.expectError(value_mod.RuntimeError.TypeMismatch, evalFind(std.testing.allocator, &.{ text, bad_pattern }));
-}
-
 test {
     _ = @import("regex_table_test.zig");
+    _ = @import("re2/root.zig");
+    _ = @import("re2_test.zig");
 }
 
 fn repeated(comptime unit: []const u8, comptime count: usize) *const [unit.len * count]u8 {
@@ -537,16 +484,15 @@ fn repeated(comptime unit: []const u8, comptime count: usize) *const [unit.len *
 
 test "nested repeats of nullable groups finish on long text" {
     const text = repeated("a", 10_000);
-    // The meter counts the steps of the searches. The five take under 16 steps
+    // The meter counts the steps of the searches. The four take under 16 steps
     // for each character of the text, and a search that tries the ways to
     // repeat one by one runs out of the budget.
-    var meter = limits.Meter.init(std.testing.allocator, 5 * text.len, null).?;
+    var meter = limits.Meter.init(std.testing.allocator, .{ .budget = 4 * text.len }).?;
     const gpa = meter.allocator();
     try std.testing.expect(try matches(gpa, text, "(a*)*"));
     try std.testing.expect(!try matches(gpa, text, "(a|a)*b"));
     try std.testing.expect(try matches(gpa, text, "(a+)+$"));
     try std.testing.expect(!try matches(gpa, text ++ "!", "(a+)+$"));
-    try std.testing.expectEqual(Match{ .start = 0, .end = text.len }, (try findFirst(gpa, text, "(a*)*")).?);
     // The searches charge the meter that bounds them.
     try std.testing.expect(meter.spent > text.len * limits.step);
 }
@@ -645,17 +591,6 @@ test "a repeat count may have leading zeros" {
     try std.testing.expect(try matches(std.testing.allocator, "aa", "^a{02}$"));
 }
 
-test "findAll keeps an empty match that follows a match" {
-    const all = try findAll(std.testing.allocator, "baaaé", "a*");
-    defer std.testing.allocator.free(all);
-    try std.testing.expectEqualSlices(Match, &.{
-        .{ .start = 0, .end = 0 },
-        .{ .start = 1, .end = 4 },
-        .{ .start = 4, .end = 4 },
-        .{ .start = 6, .end = 6 },
-    }, all);
-}
-
 test "matches on invalid UTF-8 text is a type mismatch, optimized or not" {
     const cel = @import("../cel.zig");
     const gpa = std.testing.allocator;
@@ -680,10 +615,127 @@ test "matches on invalid UTF-8 text is a type mismatch, optimized or not" {
     }
 }
 
-fn searchAndFree(allocator: std.mem.Allocator, text: []const u8, pattern: []const u8) !void {
-    _ = try matches(allocator, text, pattern);
-    const all = try findAll(allocator, text, pattern);
-    allocator.free(all);
+/// Evaluates `source` in an environment with the regex library.
+fn evaluateRegex(source: []const u8) !value_mod.Value {
+    const cel = @import("../cel.zig");
+    const gpa = std.testing.allocator;
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    try environment.addLibrary(regex_library);
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    var program = try cel.compile(gpa, &environment, source);
+    defer program.deinit();
+    return cel.evaluate(gpa, &program, &activation, .{});
+}
+
+test "regex functions answer as the cel-go examples and tests do" {
+    for ([_][]const u8{
+        "regex.replace('hello world hello', 'hello', 'hi') == 'hi world hi'",
+        "regex.replace('banana', 'a', 'x', 0) == 'banana'",
+        "regex.replace('banana', 'a', 'x', 1) == 'bxnana'",
+        "regex.replace('banana', 'a', 'x', 2) == 'bxnxna'",
+        "regex.replace('banana', 'a', 'x', 100) == 'bxnxnx'",
+        "regex.replace('banana', 'a', 'x', -12) == 'bxnxnx'",
+        "regex.replaceN('banana', 'a', 'x', 2) == 'bxnxna'",
+        "regex.replaceN('banana', 'a', 'x', -1) == 'bxnxnx'",
+        // A count of 0 returns the text before the pattern is compiled.
+        "regex.replace('a', '(', 'x', 0) == 'a'",
+        // The replacement is read only for a match.
+        "regex.replace('a', 'z', '\\\\') == 'a'",
+        "regex.replace('foo bar', '(fo)o (ba)r', r'\\2 \\1') == 'ba fo'",
+        "regex.replace('abc', '^', 'start_') == 'start_abc'",
+        "regex.replace('abc', '$', '_end') == 'abc_end'",
+        "regex.replace('a-b', r'\\b', '|') == '|a|-|b|'",
+        "regex.replace('foo bar', 'foo', r'\\\\') == '\\\\ bar'",
+        "regex.replace('banana', 'ana', 'x') == 'bxna'",
+        "regex.replace('abc', 'b(.)', r'x\\1') == 'axc'",
+        "regex.replace('ac', 'a(b)?c', r'[\\1]') == '[]'",
+        "regex.replace('foo bar baz', r'\\w+', r'(\\0)') == '(foo) (bar) (baz)'",
+        "regex.replace('', 'a', 'b') == ''",
+        "regex.replace('a1', r'(?P<n>\\d)', '${n}') == 'a${n}'",
+        "regex.replace('hello ☃', '☃', '❄') == 'hello ❄'",
+        "regex.replace('cat-dog cat-dog', '(cat)-(dog)', r'\\2-\\1', 1) == 'dog-cat cat-dog'",
+        "regex.replace('abc def', r'(abc)', r'\\\\1') == r'\\1 def'",
+        "regex.extract('hello world', 'hello(.*)') == optional.of(' world')",
+        "regex.extract('item-A, item-B', r'item-(\\w+)') == optional.of('A')",
+        "regex.extract('The color is red', r'The color is \\w+') == optional.of('The color is red')",
+        "regex.extract('brand', 'brand') == optional.of('brand')",
+        "regex.extract('hello world', 'goodbye (.*)') == optional.none()",
+        "regex.extract('HELLO', 'hello') == optional.none()",
+        "regex.extract('', r'\\w+') == optional.none()",
+        // An empty group is none, an empty whole match is not.
+        "regex.extract('ab', 'a(x*)b') == optional.none()",
+        "regex.extract('ab', 'x*') == optional.of('')",
+        "regex.extract('4122345432', '22').or(optional.of('777')) == optional.of('22')",
+        "regex.extract('4122345432', '22').orValue('777') == '22'",
+        "regex.extractAll('id:123, id:456', r'id:\\d+') == ['id:123', 'id:456']",
+        "regex.extractAll('id:123, id:456', 'assa') == []",
+        "regex.extractAll('Files: f_1.txt, f_2.csv', r'f_(\\d+)') == ['1', '2']",
+        "regex.extractAll('testuser@', '(?P<username>.*)@') == ['testuser']",
+        "regex.extractAll('banananana', '(ana)') == ['ana', 'ana']",
+        "regex.extractAll('val=a, val=, val=c', 'val=([^,]*)') == ['a', 'c']",
+        "regex.extractAll('key=, key=', 'key=([^,]*)') == []",
+        "regex.extractAll('a b c', r'(\\S*)\\s*') == ['a', 'b', 'c']",
+        "'abc ooob'.find('o+b') == 'ooob'",
+        "'abc'.find('z+') == ''",
+        // Leftmost-first, and lazy quantifiers.
+        "'ab'.find('a|ab') == 'a'",
+        "'aaa'.find('a+?') == 'a'",
+        "'foo bar foo'.findAll('foo') == ['foo', 'foo']",
+        "'foo bar foo'.findAll('foo', 1) == ['foo']",
+        "'foo'.findAll('o', 0) == []",
+        "'foo'.findAll('o', -1) == ['o', 'o']",
+        // An empty match directly after a match is left out.
+        "'baaac'.findAll('a*') == ['', 'aaa', '']",
+    }) |source| {
+        errdefer std.debug.print("expression {s}\n", .{source});
+        var result = try evaluateRegex(source);
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expect(result.bool);
+    }
+}
+
+test "regex functions reject what cel-go rejects" {
+    for ([_][]const u8{
+        "regex.extract('foo bar', '(')",
+        "regex.extractAll('foo bar', '[a-z')",
+        "regex.replace('foo', '(', 'x')",
+        "'foo'.find('(')",
+        "'foo'.findAll('(', 0)",
+        "regex.replace('id=123', r'id=(\\d+)', r'value: \\values')",
+        "regex.replace('test', '(.)', r'\\2')",
+        "regex.replace('id=123', r'id=(\\d+)', 'value: \\\\')",
+        "regex.extract('phone: 415-5551212', r'phone: ((\\d{3})-)?')",
+        "regex.extractAll('testuser@testdomain', '(.*)@([^.]*)')",
+    }) |source| {
+        errdefer std.debug.print("expression {s}\n", .{source});
+        try std.testing.expectError(value_mod.RuntimeError.TypeMismatch, evaluateRegex(source));
+    }
+}
+
+test "regex.replace charges the replacement that it reads for each match" {
+    // 1,000 matches, each of which reads 2,000 bytes and writes nothing.
+    const source = "regex.replace('" ++ repeated("a", 1000) ++ "', '(x*)a', r'" ++ repeated("\\1", 1000) ++ "')";
+    const cel = @import("../cel.zig");
+    const gpa = std.testing.allocator;
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    try environment.addLibrary(regex_library);
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    var program = try cel.compile(gpa, &environment, source);
+    defer program.deinit();
+    try std.testing.expectError(error.CostBudgetExceeded, cel.evaluate(gpa, &program, &activation, .{ .budget = 1000 }));
+}
+
+test "regex.replace charges a step for each match of a literal pattern" {
+    var meter = limits.Meter.init(std.testing.allocator, .{ .budget = 1 << 20 }).?;
+    const gpa = meter.allocator();
+    var result = try replace(gpa, repeated("a", 1000), "a", "", -1);
+    defer result.deinit(gpa);
+    try std.testing.expectEqual(0, result.string.len);
+    try std.testing.expect(meter.spent >= 1000 * limits.step);
 }
 
 fn prepareAndEval(allocator: std.mem.Allocator, pattern: []const u8) !void {
@@ -692,21 +744,13 @@ fn prepareAndEval(allocator: std.mem.Allocator, pattern: []const u8) !void {
     _ = try evalMatchesPrepared(allocator, prepared, &.{.{ .string = @constCast("abab") }});
 }
 
-fn libraryCallsAndFree(allocator: std.mem.Allocator) !void {
-    for ([_]*const fn (std.mem.Allocator, []const value_mod.Value) cel_env.EvalError!value_mod.Value{
-        evalFind,
-        evalFindAllMatches,
-        evalExtract,
-    }) |function| {
-        try alloc_check.callAndFree(allocator, function, &.{ .{ .string = @constCast("abab") }, .{ .string = @constCast("ab") } });
-    }
-    try alloc_check.callAndFree(allocator, evalReplace, &.{ .{ .string = @constCast("abab") }, .{ .string = @constCast("ab") }, .{ .string = @constCast("c") } });
+fn matchAndFree(allocator: std.mem.Allocator, text: []const u8, pattern: []const u8) !void {
+    _ = try matches(allocator, text, pattern);
 }
 
-test "regex functions report each allocation failure as OutOfMemory" {
+test "the small engine reports each allocation failure as OutOfMemory" {
     const gpa = std.testing.allocator;
     const pattern = "(?i)[^x]\\W*(a|b){2,}";
-    try std.testing.checkAllAllocationFailures(gpa, searchAndFree, .{ "abab ab!ab", pattern });
+    try std.testing.checkAllAllocationFailures(gpa, matchAndFree, .{ "abab ab!ab", pattern });
     try std.testing.checkAllAllocationFailures(gpa, prepareAndEval, .{pattern});
-    try std.testing.checkAllAllocationFailures(gpa, libraryCallsAndFree, .{});
 }

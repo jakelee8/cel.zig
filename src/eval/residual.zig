@@ -39,7 +39,7 @@ pub fn residualize(
         .tree = &program.ast,
         .override = overrideNode,
         .override_ctx = @ptrCast(&ctx),
-        .absolute_names = program.env.container != null and program.env.container.?.len != 0,
+        .absolute_names = program.env.qualifiesNames(),
     };
     errdefer writer.buffer.deinit(allocator);
     try writer.writeNode(program.ast.root.?, 0, .none);
@@ -148,6 +148,9 @@ fn overrideNode(
     pos: unparse_mod.Position,
 ) std.mem.Allocator.Error!bool {
     const ctx: *ResidualCtx = @ptrCast(@alignCast(ctx_ptr));
+
+    // Written as it stands, and what is inside it as ever.
+    if (ctx.program.type_arguments.contains(index)) return false;
 
     const node = writer.tree.node(index);
 

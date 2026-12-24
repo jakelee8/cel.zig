@@ -64,6 +64,8 @@ pub fn parseDuration(text: []const u8) Error!Duration {
         index += 1;
     }
     if (index >= text.len) return Error.InvalidDuration;
+    // Zero needs no unit, also with a sign.
+    if (std.mem.eql(u8, text[index..], "0")) return .{ .seconds = 0, .nanos = 0 };
 
     var total_nanos: i128 = 0;
     var saw_component = false;
@@ -77,9 +79,9 @@ pub fn parseDuration(text: []const u8) Error!Duration {
             fraction_start = index + 1;
             index += 1;
             while (index < text.len and std.ascii.isDigit(text[index])) : (index += 1) {}
-            if (fraction_start.? == index) return Error.InvalidDuration;
         }
-        if (!saw_digits and fraction_start == null) return Error.InvalidDuration;
+        // Digits before the point or after it.
+        if (!saw_digits and (fraction_start == null or fraction_start.? == index)) return Error.InvalidDuration;
 
         const unit = parseDurationUnit(text[index..]) orelse return Error.InvalidDuration;
         index += unit.text.len;
@@ -330,6 +332,9 @@ fn parseDurationUnit(text: []const u8) ?DurationUnit {
     const units = [_]DurationUnit{
         .{ .text = "ms", .nanos = nanos_per_millisecond },
         .{ .text = "us", .nanos = 1_000 },
+        // The micro sign and the Greek letter mu.
+        .{ .text = "\u{b5}s", .nanos = 1_000 },
+        .{ .text = "\u{3bc}s", .nanos = 1_000 },
         .{ .text = "ns", .nanos = 1 },
         .{ .text = "h", .nanos = nanos_per_hour },
         .{ .text = "m", .nanos = nanos_per_minute },
@@ -798,6 +803,13 @@ test "duration parsing table-driven" {
         .{ .text = "1ns", .seconds = 0, .nanos = 1 },
         .{ .text = "1h1m1s", .seconds = 3661, .nanos = 0 },
         .{ .text = "0.001s", .seconds = 0, .nanos = 1_000_000 },
+        // As Go's `time.ParseDuration`.
+        .{ .text = "1\u{b5}s", .seconds = 0, .nanos = 1_000 },
+        .{ .text = "2\u{3bc}s", .seconds = 0, .nanos = 2_000 },
+        .{ .text = "5.s", .seconds = 5, .nanos = 0 },
+        .{ .text = ".5s", .seconds = 0, .nanos = 500_000_000 },
+        .{ .text = "-0", .seconds = 0, .nanos = 0 },
+        .{ .text = "+0", .seconds = 0, .nanos = 0 },
     };
     for (cases) |case| {
         const d = try parseDuration(case.text);
@@ -813,7 +825,9 @@ test "duration parsing rejects invalid inputs" {
         "s",
         "1",
         "1x",
-        "1.s",
+        ".s",
+        "1.",
+        "00",
         "--1s",
         "320000000000s", // exceeds max
     };

@@ -8,23 +8,56 @@ pub const QualifiedName = struct {
     text: []u8,
 };
 
-pub fn lookupQualifiedExpr(comptime ErrorType: type, self: anytype, index: ast.Index) ErrorType!?types.TypeRef {
+/// What a name stands for.
+pub const Named = struct {
+    type: types.TypeRef,
+    /// What the value of a type name or of a message name denotes. A variable
+    /// or constant of type `type` says nothing of its value.
+    denotes: ?types.Denoted = null,
+};
+
+pub fn lookupQualifiedExpr(comptime ErrorType: type, self: anytype, index: ast.Index) ErrorType!?Named {
     const qualified = try joinQualifiedExpr(ErrorType, self, index);
     defer if (qualified) |name| self.allocator.free(name.text);
     const name = qualified orelse return null;
-    if (try self.env.lookupVarScoped(self.allocator, name.text, name.absolute)) |resolved| {
-        return resolved;
+    return lookupName(ErrorType, self, name.text, name.absolute);
+}
+
+/// A name that no macro binds: a variable, a constant, a type or a message.
+pub fn lookupName(comptime ErrorType: type, self: anytype, name: []const u8, absolute: bool) ErrorType!?Named {
+    const provider = self.env.types;
+    if (try self.env.findVarScoped(self.allocator, name, absolute)) |found| {
+        return .{ .type = try provider.import(found.types, found.decl) };
     }
-    if (try self.env.lookupConstScoped(self.allocator, name.text, name.absolute)) |constant| {
-        return constant.ty;
+    if (try self.env.findConstScoped(self.allocator, name, absolute)) |found| {
+        return .{ .type = try provider.import(found.types, found.decl.ty) };
     }
-    if (types.isBuiltinTypeDenotation(name.text)) {
-        return self.env.types.builtins.type_type;
-    }
-    if (try self.env.lookupMessageScoped(self.allocator, name.text, name.absolute)) |_| {
-        return self.env.types.builtins.type_type;
-    }
-    return null;
+    const builtin_name = if (self.env.standsForItself(name, absolute)) std.meta.stringToEnum(types.BuiltinTypeName, name) else null;
+    const denoted = if (builtin_name) |builtin_type|
+        try builtinType(provider, builtin_type)
+    else if (try self.env.findMessageScoped(self.allocator, name, absolute)) |found|
+        try provider.messageOf(found.decl.name)
+    else
+        return null;
+    return .{ .type = provider.builtins.type_type, .denotes = .{ .type = denoted } };
+}
+
+/// The type that a built-in type name stands for.
+fn builtinType(provider: *types.TypeProvider, name: types.BuiltinTypeName) std.mem.Allocator.Error!types.TypeRef {
+    const builtins = &provider.builtins;
+    const dyn = builtins.dyn_type;
+    return switch (name) {
+        .bool => builtins.bool_type,
+        .bytes => builtins.bytes_type,
+        .double => builtins.double_type,
+        .int => builtins.int_type,
+        .uint => builtins.uint_type,
+        .string => builtins.string_type,
+        .null_type => builtins.null_type,
+        .type => builtins.type_type,
+        .list => provider.listOf(dyn),
+        .map => provider.mapOf(dyn, dyn),
+    };
 }
 
 pub fn joinQualifiedExpr(comptime ErrorType: type, self: anytype, index: ast.Index) ErrorType!?QualifiedName {
@@ -104,28 +137,6 @@ pub fn qualifiedExprShadowedByLocal(self: anytype, index: ast.Index) bool {
     };
 }
 
-pub fn buildScopedName(
-    allocator: std.mem.Allocator,
-    dynamic: *std.ArrayListUnmanaged(u8),
-    fixed: []u8,
-    prefix: []const u8,
-    name: []const u8,
-) std.mem.Allocator.Error![]const u8 {
-    const needed = prefix.len + 1 + name.len;
-    if (needed <= fixed.len) {
-        @memcpy(fixed[0..prefix.len], prefix);
-        fixed[prefix.len] = '.';
-        @memcpy(fixed[prefix.len + 1 .. needed], name);
-        return fixed[0..needed];
-    }
-
-    try dynamic.resize(allocator, needed);
-    @memcpy(dynamic.items[0..prefix.len], prefix);
-    dynamic.items[prefix.len] = '.';
-    @memcpy(dynamic.items[prefix.len + 1 .. needed], name);
-    return dynamic.items[0..needed];
-}
-
 pub fn joinedNameRefLen(tree: *const ast.Ast, name_ref: ast.NameRef) usize {
     var total: usize = 0;
     for (0..name_ref.segments.len) |i| {
@@ -154,33 +165,6 @@ pub fn writeJoinedNameRef(tree: *const ast.Ast, name_ref: ast.NameRef, out: []u8
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-
-test "buildScopedName fits in fixed buffer" {
-    var dynamic: std.ArrayListUnmanaged(u8) = .empty;
-    defer dynamic.deinit(std.testing.allocator);
-    var fixed: [256]u8 = undefined;
-    const result = try buildScopedName(std.testing.allocator, &dynamic, fixed[0..], "com.example", "Foo");
-    try std.testing.expectEqualStrings("com.example.Foo", result);
-    // Should have used fixed buffer, so dynamic should still be empty
-    try std.testing.expectEqual(@as(usize, 0), dynamic.items.len);
-}
-
-test "buildScopedName spills to dynamic when fixed is too small" {
-    var dynamic: std.ArrayListUnmanaged(u8) = .empty;
-    defer dynamic.deinit(std.testing.allocator);
-    var fixed: [4]u8 = undefined;
-    const result = try buildScopedName(std.testing.allocator, &dynamic, fixed[0..], "com.example", "Foo");
-    try std.testing.expectEqualStrings("com.example.Foo", result);
-    try std.testing.expect(dynamic.items.len > 0);
-}
-
-test "buildScopedName concatenates prefix dot name" {
-    var dynamic: std.ArrayListUnmanaged(u8) = .empty;
-    defer dynamic.deinit(std.testing.allocator);
-    var fixed: [256]u8 = undefined;
-    const result = try buildScopedName(std.testing.allocator, &dynamic, fixed[0..], "a.b", "c");
-    try std.testing.expectEqualStrings("a.b.c", result);
-}
 
 test "joinedNameRefLen single segment" {
     var tree = ast.Ast.init(std.testing.allocator);

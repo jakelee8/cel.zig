@@ -8,6 +8,7 @@ const program = @import("program.zig");
 const types = @import("../env/types.zig");
 
 pub const Error = checker.Error;
+pub const CompileIssues = checker.CompileIssues;
 pub const Program = program.Program;
 pub const PrepareError = prepare.PrepareError;
 
@@ -17,6 +18,14 @@ pub fn compile(
     source: []const u8,
 ) Error!Program {
     return checker.compile(allocator, environment, source);
+}
+
+pub fn compileWithIssues(
+    allocator: std.mem.Allocator,
+    environment: *env.Env,
+    source: []const u8,
+) Error!CompileIssues {
+    return checker.compileWithIssues(allocator, environment, source);
 }
 
 pub fn compileUnchecked(

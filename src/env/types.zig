@@ -183,6 +183,24 @@ pub const Type = union(enum) {
     }
 };
 
+/// What a type value is known to denote: `type` when `depth` is 1. With a
+/// depth of 2 the value is `type(type)`, a type of a type.
+pub const Denoted = struct {
+    type: TypeRef,
+    depth: u32 = 1,
+};
+
+/// A declaration with the table that holds it. The numbers of its types have a
+/// meaning only there, and in a provider that extends that table, up to the
+/// point of `extend`: read them with `types.spec`, or take them into another
+/// provider with `TypeProvider.import`.
+pub fn Declared(comptime Decl: type) type {
+    return struct {
+        types: *const TypeProvider,
+        decl: Decl,
+    };
+}
+
 pub const TypeProvider = struct {
     allocator: std.mem.Allocator,
     parent: ?*const TypeProvider = null,
@@ -258,9 +276,50 @@ pub const TypeProvider = struct {
         return self.items.items[idx];
     }
 
-    /// Whether `ref` is a type of the provider that this one extends.
+    /// Whether `ref` is a type of a declaration: one of the provider that this
+    /// one extends, or an imported one.
     pub fn isDeclared(self: *const TypeProvider, ref: TypeRef) bool {
-        return self.parent != null and @backingInt(ref) < self.parent_len;
+        if (self.parent == null) return false;
+        const idx = @backingInt(ref);
+        return idx < self.parent_len or self.extents.items[idx - self.parent_len].declared;
+    }
+
+    /// Below this number a type of `owner`, this provider or one that it
+    /// extends, has the same number here.
+    fn sharedWith(self: *const TypeProvider, owner: *const TypeProvider) u32 {
+        var shared: u32 = std.math.maxInt(u32);
+        var current = self;
+        while (current != owner) {
+            shared = @min(shared, current.parent_len);
+            current = current.parent.?;
+        }
+        return shared;
+    }
+
+    /// Whether `ref` of this provider is the type `owned` of `owner`, this
+    /// provider or one that it extends. It adds nothing.
+    pub fn sameType(self: *const TypeProvider, ref: TypeRef, owner: *const TypeProvider, owned: TypeRef) bool {
+        return self.sameFrom(self.sharedWith(owner), ref, owner, owned);
+    }
+
+    fn sameFrom(self: *const TypeProvider, shared: u32, ref: TypeRef, owner: *const TypeProvider, owned: TypeRef) bool {
+        // Each type has one number below `shared`.
+        if (@backingInt(ref) < shared and @backingInt(owned) < shared) return ref == owned;
+        const a = self.spec(ref);
+        const b = owner.spec(owned);
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .dyn, .null_type, .bool, .int, .uint, .double, .string, .bytes, .type_type => true,
+            .list => |child| self.sameFrom(shared, child, owner, b.list),
+            .wrapper => |inner| self.sameFrom(shared, inner, owner, b.wrapper),
+            .map => |m| self.sameFrom(shared, m.key, owner, b.map.key) and self.sameFrom(shared, m.value, owner, b.map.value),
+            .abstract => |abstract_ty| std.mem.eql(u8, abstract_ty.name, b.abstract.name) and
+                abstract_ty.params.len == b.abstract.params.len and
+                for (abstract_ty.params, b.abstract.params) |param, other| {
+                    if (!self.sameFrom(shared, param, owner, other)) break false;
+                } else true,
+            inline .enum_type, .message, .host_scalar, .type_param => |text, tag| std.mem.eql(u8, text, @field(b, @tagName(tag))),
+        };
     }
 
     pub fn dynType(self: *const TypeProvider) TypeRef {
@@ -397,6 +456,12 @@ pub const TypeProvider = struct {
     /// this provider nor a parent holds it. The slices of `candidate` are
     /// borrowed for the call.
     fn intern(self: *TypeProvider, candidate: TypeSpec) !TypeRef {
+        return self.internAs(candidate, false);
+    }
+
+    /// `intern`. A `declared` type is one of a declaration, to which the limit
+    /// on derived types does not apply.
+    fn internAs(self: *TypeProvider, candidate: TypeSpec, declared: bool) !TypeRef {
         const key = TypeKey.of(candidate);
         const missing = switch (self.index.find(TypeKeys{ .provider = self }, key)) {
             .item => |existing| return @fromBackingInt(@intCast(existing)),
@@ -407,10 +472,11 @@ pub const TypeProvider = struct {
             if (parent.findBelow(key, self.parent_len)) |existing| return existing;
         }
 
-        const extent = self.extentOfNew(candidate);
-        if (self.bounded and (extent.depth > max_derived_type_depth or extent.size > max_derived_type_size)) {
+        var extent = self.extentOfNew(candidate);
+        if (self.bounded and !declared and (extent.depth > max_derived_type_depth or extent.size > max_derived_type_size)) {
             return self.builtins.dyn_type;
         }
+        extent.declared = declared;
 
         errdefer self.alloc_failed = true;
         const owned = try dupeSpec(self.allocator, candidate);
@@ -463,19 +529,36 @@ pub const TypeProvider = struct {
     /// provider that `extend` made from this one.
     pub fn adopt(self: *TypeProvider, overlay: *const TypeProvider, ref: TypeRef) !TypeRef {
         std.debug.assert(overlay.parent == self);
-        if (@backingInt(ref) < overlay.parent_len) return ref;
-        return switch (overlay.spec(ref)) {
-            .list => |child| self.listOf(try self.adopt(overlay, child)),
-            .map => |m| self.mapOf(try self.adopt(overlay, m.key), try self.adopt(overlay, m.value)),
-            .wrapper => |inner| self.wrapperOf(try self.adopt(overlay, inner)),
-            .abstract => |abstract_ty| blk: {
+        return self.copyType(overlay, overlay.parent_len, ref);
+    }
+
+    /// Returns the type of this provider that equals `ref` of `owner`, this
+    /// provider or one that it extends.
+    pub fn import(self: *TypeProvider, owner: *const TypeProvider, ref: TypeRef) error{OutOfMemory}!TypeRef {
+        errdefer self.alloc_failed = true;
+        return self.copyType(owner, self.sharedWith(owner), ref);
+    }
+
+    /// The type of this provider that equals `ref` of `source`. A number below
+    /// `shared` is the same type in both.
+    fn copyType(self: *TypeProvider, source: *const TypeProvider, shared: u32, ref: TypeRef) error{OutOfMemory}!TypeRef {
+        if (@backingInt(ref) < shared) return ref;
+        const copied: TypeSpec = switch (source.spec(ref)) {
+            .list => |child| .{ .list = try self.copyType(source, shared, child) },
+            .wrapper => |inner| .{ .wrapper = try self.copyType(source, shared, inner) },
+            .map => |m| .{ .map = .{
+                .key = try self.copyType(source, shared, m.key),
+                .value = try self.copyType(source, shared, m.value),
+            } },
+            .abstract => |abstract_ty| {
                 const params = try self.allocator.alloc(TypeRef, abstract_ty.params.len);
                 defer self.allocator.free(params);
-                for (params, abstract_ty.params) |*out, param| out.* = try self.adopt(overlay, param);
-                break :blk try self.abstractOfParams(abstract_ty.name, params);
+                for (params, abstract_ty.params) |*out, param| out.* = try self.copyType(source, shared, param);
+                return self.internAs(.{ .abstract = .{ .name = abstract_ty.name, .params = params } }, true);
             },
-            else => |leaf| self.intern(leaf),
+            else => |leaf| leaf,
         };
+        return self.internAs(copied, true);
     }
 
     fn len(self: *const TypeProvider) u32 {
@@ -502,8 +585,8 @@ pub const TypeProvider = struct {
             return self.messageOf(name);
         }
         if (self.parent) |parent| {
-            if (parent.lookupMessage(name)) |message| {
-                try self.cloneMessageDecl(message);
+            if (parent.findMessage(name)) |found| {
+                try self.cloneMessageDecl(found);
                 return self.messageOf(name);
             }
         }
@@ -596,12 +679,19 @@ pub const TypeProvider = struct {
         try self.messages.items[idx].addFieldWithDefault(field_name, number, ty, encoding, presence, default_value);
     }
 
+    /// The types of the fields are numbers of the provider that holds the
+    /// message, which is this one or one that it extends.
     pub fn lookupMessage(self: *const TypeProvider, name: []const u8) ?*const schema.MessageDecl {
-        if (self.message_index.get(name)) |idx| return &self.messages.items[idx];
-        return if (self.parent) |parent| parent.lookupMessage(name) else null;
+        return if (self.findMessage(name)) |found| found.decl else null;
     }
 
-    fn cloneMessageDecl(self: *TypeProvider, source: *const schema.MessageDecl) !void {
+    pub fn findMessage(self: *const TypeProvider, name: []const u8) ?Declared(*const schema.MessageDecl) {
+        if (self.message_index.get(name)) |idx| return .{ .types = self, .decl = &self.messages.items[idx] };
+        return if (self.parent) |parent| parent.findMessage(name) else null;
+    }
+
+    fn cloneMessageDecl(self: *TypeProvider, found: Declared(*const schema.MessageDecl)) !void {
+        const source = found.decl;
         const ty = try self.messageOf(source.name);
         var decl = try schema.MessageDecl.init(self.allocator, source.name, source.kind, ty);
         errdefer decl.deinit();
@@ -609,7 +699,7 @@ pub const TypeProvider = struct {
             try decl.addFieldWithDefault(
                 field.name,
                 field.number,
-                field.ty,
+                try self.import(found.types, field.ty),
                 field.encoding,
                 field.presence,
                 field.default_value,
@@ -646,9 +736,14 @@ pub const TypeProvider = struct {
         };
     }
 
+    /// The type of the enum is a number of the provider that holds it.
     pub fn lookupEnum(self: *const TypeProvider, name: []const u8) ?*const EnumDecl {
-        if (self.enum_index.get(name)) |idx| return &self.enums.items[idx];
-        return if (self.parent) |parent| parent.lookupEnum(name) else null;
+        return if (self.findEnum(name)) |found| found.decl else null;
+    }
+
+    pub fn findEnum(self: *const TypeProvider, name: []const u8) ?Declared(*const EnumDecl) {
+        if (self.enum_index.get(name)) |idx| return .{ .types = self, .decl = &self.enums.items[idx] };
+        return if (self.parent) |parent| parent.findEnum(name) else null;
     }
 
     fn cloneEnumDecl(self: *TypeProvider, source: *const EnumDecl) !void {
@@ -712,17 +807,11 @@ fn inferDefaultProtobufPresence(encoding: schema.FieldEncoding) schema.FieldPres
     };
 }
 
+/// The names that stand for a type without a declaration.
+pub const BuiltinTypeName = enum { bool, bytes, double, int, list, map, null_type, string, type, uint };
+
 pub fn isBuiltinTypeDenotation(name: []const u8) bool {
-    return std.mem.eql(u8, name, "bool") or
-        std.mem.eql(u8, name, "bytes") or
-        std.mem.eql(u8, name, "double") or
-        std.mem.eql(u8, name, "int") or
-        std.mem.eql(u8, name, "list") or
-        std.mem.eql(u8, name, "map") or
-        std.mem.eql(u8, name, "null_type") or
-        std.mem.eql(u8, name, "string") or
-        std.mem.eql(u8, name, "type") or
-        std.mem.eql(u8, name, "uint");
+    return std.meta.stringToEnum(BuiltinTypeName, name) != null;
 }
 
 fn dupeSpec(allocator: std.mem.Allocator, source: TypeSpec) !TypeSpec {
@@ -755,6 +844,8 @@ fn freeSpec(allocator: std.mem.Allocator, owned: TypeSpec) void {
 const Extent = struct {
     depth: u32,
     size: u32,
+    /// Whether the type came from a declaration by `import`.
+    declared: bool = false,
 
     fn add(self: *Extent, child: Extent) void {
         self.depth = @max(self.depth, child.depth +| 1);

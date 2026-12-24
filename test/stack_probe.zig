@@ -27,6 +27,9 @@ const Shape = struct {
     close: []const u8 = "",
     /// The other nodes that one level adds to the path through the tree.
     others: []const StackKind = &.{},
+    /// Whether a macro takes the expression and copies it. The parser, which
+    /// recurses over its height to copy it, is then measured too.
+    copied: bool = false,
 };
 
 const shapes = [_]Shape{
@@ -80,6 +83,10 @@ const shapes = [_]Shape{
     .{ .kind = .exists_one, .open = "[i].exists_one(k, v, ", .core = "true", .close = ")" },
     .{ .kind = .exists_one, .open = "{1: i}.exists_one(a, ", .core = "true", .close = ")" },
     .{ .kind = .filter, .core = "[i]", .close = ".filter(a, true)" },
+    // Host macros, whose nodes the parser makes.
+    .{ .kind = .filter, .core = "[i]", .close = ".same()" },
+    .{ .kind = .select, .core = "x", .close = ".a", .copied = true },
+    .{ .kind = .arithmetic, .core = "i", .close = " + i", .copied = true },
     .{ .kind = .filter, .open = "[i].filter(a, size(", .core = "[i]", .close = ") > 0)", .others = &.{ .comparison, .call } },
     .{ .kind = .map_macro, .core = "[i]", .close = ".map(a, a)" },
     .{ .kind = .map_macro, .open = "[i].map(a, ", .core = "i", .close = ")" },
@@ -152,7 +159,7 @@ pub fn main() !void {
         const own = per_level -| others;
         measured.set(shape.kind, @max(measured.get(shape.kind), own));
 
-        const levels = try acceptedLevels(shape);
+        const levels = try acceptedLevels(&environment, shape);
         const used = try measure(&environment, &activation, stack, shape, levels);
         deepest = @max(deepest, used);
         _ = printf(
@@ -203,6 +210,8 @@ fn makeEnv() !cel.Env {
         cel.withLibrary(cel.math),
         cel.withLibrary(cel.lists),
         cel.withLibrary(cel.comprehensions),
+        cel.macro(.{ .name = "same", .receiver = true, .args = 0, .expand = same }),
+        cel.macro(.{ .name = "twice", .args = 1, .expand = twice }),
     });
     const dyn = environment.types.builtins.dyn_type;
     const message = try environment.addMessage("M");
@@ -216,6 +225,16 @@ fn makeEnv() !cel.Env {
 
 fn identity(allocator: std.mem.Allocator, args: []const cel.Value) cel.env.EvalError!cel.Value {
     return args[0].clone(allocator);
+}
+
+/// `x.same()` is `x.filter(v, true)`.
+fn same(_: ?*anyopaque, _: std.mem.Allocator, _: cel.parse.macro.CallSite) std.mem.Allocator.Error!?*const cel.Template {
+    return &.{ .receiver_call = .{ .target = &.target, .name = "filter", .args = &.{ &.{ .fresh = 0 }, &.{ .boolean = true } } } };
+}
+
+/// `twice(e)` is `[e, e]`.
+fn twice(_: ?*anyopaque, _: std.mem.Allocator, _: cel.parse.macro.CallSite) std.mem.Allocator.Error!?*const cel.Template {
+    return &.{ .list = &.{ &.{ .arg = 0 }, &.{ .arg = 0 } } };
 }
 
 /// `x` is a map nested under the key `a`, and `l` a list nested at index 0, so
@@ -256,21 +275,28 @@ fn repeat(open: []const u8, core: []const u8, close: []const u8, levels: usize) 
 
 /// The largest number of levels of `shape` that the parser accepts, up to
 /// `most_levels`.
-fn acceptedLevels(shape: Shape) !usize {
-    if (try accepts(shape, most_levels)) return most_levels;
+fn acceptedLevels(environment: *const cel.Env, shape: Shape) !usize {
+    if (try accepts(environment, shape, most_levels)) return most_levels;
     var low: usize = 0;
     var high: usize = most_levels;
     while (low + 1 < high) {
         const mid = low + (high - low) / 2;
-        if (try accepts(shape, mid)) low = mid else high = mid;
+        if (try accepts(environment, shape, mid)) low = mid else high = mid;
     }
     return low;
 }
 
-fn accepts(shape: Shape, levels: usize) !bool {
+fn sourceOf(shape: Shape, levels: usize) ![]u8 {
     const source = try repeat(shape.open, shape.core, shape.close, levels);
+    if (!shape.copied) return source;
     defer gpa.free(source);
-    var tree = cel.parseExpr(gpa, source) catch |err| switch (err) {
+    return std.mem.concat(gpa, u8, &.{ "twice(", source, ")" });
+}
+
+fn accepts(environment: *const cel.Env, shape: Shape, levels: usize) !bool {
+    const source = try sourceOf(shape, levels);
+    defer gpa.free(source);
+    var tree = cel.parse.parseWithOptions(gpa, source, environment.parserOptions()) catch |err| switch (err) {
         error.ExpressionNestingExceeded => return false,
         else => return err,
     };
@@ -282,17 +308,25 @@ const Job = struct {
     environment: *cel.Env,
     activation: *cel.Activation,
     trees: [3]cel.parse.ast.Ast,
+    /// Parsed on the measured stack too.
+    parsed: ?[]const u8,
     failure: ?anyerror = null,
 };
 
-/// Returns the stack that the functions over a `levels` deep `shape` use. The
-/// parser is not among them: the nesting limit bounds its recursion.
+/// Returns the stack that the functions over a `levels` deep `shape` use. Of
+/// the parser only the copy of a macro's argument is among them: the nesting
+/// limit bounds its other recursion.
 fn measure(environment: *cel.Env, activation: *cel.Activation, stack: []align(std.heap.page_size_max) u8, shape: Shape, levels: usize) !usize {
-    const source = try repeat(shape.open, shape.core, shape.close, levels);
+    const source = try sourceOf(shape, levels);
     defer gpa.free(source);
 
-    var job: Job = .{ .environment = environment, .activation = activation, .trees = undefined };
-    for (&job.trees) |*tree| tree.* = try cel.parseExpr(gpa, source);
+    var job: Job = .{
+        .environment = environment,
+        .activation = activation,
+        .trees = undefined,
+        .parsed = if (shape.copied) source else null,
+    };
+    for (&job.trees) |*tree| tree.* = try cel.parse.parseWithOptions(gpa, source, environment.parserOptions());
 
     var attr: std.c.pthread_attr_t = undefined;
     if (std.c.pthread_attr_init(&attr) != .SUCCESS) return error.ThreadAttributes;
@@ -327,6 +361,11 @@ fn run(context: ?*anyopaque) callconv(.c) ?*anyopaque {
 fn exercise(job: *Job) !void {
     const environment = job.environment;
     const activation = job.activation;
+
+    if (job.parsed) |source| {
+        var tree = try cel.parse.parseWithOptions(gpa, source, environment.parserOptions());
+        tree.deinit();
+    }
 
     var checked = try cel.compileParsed(gpa, environment, job.trees[0]);
     defer checked.deinit();
@@ -371,4 +410,7 @@ fn useProgram(program: *const cel.Program, activation: *cel.Activation) !void {
     gpa.free(try cel.unparseProgram(gpa, program));
     var validation = try cel.validateProgram(gpa, program);
     validation.deinit();
+    const validate = cel.checker.validate;
+    var literals = try validate.validate(gpa, program, &.{ validate.homogeneousLiterals, validate.timeLiteralValidator });
+    literals.deinit();
 }

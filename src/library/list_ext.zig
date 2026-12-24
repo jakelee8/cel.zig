@@ -5,14 +5,37 @@ const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
 const limits = @import("../eval/limits.zig");
 const mergeSort = @import("../util/sort.zig").mergeSort;
+const set_ext = @import("set_ext.zig");
 const optionalClone = @import("stdlib.zig").optionalClone;
 
 pub const list_library = cel_env.Library{
     .name = "cel.lib.ext.lists",
-    .install = installListLibrary,
+    .install = &struct {
+        fn install(environment: *cel_env.Env) !void {
+            try installListLibrary(environment, evalRange(std.math.maxInt(i64)));
+        }
+    }.install,
 };
 
-fn installListLibrary(environment: *cel_env.Env) !void {
+pub const Options = struct {
+    /// The longest list that `lists.range` makes.
+    max_range: u63,
+};
+
+/// The list library with a cap for `lists.range`, under the same name. An
+/// environment takes the first of the two that it installs.
+pub fn listLibraryWith(comptime options: Options) cel_env.Library {
+    return .{
+        .name = list_library.name,
+        .install = &struct {
+            fn install(environment: *cel_env.Env) !void {
+                try installListLibrary(environment, evalRange(options.max_range));
+            }
+        }.install,
+    };
+}
+
+fn installListLibrary(environment: *cel_env.Env, range: cel_env.FunctionImpl) !void {
     const t = environment.types.builtins;
     const list_dyn = try environment.types.listOf(t.dyn_type);
     const list_int = try environment.types.listOf(t.int_type);
@@ -37,9 +60,21 @@ fn installListLibrary(environment: *cel_env.Env) !void {
 
     _ = try environment.addDynamicFunction("zip", true, matchZip, evalZip);
 
+    // The comparisons of the set library, on the receiver and the argument.
+    _ = try environment.addDynamicFunction("hasAll", true, set_ext.matchTwoLists, set_ext.evalSetsContains);
+    _ = try environment.addDynamicFunction("hasOnly", true, set_ext.matchTwoLists, evalHasOnly);
+    _ = try environment.addDynamicFunction("hasAny", true, set_ext.matchTwoLists, set_ext.evalSetsIntersects);
+    _ = try environment.addDynamicFunction("hasExactly", true, set_ext.matchTwoLists, set_ext.evalSetsEquivalent);
+
     // Keep the historical alias for compatibility, but prefer lists.range().
-    _ = try environment.addFunction("list.range", false, &.{t.int_type}, list_int, evalRange);
-    _ = try environment.addFunction("lists.range", false, &.{t.int_type}, list_int, evalRange);
+    _ = try environment.addFunction("list.range", false, &.{t.int_type}, list_int, range);
+    _ = try environment.addFunction("lists.range", false, &.{t.int_type}, list_int, range);
+}
+
+/// Whether the argument has every element of the receiver.
+fn evalHasOnly(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+    if (args.len != 2) return value.RuntimeError.TypeMismatch;
+    return set_ext.evalSetsContains(allocator, &.{ args[1], args[0] });
 }
 
 fn matchSort(environment: *const cel_env.Env, params: []const types.TypeRef) ?types.TypeRef {
@@ -291,20 +326,25 @@ fn evalDistinct(allocator: std.mem.Allocator, args: []const value.Value) cel_env
 // list.range
 // ---------------------------------------------------------------------------
 
-fn evalRange(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    if (args.len != 1 or args[0] != .int) return value.RuntimeError.TypeMismatch;
-    const n = args[0].int;
-    if (n < 0) return value.RuntimeError.InvalidIndex;
-    const count: usize = @intCast(n);
+fn evalRange(comptime max: u63) cel_env.FunctionImpl {
+    return &struct {
+        fn range(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+            if (args.len != 1 or args[0] != .int) return value.RuntimeError.TypeMismatch;
+            const n = args[0].int;
+            if (n < 0 or n > max) return value.RuntimeError.InvalidIndex;
+            // A list that the address space cannot count does not fit in it.
+            const count = std.math.cast(usize, n) orelse return error.OutOfMemory;
 
-    var out: std.ArrayListUnmanaged(value.Value) = .empty;
-    errdefer out.deinit(allocator);
-    try out.ensureTotalCapacity(allocator, count);
-    for (0..count) |i| {
-        out.appendAssumeCapacity(.{ .int = @intCast(i) });
-    }
+            var out: std.ArrayListUnmanaged(value.Value) = .empty;
+            errdefer out.deinit(allocator);
+            try out.ensureTotalCapacity(allocator, count);
+            for (0..count) |i| {
+                out.appendAssumeCapacity(.{ .int = @intCast(i) });
+            }
 
-    return .{ .list = out };
+            return .{ .list = out };
+        }
+    }.range;
 }
 
 // ---------------------------------------------------------------------------

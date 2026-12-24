@@ -37,8 +37,23 @@ pub const TrackedResult = scratch_mod.TrackedResult;
 pub const EvalOptions = struct {
     budget: ?u64 = null,
     deadline_ns: ?u64 = null,
+    /// Receives the units that the evaluation spent, rounded up, when it ends,
+    /// also in an error. It needs no budget.
+    cost: ?*u64 = null,
+    /// Another thread stores true, and the evaluation ends with
+    /// `error.Cancelled`.
+    cancel: ?*const std.atomic.Value(bool) = null,
     exhaustive: bool = false,
     decorators: []const Decorator = &.{},
+
+    fn meter(self: EvalOptions, child: std.mem.Allocator) ?limits.Meter {
+        return limits.Meter.init(child, .{
+            .budget = self.budget,
+            .deadline_ns = self.deadline_ns,
+            .cost = self.cost,
+            .cancel = self.cancel,
+        });
+    }
 };
 
 pub fn eval(
@@ -134,7 +149,7 @@ inline fn evalInScratch(
     result_allocator: ?std.mem.Allocator,
 ) env.EvalError!value.Value {
     scratch.prepareBindings(true);
-    var meter = limits.Meter.init(scratch.transientAllocator(), options.budget, options.deadline_ns);
+    var meter = options.meter(scratch.transientAllocator());
     var evaluator: Evaluator = .create(scratch.transientAllocator(), program, activation, options);
     evaluator.useScratch(scratch);
     defer scratch.scope = evaluator.scope;
@@ -276,7 +291,7 @@ const Evaluator = struct {
     /// are built through its meter, so the result is then a copy that the
     /// evaluator's own allocator made, which outlives the meter.
     inline fn runWithOptions(self: *Evaluator, options: EvalOptions) env.EvalError!value.Value {
-        var meter = limits.Meter.init(self.allocator, options.budget, options.deadline_ns);
+        var meter = options.meter(self.allocator);
         const result_allocator = if (meter != null) self.allocator else null;
         return self.run(if (meter) |*m| m else null, result_allocator);
     }
@@ -290,6 +305,7 @@ const Evaluator = struct {
             self.meter = m;
             self.allocator = m.allocator();
         }
+        defer if (meter) |m| m.report();
         defer self.deinit();
         var out = self.evalNode(self.program.ast.root.?) catch |err| {
             if (meter) |m| if (m.err) |limit| return limit;
@@ -1306,7 +1322,8 @@ const Evaluator = struct {
         defer joined_storage.deinit(self.allocator);
         var joined_small: [256]u8 = undefined;
         const joined = try self.joinNameRefInto(msg.name, &joined_storage, joined_small[0..]);
-        const desc = try self.program.env.lookupMessageScoped(self.allocator, joined, msg.name.absolute) orelse return value.RuntimeError.NoSuchField;
+        const found = try self.program.env.findMessageScoped(self.allocator, joined, msg.name.absolute) orelse return value.RuntimeError.NoSuchField;
+        const desc = found.decl;
         var inits: std.ArrayListUnmanaged(protobuf.MessageFieldInit) = .empty;
         var unknowns: ?partial.UnknownCollector = null;
         defer if (unknowns) |*collector| collector.deinit(self.allocator);
@@ -1328,7 +1345,7 @@ const Evaluator = struct {
                 try collectUnknown(self.allocator, &unknowns, raw);
                 continue;
             }
-            const coerced = try protobuf.coerceFieldValue(self.allocator, self.program.env, field, raw);
+            const coerced = try protobuf.coerceDeclaredFieldValue(self.allocator, self.program.env, .{ .types = found.types, .decl = field }, raw);
             const out_value = coerced orelse continue;
             inits.appendAssumeCapacity(.{
                 .field = field,
@@ -1401,8 +1418,8 @@ const Evaluator = struct {
                 break :blk null;
             },
             .message => |msg| blk: {
-                const desc = self.program.env.lookupMessage(msg.name) orelse return value.RuntimeError.NoSuchField;
-                const field = desc.lookupField(field_name) orelse return value.RuntimeError.NoSuchField;
+                const found = self.program.env.findMessage(msg.name) orelse return value.RuntimeError.NoSuchField;
+                const field = found.decl.lookupField(field_name) orelse return value.RuntimeError.NoSuchField;
                 for (msg.fields.items) |entry| {
                     if (std.mem.eql(u8, entry.name, field_name)) {
                         switch (mode) {
@@ -1421,7 +1438,7 @@ const Evaluator = struct {
                 switch (mode) {
                     .presence => break :blk null,
                     .optional => break :blk null,
-                    .normal => break :blk try protobuf.defaultFieldValue(self.allocator, self.program.env, field),
+                    .normal => break :blk try protobuf.declaredDefaultFieldValue(self.allocator, self.program.env, .{ .types = found.types, .decl = field }),
                 }
             },
             .host => |host| {
@@ -1521,7 +1538,9 @@ const Evaluator = struct {
         if (try self.program.env.lookupConstScoped(self.allocator, name, absolute)) |constant| {
             return try self.cloneValue(constant.value);
         }
-        if (types.isBuiltinTypeDenotation(name)) return try value.typeNameValue(self.allocator, name);
+        if (types.isBuiltinTypeDenotation(name) and self.program.env.standsForItself(name, absolute)) {
+            return try value.typeNameValue(self.allocator, name);
+        }
         const message = try self.program.env.lookupMessageScoped(self.allocator, name, absolute) orelse return null;
         return try value.typeNameValue(self.allocator, message.name);
     }
@@ -1550,24 +1569,12 @@ const Evaluator = struct {
     }
 
     fn lookupActivationScoped(self: *Evaluator, name: []const u8, absolute: bool) env.EvalError!?value.Value {
-        if (!absolute and self.program.env.container != null and self.program.env.container.?.len != 0) {
-            var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-            defer candidate_storage.deinit(self.allocator);
-            var small_buffer: [256]u8 = undefined;
-            var prefix_len = self.program.env.container.?.len;
-            while (true) {
-                const candidate = try buildScopedName(
-                    self.allocator,
-                    &candidate_storage,
-                    small_buffer[0..],
-                    self.program.env.container.?[0..prefix_len],
-                    name,
-                );
-                if (self.activation.get(candidate)) |resolved| return resolved;
-                prefix_len = std.mem.lastIndexOfScalar(u8, self.program.env.container.?[0..prefix_len], '.') orelse break;
-            }
+        var names = self.program.env.candidates(name, absolute);
+        defer names.deinit(self.allocator);
+        while (try names.next(self.allocator)) |candidate| {
+            if (self.activation.get(candidate)) |resolved| return resolved;
         }
-        return self.activation.get(name);
+        return null;
     }
 
     /// The attribute of a root name, before any qualifier.
@@ -1582,17 +1589,20 @@ const Evaluator = struct {
     }
 
     /// The unknown that the patterns make of the first `len` qualifiers of
-    /// `attribute`, if any. The variable of a pattern is the root name, in the
-    /// container or one of its parents, and the fields of leading selects.
+    /// `attribute`, if any. The variable of a pattern is the root name, under
+    /// one of its prefixes, and the fields of leading selects.
     fn matchUnknown(self: *Evaluator, attribute: *const CapturedAttribute, len: usize) env.EvalError!?value.Value {
         var unknowns: partial.UnknownSet = .{};
         errdefer unknowns.deinit(self.allocator);
-        const container: []const u8 = if (attribute.absolute) "" else self.program.env.container orelse "";
-        var matched = try self.collectUnknownMatches(&unknowns, attribute, len, "");
-        var prefix_len = container.len;
-        while (prefix_len != 0) {
-            if (try self.collectUnknownMatches(&unknowns, attribute, len, container[0..prefix_len])) matched = true;
-            prefix_len = std.mem.lastIndexOfScalar(u8, container[0..prefix_len], '.') orelse 0;
+        var matched = false;
+        // The set keeps the order of the causes: those of the name as it is
+        // written come first.
+        for ([_]bool{ true, false }) |as_written| {
+            var prefixes = self.program.env.prefixes(attribute.root_name, attribute.absolute);
+            while (prefixes.next()) |prefix| {
+                if ((prefix.len == 0) != as_written) continue;
+                if (try self.collectUnknownMatches(&unknowns, attribute, len, prefix)) matched = true;
+            }
         }
         // Without a match the set holds nothing.
         return if (matched) value.unknownFromSet(unknowns) else null;
@@ -1611,7 +1621,7 @@ const Evaluator = struct {
             const used = fieldsOfVariable(pattern.variable, prefix, attribute.root_name, fields) orelse continue;
             const rest = attribute.qualifiers.items[used..len];
             const shared = sharedQualifierCount(rest, pattern.qualifiers.items) orelse continue;
-            if (self.activation.get(pattern.variable) == null and self.program.env.lookupVar(pattern.variable) == null) continue;
+            if (self.activation.get(pattern.variable) == null and self.program.env.findVar(pattern.variable) == null) continue;
 
             var trail = try partial.AttributeTrail.init(self.allocator, pattern.variable);
             errdefer trail.deinit(self.allocator);
@@ -1813,28 +1823,6 @@ fn finishUnknown(allocator: std.mem.Allocator, unknowns: *?partial.UnknownCollec
 fn takeValue(slot: *?value.Value) ?value.Value {
     defer slot.* = null;
     return slot.*;
-}
-
-fn buildScopedName(
-    allocator: std.mem.Allocator,
-    dynamic: *std.ArrayListUnmanaged(u8),
-    fixed: []u8,
-    prefix: []const u8,
-    name: []const u8,
-) std.mem.Allocator.Error![]const u8 {
-    const needed = prefix.len + 1 + name.len;
-    if (needed <= fixed.len) {
-        @memcpy(fixed[0..prefix.len], prefix);
-        fixed[prefix.len] = '.';
-        @memcpy(fixed[prefix.len + 1 .. needed], name);
-        return fixed[0..needed];
-    }
-
-    try dynamic.resize(allocator, needed);
-    @memcpy(dynamic.items[0..prefix.len], prefix);
-    dynamic.items[prefix.len] = '.';
-    @memcpy(dynamic.items[prefix.len + 1 .. needed], name);
-    return dynamic.items[0..needed];
 }
 
 fn joinedNameRefLen(tree: *const ast.Ast, name_ref: ast.NameRef) usize {
@@ -4140,6 +4128,9 @@ const library_calls = [_][]const u8{
     "[size('ab'), size([1]), size(b'a'), size({'a': 1}), 'ab'.size(), [1].size(), b'a'.size(), {'a': 1}.size()]",
     "'abc'.startsWith('a') && 'abc'.endsWith('c') && 'abc'.contains('b') && 'abc'.matches('a(b)c')",
     "[base64.encode(b'hello'), base64.decode('aGVsbG8=')]",
+    "[base64.encodeUrl(b'hello'), base64.decodeUrl('aGVsbG8'), base64.decodeUrl('_-_-')]",
+    "[optional.of('a').hasValue('a'), optional.none().hasValue('a')]",
+    "[optional.unwrap([optional.of('a'), optional.none()]), [optional.of(['a'])].unwrapOpt()]",
     "[type(1), dyn(1), duration('1h'), timestamp('2024-01-01T00:00:00Z'), timestamp(1), string(1), string(b'a')]",
     "[string(duration('1s')), string(timestamp(1)), string(1.5), string(true), int('1'), uint('1'), double('1'), bool('true'), bytes('a')]",
     "[timestamp(1).getDate(), timestamp(1).getDayOfMonth(), timestamp(1).getDayOfWeek(), timestamp(1).getDayOfYear()]",
@@ -4168,13 +4159,22 @@ const library_calls = [_][]const u8{
     "[lists.insertAtIndex(['a'], 1, 'b'), lists.removeAtIndex(['a', 'b'], 0), ['a', 'b'].zip(['c', 'd'])]",
     // sets
     "[sets.contains(['a', 'b'], ['a']), sets.equivalent(['a'], ['a']), sets.intersects(['a'], ['b', 'a'])]",
+    "[['a', 'b'].hasAll(['a']), ['a'].hasOnly(['a', 'b']), ['a'].hasAny(['b', 'a']), ['a'].hasExactly(['a', 'a'])]",
     // maps
     "{'a': ['x'], 'b': ['y']}.merge({'a': ['z'], 'c': ['w']})",
     // regex
+    "['abab'.matches('a(b)'), matches('abab', 'ab'), 'abab'.matches('(?i)' + 'AB'), matches('abab', '^' + 'a')]",
     "['abab'.find('ab'), 'abab'.findAll('ab'), 'abab'.findAll('ab', 1), regex.extract('abab', 'ab')]",
     "[regex.extractAll('abab', 'ab'), regex.replace('abab', 'ab', 'c'), regex.replaceN('abab', 'ab', 'c', 1)]",
+    "[regex.extractAll('abab', 'a(b)'), [regex.extract('abab', 'a(b)').value()], [regex.replace('abab', 'a(b)', 'x\\\\1\\\\\\\\', 2)]]",
     // json, hash, jsonpatch
     "[json.unmarshal('{\"a\": [1, \"b\", null]}'), json.marshal({'a': [1, b'x', duration('1s'), timestamp(1)]})]",
+    "[json.encode({'a': [1, b'x', 1.5, '<', duration('1.5s'), timestamp(1)]}), json.encode({1: 'a', 'b': 2u, true: null})]",
+    "[json.parse('{\"a\": [1.5, \"b\\\\ud800\", {\"c\": null}]}'), json.parseStrict(b'[\"\\\\u0041\", {\"a\": 1, \"b\": 2}]')]",
+    "[json.parse('\"a\\\\nb\"', string), json.parse(b'\"aGVsbG8=\"', bytes), json.parse('[\"a\"]', list), json.parse('{\"a\": \"b\"}', map)]",
+    "[json.parse('\"1\\\\u0030\"', int), json.parse(b'2', uint), json.parse('1e2', double), json.parse('true', bool)]",
+    "[json.parseStrict('\"2024-01-01T00:00:00Z\"', type(timestamp(1))), json.parseStrict(b'\"1h\"', type(duration('1s')))]",
+    "[json.parseStrict('null', null_type), json.parse('nope', int), json.parseStrict('{\"a\": 1, \"a\": 2}', map)]",
     "[hash.fnv64a('a'), hash.sha256('a'), hash.md5('a')]",
     "jsonpatch.escapeKey('a/b~c')",
     // format
@@ -4191,6 +4191,7 @@ const library_calls = [_][]const u8{
     "[cidr('10.0.0.0/8').containsIP('10.0.0.1'), cidr('10.0.0.0/8').containsCIDR(cidr('10.1.0.0/16'))]",
     "[cidr('10.0.0.0/8').containsCIDR('10.1.0.0/16'), cidr('10.0.0.1/8').ip(), cidr('10.0.0.1/8').masked()]",
     "cidr('10.0.0.0/8').prefixLength()",
+    "cidr('10.0.0.0/8').isMask()",
     // semver
     "[semver('1.2.3-a+b'), semver('v1.2', true), isSemver('1.2.3'), isSemver('v1', true), semver('1.2.3').major()]",
     "[semver('1.2.3').minor(), semver('1.2.3').patch(), semver('1.2.3').isGreaterThan(semver('1.0.0'))]",
@@ -4262,6 +4263,8 @@ test "every allocation failure in each library function is returned and leaves n
         missing = true;
     }
     for (environment.dynamic_functions.items, 0..) |function, i| {
+        // `cel.re2` comes before these, and cel_regex.zig calls them.
+        if (function.rank == .default) continue;
         if (called.contains(.{ true, @intCast(i) })) continue;
         std.debug.print("no call of {s}\n", .{function.name});
         missing = true;
@@ -4504,6 +4507,91 @@ test "eval-limits-ignore-work-size: every entry point has the limits" {
     var partly = try residual.partialEvaluateWithOptions(allocator, &program, &activation, enough);
     defer partly.deinit();
     try std.testing.expectEqualStrings("1000", partly.residual);
+}
+
+test "every entry point reports its cost and ends when it is cancelled" {
+    const allocator = std.testing.allocator;
+    var environment = try libraryEnvironment();
+    defer environment.deinit();
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+    var program = try checker.compile(allocator, &environment, "lists.range(1000).map(i, i).size()");
+    defer program.deinit();
+    var scratch = EvalScratch.init(allocator);
+    defer scratch.deinit();
+    const residual = @import("residual.zig");
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var cost: u64 = 0;
+    const counted: EvalOptions = .{ .cost = &cost, .cancel = &cancel };
+
+    try std.testing.expectEqual(1000, (try evalWithOptions(allocator, &program, &activation, counted)).int);
+    const units = cost;
+    // At least one unit for each node that the macro evaluates.
+    try std.testing.expect(units > 1000);
+    // The same units pass as the budget, and one less does not.
+    _ = try evalWithBudget(allocator, &program, &activation, units);
+    cost = 0;
+    try std.testing.expectError(error.CostBudgetExceeded, evalWithOptions(allocator, &program, &activation, .{ .budget = units / 2, .cost = &cost }));
+    try std.testing.expect(cost > units / 2 and cost <= units);
+
+    for ([_]bool{ false, true }) |cancelled| {
+        cancel.store(cancelled, .monotonic);
+        inline for (0..6) |entry| {
+            cost = 0;
+            const outcome: env.EvalError!void = switch (entry) {
+                0 => if (evalWithOptions(allocator, &program, &activation, counted)) |_| {} else |err| err,
+                1 => if (evalWithScratchOptions(&scratch, &program, &activation, counted)) |_| {} else |err| err,
+                2 => if (evalBorrowedWithScratchOptions(&scratch, &program, &activation, counted)) |_| {} else |err| err,
+                3 => if (evalTrackedWithOptions(allocator, &program, &activation, counted)) |result| {
+                    var tracked = result;
+                    tracked.deinit();
+                } else |err| err,
+                4 => if (evalTrackedWithScratchOptions(&scratch, &program, &activation, counted)) |result| {
+                    var tracked = result;
+                    tracked.deinit();
+                } else |err| err,
+                else => if (residual.partialEvaluateWithOptions(allocator, &program, &activation, counted)) |result| {
+                    var partly = result;
+                    partly.deinit();
+                } else |err| err,
+            };
+            if (cancelled) {
+                try std.testing.expectError(error.Cancelled, outcome);
+                // The first node already sees the flag.
+                try std.testing.expectEqual(1, cost);
+            } else {
+                try outcome;
+                try std.testing.expect(cost >= units);
+            }
+        }
+    }
+}
+
+test "a flag that is set during an evaluation ends it, and nothing absorbs that" {
+    const Host = struct {
+        var cancel: std.atomic.Value(bool) = .init(false);
+        fn stop(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            cancel.store(true, .monotonic);
+            return .{ .bool = false };
+        }
+    };
+    const allocator = std.testing.allocator;
+    var environment = try libraryEnvironment();
+    defer environment.deinit();
+    _ = try environment.addFunction("stop", false, &.{}, environment.types.builtins.bool_type, Host.stop);
+    var activation = Activation.init(allocator);
+    defer activation.deinit();
+
+    for ([_][]const u8{
+        "stop() || lists.range(1000).all(i, i >= 0) || true",
+        "[1].all(i, stop() || lists.range(1000).size() > 0) || true",
+    }) |source| {
+        Host.cancel.store(false, .monotonic);
+        var program = try checker.compile(allocator, &environment, source);
+        defer program.deinit();
+        try std.testing.expectError(error.Cancelled, evalWithOptions(allocator, &program, &activation, .{ .cancel = &Host.cancel }));
+    }
 }
 
 test "eval-limits-ignore-work-size: a captured value is charged at each node" {

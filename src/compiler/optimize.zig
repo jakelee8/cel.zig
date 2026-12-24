@@ -130,7 +130,7 @@ pub fn constantFolding(
     const root = program.ast.root orelse return;
     var bindings = try static_bool.Bindings.init(allocator, program, true);
     defer bindings.deinit(allocator);
-    var meter = limits.Meter.init(allocator, folding_budget, null).?;
+    var meter = limits.Meter.init(allocator, .{ .budget = folding_budget }).?;
     var iterations: u32 = 0;
     while (iterations < 100) : (iterations += 1) {
         var changed = false;
@@ -171,10 +171,12 @@ fn foldNode(
             // compile-time constant in the Env, replace it with the value.
             // The checker takes a macro binding first, then a variable of any
             // container scope, and then a constant.
-            if (name_ref.segments.len == 1 and !name_ref.absolute and !bindings.binds(index)) {
+            if (name_ref.segments.len == 1 and !name_ref.absolute and !bindings.binds(index) and
+                !program.type_arguments.contains(index))
+            {
                 const id = program.ast.name_segments.items[name_ref.segments.start];
                 const name = program.ast.strings.get(id);
-                if (try program.env.lookupVarScoped(allocator, name, false) != null) return false;
+                if (try program.env.findVarScoped(allocator, name, false) != null) return false;
                 if (try program.env.lookupConstScoped(allocator, name, false)) |constant| {
                     if (!static_bool.literalHasType(program.typeSpec(program.nodeType(index)), constant.value)) return false;
                     if (try valueToData(&program.ast, constant.value)) |data| {
@@ -227,7 +229,7 @@ fn foldNode(
             _ = try foldNode(meter, program, bindings, c.then_expr, .other, changed);
             _ = try foldNode(meter, program, bindings, c.else_expr, .other, changed);
 
-            if (cond_is_lit) {
+            if (cond_is_lit and !program.type_arguments.contains(index)) {
                 const cond_node = program.ast.node(c.condition);
                 if (cond_node.data == .literal_bool) {
                     const kept = if (cond_node.data.literal_bool) c.then_expr else c.else_expr;
@@ -375,7 +377,7 @@ fn namesDeclaration(
     defer buffer.deinit(allocator);
     var absolute = false;
     if (!try static_bool.appendQualifiedName(allocator, &program.ast, index, &buffer, &absolute)) return false;
-    return try program.env.lookupVarScoped(allocator, buffer.items, absolute) != null or
+    return try program.env.findVarScoped(allocator, buffer.items, absolute) != null or
         try program.env.lookupConstScoped(allocator, buffer.items, absolute) != null;
 }
 
@@ -435,7 +437,7 @@ pub fn precompileArguments(
 /// false only if the call has more arguments than the buffer can hold,
 /// or if the node is not a call kind. Literal string/bytes Values
 /// point into the AST string table -- the caller must not deinit them.
-fn gatherArgs(
+pub fn gatherArgs(
     program: *const Program,
     node: ast.Node,
     buffer: []?value_mod.Value,
@@ -500,7 +502,7 @@ fn tryEvalAndReplace(
     index: ast.Index,
     changed: *bool,
 ) !bool {
-    if (meter.err != null) return false;
+    if (meter.err != null or program.type_arguments.contains(index)) return false;
     const allocator = meter.child;
     const original_root = program.ast.root;
     program.ast.root = index;

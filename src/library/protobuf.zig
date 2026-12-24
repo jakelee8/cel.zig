@@ -14,6 +14,10 @@ pub const DecodeError = std.mem.Allocator.Error || value.RuntimeError || error{
     InvalidValue,
 };
 
+/// A type of a field with the table that holds it.
+const FieldType = types.Declared(types.TypeRef);
+const Field = types.Declared(*const schema.FieldDecl);
+
 /// Deepest chain of nested messages that the decoder accepts.
 const max_decode_depth = 100;
 
@@ -25,8 +29,8 @@ pub fn buildMessageLiteral(
 ) env.EvalError!value.Value {
     return switch (desc.kind) {
         .plain => buildPlainMessageLiteral(allocator, desc, inits),
-        .timestamp => buildTimestampLiteral(inits),
-        .duration => buildDurationLiteral(inits),
+        .timestamp => timestampValue(try secondsNanos(inits)),
+        .duration => durationValue(try secondsNanos(inits)),
         .list_value => buildListValueLiteral(allocator, inits),
         .struct_value => buildStructLiteral(allocator, inits),
         .value => buildValueLiteral(allocator, inits),
@@ -35,35 +39,76 @@ pub fn buildMessageLiteral(
     };
 }
 
+/// `field` is one of a message of `environment` or of a parent, or one that the
+/// host made, whose type is a type of `environment`.
 pub fn defaultFieldValue(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
     field: *const schema.FieldDecl,
 ) env.EvalError!value.Value {
+    return declaredDefaultFieldValue(allocator, environment, declaredField(environment, field));
+}
+
+/// `defaultFieldValue` for a field whose table the caller has.
+pub fn declaredDefaultFieldValue(
+    allocator: std.mem.Allocator,
+    environment: *const env.Env,
+    declared: Field,
+) env.EvalError!value.Value {
+    const field = declared.decl;
+    const ty: FieldType = .{ .types = declared.types, .decl = field.ty };
     if (field.default_value) |default_value| {
-        return cloneFieldDefaultValue(allocator, environment, field.ty, default_value);
+        return cloneFieldDefaultValue(allocator, ty, default_value);
     }
     return switch (field.encoding) {
         .repeated => .{ .list = .empty },
         .map => .{ .map = .empty },
-        .singular => |raw| defaultProtoValue(allocator, environment, field.ty, raw, true),
+        .singular => |raw| defaultProtoValue(allocator, environment, ty, raw, true),
     };
 }
 
+/// `field` is as in `defaultFieldValue`.
 pub fn coerceFieldValue(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
     field: *const schema.FieldDecl,
     input: value.Value,
 ) env.EvalError!?value.Value {
+    return coerceDeclaredFieldValue(allocator, environment, declaredField(environment, field), input);
+}
+
+/// `coerceFieldValue` for a field whose table the caller has.
+pub fn coerceDeclaredFieldValue(
+    allocator: std.mem.Allocator,
+    environment: *const env.Env,
+    declared: Field,
+    input: value.Value,
+) env.EvalError!?value.Value {
+    const field = declared.decl;
+    const ty: FieldType = .{ .types = declared.types, .decl = field.ty };
     return switch (field.encoding) {
         .singular => |raw| switch (raw) {
-            .scalar => |scalar| coerceScalarValue(allocator, environment, field.ty, scalar, input, false),
-            .message => coerceSingular(allocator, environment, field.ty, raw, input, true),
+            .scalar => |scalar| coerceScalarValue(allocator, ty, scalar, input, false),
+            .message => coerceSingular(allocator, environment, ty, raw, input, true),
         },
-        .repeated => |repeated| coerceRepeated(allocator, environment, field.ty, repeated, input),
-        .map => |map| coerceMap(allocator, environment, field.ty, map, input),
+        .repeated => |repeated| coerceRepeated(allocator, environment, ty, repeated, input),
+        .map => |map| coerceMap(allocator, environment, ty, map, input),
     };
+}
+
+/// `field` with the table of the provider that holds it, which is found by the
+/// address of the field. A field that no provider of the chain holds is one
+/// that the host made.
+fn declaredField(environment: *const env.Env, field: *const schema.FieldDecl) Field {
+    var provider: ?*const types.TypeProvider = environment.types;
+    while (provider) |current| : (provider = current.parent) {
+        for (current.messages.items) |*message| {
+            for (message.fields.items) |*held| {
+                if (held == field) return .{ .types = current, .decl = field };
+            }
+        }
+    }
+    return .{ .types = environment.types, .decl = field };
 }
 
 pub fn decodeMessage(
@@ -84,11 +129,12 @@ fn decodeMessageAt(
     depth: u32,
 ) DecodeError!value.Value {
     if (depth > max_decode_depth) return error.InvalidValue;
-    const desc = environment.lookupMessage(message_name) orelse return value.RuntimeError.NoSuchField;
+    const found = environment.findMessage(message_name) orelse return value.RuntimeError.NoSuchField;
+    const desc = found.decl;
     return switch (desc.kind) {
-        .plain => decodePlainMessage(allocator, environment, desc, data, depth),
-        .timestamp => decodeTimestamp(data),
-        .duration => decodeDuration(data),
+        .plain => decodePlainMessage(allocator, environment, found, data, depth),
+        .timestamp => timestampValue(try decodeSecondsNanos(data)),
+        .duration => durationValue(try decodeSecondsNanos(data)),
         .list_value => decodeListValue(allocator, environment, data, depth),
         .struct_value => decodeStruct(allocator, environment, data, depth),
         .value => decodeValueMessage(allocator, environment, data, depth),
@@ -134,14 +180,16 @@ fn secondsNanos(inits: []const MessageFieldInit) env.EvalError!SecondsNanos {
     return out;
 }
 
-fn buildTimestampLiteral(inits: []const MessageFieldInit) env.EvalError!value.Value {
-    const fields = try secondsNanos(inits);
+/// The Timestamp of a literal or of the wire: `nanos` outside its range is an
+/// error.
+fn timestampValue(fields: SecondsNanos) value.RuntimeError!value.Value {
     if (fields.nanos < 0 or fields.nanos >= cel_time.nanos_per_second) return value.RuntimeError.Overflow;
     return .{ .timestamp = cel_time.Timestamp.fromComponents(fields.seconds, fields.nanos) catch return value.RuntimeError.Overflow };
 }
 
-fn buildDurationLiteral(inits: []const MessageFieldInit) env.EvalError!value.Value {
-    const fields = try secondsNanos(inits);
+/// The Duration of a literal or of the wire, whose two fields are in range and
+/// of one sign.
+fn durationValue(fields: SecondsNanos) value.RuntimeError!value.Value {
     if (!cel_time.isValidDuration(fields.seconds, fields.nanos)) return value.RuntimeError.Overflow;
     return .{ .duration = .{ .seconds = fields.seconds, .nanos = @intCast(fields.nanos) } };
 }
@@ -153,7 +201,7 @@ fn buildWrapperLiteral(
     inits: []const MessageFieldInit,
 ) env.EvalError!value.Value {
     const scalar = schema.wrapperScalar(kind) orelse return value.RuntimeError.TypeMismatch;
-    if (inits.len == 0) return defaultScalarValue(allocator, environment, null, scalar);
+    if (inits.len == 0) return defaultScalarValue(allocator, null, scalar);
     if (inits.len != 1 or !std.mem.eql(u8, inits[0].field.name, "value")) return value.RuntimeError.TypeMismatch;
     return (try coerceSingular(allocator, environment, null, .{ .scalar = scalar }, inits[0].value, false)) orelse
         value.RuntimeError.TypeMismatch;
@@ -259,7 +307,7 @@ fn appendField(
 fn coerceRepeated(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
-    field_ty: types.TypeRef,
+    field_ty: FieldType,
     repeated: schema.RepeatedDecl,
     input: value.Value,
 ) env.EvalError!?value.Value {
@@ -271,8 +319,8 @@ fn coerceRepeated(
     var out: value.Value = .{ .list = .empty };
     errdefer out.deinit(allocator);
     try out.list.ensureTotalCapacity(allocator, items.len);
-    const elem_ty = switch (environment.types.spec(field_ty)) {
-        .list => |inner| inner,
+    const elem_ty: ?FieldType = switch (field_ty.types.spec(field_ty.decl)) {
+        .list => |inner| .{ .types = field_ty.types, .decl = inner },
         else => null,
     };
     for (items) |item| {
@@ -285,7 +333,7 @@ fn coerceRepeated(
 fn coerceMap(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
-    field_ty: types.TypeRef,
+    field_ty: FieldType,
     map_decl: schema.MapDecl,
     input: value.Value,
 ) env.EvalError!?value.Value {
@@ -297,8 +345,8 @@ fn coerceMap(
     var out: value.Value = .{ .map = .empty };
     errdefer out.deinit(allocator);
     try out.map.ensureTotalCapacity(allocator, entries.len);
-    const value_ty = switch (environment.types.spec(field_ty)) {
-        .map => |pair| pair.value,
+    const value_ty: ?FieldType = switch (field_ty.types.spec(field_ty.decl)) {
+        .map => |pair| .{ .types = field_ty.types, .decl = pair.value },
         else => null,
     };
     for (entries) |entry| {
@@ -321,27 +369,26 @@ fn coerceMapKey(
     scalar: schema.ProtoScalarKind,
     input: value.Value,
 ) env.EvalError!value.Value {
-    return (try coerceScalarValue(allocator, null, null, scalar, input, false)) orelse value.RuntimeError.TypeMismatch;
+    return (try coerceScalarValue(allocator, null, scalar, input, false)) orelse value.RuntimeError.TypeMismatch;
 }
 
 fn coerceSingular(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
-    expected_ty: ?types.TypeRef,
+    expected_ty: ?FieldType,
     raw: schema.ProtoValueType,
     input: value.Value,
     unset_on_null: bool,
 ) env.EvalError!?value.Value {
     return switch (raw) {
-        .scalar => |scalar| coerceScalarValue(allocator, environment, expected_ty, scalar, input, unset_on_null),
+        .scalar => |scalar| coerceScalarValue(allocator, expected_ty, scalar, input, unset_on_null),
         .message => |name| coerceMessageValue(allocator, environment, name, input, unset_on_null),
     };
 }
 
 fn coerceScalarValue(
     allocator: std.mem.Allocator,
-    environment: ?*const env.Env,
-    expected_ty: ?types.TypeRef,
+    expected_ty: ?FieldType,
     scalar: schema.ProtoScalarKind,
     input: value.Value,
     unset_on_null: bool,
@@ -392,7 +439,7 @@ fn coerceScalarValue(
             else => value.RuntimeError.TypeMismatch,
         },
         .enum_value => blk: {
-            const maybe_enum_name = if (environment != null and expected_ty != null) switch (environment.?.types.spec(expected_ty.?)) {
+            const maybe_enum_name = if (expected_ty) |ty| switch (ty.types.spec(ty.decl)) {
                 .enum_type => |name| name,
                 else => null,
             } else null;
@@ -449,7 +496,7 @@ fn coerceMessageValue(
         else
             try input.clone(allocator),
         else => if (schema.isWrapperKind(desc.kind))
-            coerceScalarValue(allocator, environment, null, schema.wrapperScalar(desc.kind).?, input, true)
+            coerceScalarValue(allocator, null, schema.wrapperScalar(desc.kind).?, input, true)
         else switch (input) {
             .message => |msg| if (std.mem.eql(u8, msg.name, message_name))
                 try input.clone(allocator)
@@ -585,27 +632,26 @@ fn coerceJsonMap(
 fn defaultProtoValue(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
-    expected_ty: types.TypeRef,
+    expected_ty: FieldType,
     raw: schema.ProtoValueType,
     missing_field: bool,
 ) (std.mem.Allocator.Error || value.RuntimeError)!value.Value {
     return switch (raw) {
-        .scalar => |scalar| defaultScalarValue(allocator, environment, expected_ty, scalar),
+        .scalar => |scalar| defaultScalarValue(allocator, expected_ty, scalar),
         .message => |name| defaultMessageValue(allocator, environment, name, missing_field),
     };
 }
 
 fn defaultScalarValue(
     allocator: std.mem.Allocator,
-    environment: ?*const env.Env,
-    expected_ty: ?types.TypeRef,
+    expected_ty: ?FieldType,
     scalar: schema.ProtoScalarKind,
 ) std.mem.Allocator.Error!value.Value {
     return switch (scalar) {
         .bool => .{ .bool = false },
         .int32, .int64, .sint32, .sint64, .sfixed32, .sfixed64 => .{ .int = 0 },
         .enum_value => blk: {
-            const maybe_enum_name = if (environment != null and expected_ty != null) switch (environment.?.types.spec(expected_ty.?)) {
+            const maybe_enum_name = if (expected_ty) |ty| switch (ty.types.spec(ty.decl)) {
                 .enum_type => |name| name,
                 else => null,
             } else null;
@@ -621,14 +667,13 @@ fn defaultScalarValue(
 
 fn cloneFieldDefaultValue(
     allocator: std.mem.Allocator,
-    environment: *const env.Env,
-    field_ty: types.TypeRef,
+    field_ty: FieldType,
     default_value: schema.FieldDefault,
 ) std.mem.Allocator.Error!value.Value {
     return switch (default_value) {
         .bool => |v| .{ .bool = v },
         .int => |v| blk: {
-            switch (environment.types.spec(field_ty)) {
+            switch (field_ty.types.spec(field_ty.decl)) {
                 .enum_type => |enum_name| {
                     const raw_value: i32 = @intCast(v);
                     break :blk try value.enumValue(allocator, enum_name, raw_value);
@@ -659,7 +704,7 @@ fn defaultMessageValue(
         else => if (schema.isWrapperKind(desc.kind) and missing_field)
             .null
         else if (schema.isWrapperKind(desc.kind))
-            try defaultScalarValue(allocator, environment, null, schema.wrapperScalar(desc.kind).?)
+            try defaultScalarValue(allocator, null, schema.wrapperScalar(desc.kind).?)
         else
             emptyMessageValue(allocator, desc.name),
     };
@@ -674,10 +719,11 @@ fn emptyMessageValue(allocator: std.mem.Allocator, name: []const u8) std.mem.All
 fn decodePlainMessage(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
-    desc: *const schema.MessageDecl,
+    found: types.Declared(*const schema.MessageDecl),
     data: []const u8,
     depth: u32,
 ) DecodeError!value.Value {
+    const desc = found.decl;
     var out = try emptyMessageValue(allocator, desc.name);
     errdefer out.deinit(allocator);
 
@@ -688,7 +734,7 @@ fn decodePlainMessage(
             try skipWireValue(data, &cursor, tag.wire_type);
             continue;
         };
-        try decodeFieldIntoMessage(allocator, environment, field, data, &cursor, tag.wire_type, &out.message, depth);
+        try decodeFieldIntoMessage(allocator, environment, .{ .types = found.types, .decl = field }, data, &cursor, tag.wire_type, &out.message, depth);
     }
     return out;
 }
@@ -696,16 +742,18 @@ fn decodePlainMessage(
 fn decodeFieldIntoMessage(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
-    field: *const schema.FieldDecl,
+    declared: Field,
     data: []const u8,
     cursor: *usize,
     wire_type: u64,
     out: *value.DynamicMessage,
     depth: u32,
 ) DecodeError!void {
+    const field = declared.decl;
+    const field_ty: FieldType = .{ .types = declared.types, .decl = field.ty };
     switch (field.encoding) {
         .singular => |raw| {
-            const decoded = try decodeElement(allocator, environment, field.ty, raw, data, cursor, wire_type, depth);
+            const decoded = try decodeElement(allocator, environment, field_ty, raw, data, cursor, wire_type, depth);
             if (findFieldIndex(out.fields.items, field.name)) |idx| {
                 out.fields.items[idx].value.deinit(allocator);
                 out.fields.items[idx].value = decoded;
@@ -716,10 +764,10 @@ fn decodeFieldIntoMessage(
         .repeated => |repeated| {
             const idx = try ensureAggregateField(allocator, out, field.name, .list);
             var target = &out.fields.items[idx].value.list;
-            const elem_ty = switch (environment.types.spec(field.ty)) {
+            const elem_ty: FieldType = .{ .types = field_ty.types, .decl = switch (field_ty.types.spec(field_ty.decl)) {
                 .list => |inner| inner,
                 else => environment.types.builtins.dyn_type,
-            };
+            } };
             if (repeated.@"packed" and wire_type == 2) {
                 const packed_bytes = try readLengthDelimited(data, cursor);
                 var packed_cursor: usize = 0;
@@ -747,7 +795,7 @@ fn decodeFieldIntoMessage(
             const idx = try ensureAggregateField(allocator, out, field.name, .map);
             var target = &out.fields.items[idx].value.map;
             const entry_bytes = try readLengthDelimited(data, cursor);
-            var entry = try decodeMapEntry(allocator, environment, field.ty, map_decl, entry_bytes, depth);
+            var entry = try decodeMapEntry(allocator, environment, field_ty, map_decl, entry_bytes, depth);
             errdefer {
                 entry.key.deinit(allocator);
                 entry.value.deinit(allocator);
@@ -776,7 +824,7 @@ fn ensureAggregateField(
 fn decodeMapEntry(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
-    field_ty: types.TypeRef,
+    field_ty: FieldType,
     map_decl: schema.MapDecl,
     data: []const u8,
     depth: u32,
@@ -784,10 +832,10 @@ fn decodeMapEntry(
     var cursor: usize = 0;
     var key: ?value.Value = null;
     var val: ?value.Value = null;
-    const value_ty = switch (environment.types.spec(field_ty)) {
+    const value_ty: FieldType = .{ .types = field_ty.types, .decl = switch (field_ty.types.spec(field_ty.decl)) {
         .map => |pair| pair.value,
         else => environment.types.builtins.dyn_type,
-    };
+    } };
     errdefer {
         if (key) |*entry| entry.deinit(allocator);
         if (val) |*entry| entry.deinit(allocator);
@@ -802,7 +850,7 @@ fn decodeMapEntry(
         }
     }
 
-    if (key == null) key = try defaultScalarValue(allocator, null, null, map_decl.key);
+    if (key == null) key = try defaultScalarValue(allocator, null, map_decl.key);
     if (val == null) val = try defaultProtoValue(allocator, environment, value_ty, map_decl.value, false);
     return .{ .key = key.?, .value = val.? };
 }
@@ -816,7 +864,7 @@ fn replaceValue(allocator: std.mem.Allocator, slot: *?value.Value, next: value.V
 fn decodeElement(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
-    expected_ty: types.TypeRef,
+    expected_ty: FieldType,
     raw: schema.ProtoValueType,
     data: []const u8,
     cursor: *usize,
@@ -825,16 +873,15 @@ fn decodeElement(
 ) DecodeError!value.Value {
     var decoded = try decodeProtoValue(allocator, environment, raw, data, cursor, wire_type, depth);
     errdefer decoded.deinit(allocator);
-    return adaptDecodedValueToType(allocator, environment, expected_ty, decoded);
+    return adaptDecodedValueToType(allocator, expected_ty, decoded);
 }
 
 fn adaptDecodedValueToType(
     allocator: std.mem.Allocator,
-    environment: *const env.Env,
-    expected_ty: types.TypeRef,
+    expected_ty: FieldType,
     decoded: value.Value,
 ) DecodeError!value.Value {
-    switch (environment.types.spec(expected_ty)) {
+    switch (expected_ty.types.spec(expected_ty.decl)) {
         .enum_type => |enum_name| switch (decoded) {
             .int => |raw| {
                 if (raw < std.math.minInt(i32) or raw > std.math.maxInt(i32)) return value.RuntimeError.Overflow;
@@ -944,16 +991,6 @@ fn decodeScalarValue(
     };
 }
 
-fn decodeTimestamp(data: []const u8) DecodeError!value.Value {
-    const fields = try decodeSecondsNanos(data);
-    return .{ .timestamp = cel_time.Timestamp.fromComponents(fields.seconds, fields.nanos) catch return value.RuntimeError.Overflow };
-}
-
-fn decodeDuration(data: []const u8) DecodeError!value.Value {
-    const fields = try decodeSecondsNanos(data);
-    return .{ .duration = cel_time.Duration.fromComponents(fields.seconds, fields.nanos) catch return value.RuntimeError.Overflow };
-}
-
 fn decodeWrapperMessage(
     allocator: std.mem.Allocator,
     kind: schema.MessageKind,
@@ -968,7 +1005,7 @@ fn decodeWrapperMessage(
         }
         try skipWireValue(data, &cursor, tag.wire_type);
     }
-    return defaultScalarValue(allocator, null, null, scalar);
+    return defaultScalarValue(allocator, null, scalar);
 }
 
 fn decodeListValue(
@@ -1101,7 +1138,7 @@ fn decodeAnyMessage(
     };
 }
 
-fn decodeSecondsNanos(data: []const u8) DecodeError!struct { seconds: i64, nanos: i32 } {
+fn decodeSecondsNanos(data: []const u8) DecodeError!SecondsNanos {
     var cursor: usize = 0;
     var seconds: i64 = 0;
     var nanos: i32 = 0;
@@ -1348,6 +1385,39 @@ test "a timestamp or duration literal refuses nanos that do not fit its seconds"
         } else |err| {
             try std.testing.expectEqual(value.RuntimeError.Overflow, err);
             try std.testing.expect(!case.valid);
+        }
+    }
+}
+
+test "the wire rejects the seconds and nanos that a literal rejects" {
+    var environment = try env.Env.initDefault(std.testing.allocator);
+    defer environment.deinit();
+
+    const cases = [_]struct { seconds: i64, nanos: i32, duration: bool, timestamp: bool }{
+        .{ .seconds = 1, .nanos = 999_999_999, .duration = true, .timestamp = true },
+        .{ .seconds = -1, .nanos = -999_999_999, .duration = true, .timestamp = false },
+        .{ .seconds = -1, .nanos = 999_999_999, .duration = false, .timestamp = true },
+        .{ .seconds = 1, .nanos = -1, .duration = false, .timestamp = false },
+        .{ .seconds = 0, .nanos = 1_000_000_000, .duration = false, .timestamp = false },
+        .{ .seconds = 0, .nanos = -1_000_000_000, .duration = false, .timestamp = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("seconds {d}, nanos {d}\n", .{ case.seconds, case.nanos });
+        var data: std.ArrayListUnmanaged(u8) = .empty;
+        defer data.deinit(std.testing.allocator);
+        for ([_]u64{ @bitCast(case.seconds), @bitCast(@as(i64, case.nanos)) }, [_]u8{ 0x08, 0x10 }) |field, tag| {
+            try data.append(std.testing.allocator, tag);
+            var rest = field;
+            while (rest >= 0x80) : (rest >>= 7) try data.append(std.testing.allocator, @as(u8, @truncate(rest)) | 0x80);
+            try data.append(std.testing.allocator, @intCast(rest));
+        }
+        for ([_][]const u8{ "google.protobuf.Duration", "google.protobuf.Timestamp" }, [_]bool{ case.duration, case.timestamp }) |name, valid| {
+            if (decodeMessage(std.testing.allocator, &environment, name, data.items)) |_| {
+                try std.testing.expect(valid);
+            } else |err| {
+                try std.testing.expectEqual(value.RuntimeError.Overflow, err);
+                try std.testing.expect(!valid);
+            }
         }
     }
 }

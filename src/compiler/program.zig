@@ -80,6 +80,12 @@ pub const Program = struct {
     call_resolution: std.ArrayListUnmanaged(CallResolution) = .empty,
     operator_resolution: std.ArrayListUnmanaged(?env.ResolutionRef) = .empty,
     result_type: types.TypeRef,
+    /// Read through `resultDenotes`.
+    result_denotes: ?types.Denoted = null,
+    /// The nodes whose denotation a match with a `type(T)` parameter read. No
+    /// rewrite replaces one: a name in its place could denote another type
+    /// than the expression did.
+    type_arguments: std.AutoHashMapUnmanaged(ast.Index, void) = .empty,
     /// The static type of each node, read through `nodeType`. A rewrite of a
     /// node moves or keeps it with the node.
     node_types: []types.TypeRef = &.{},
@@ -101,8 +107,21 @@ pub const Program = struct {
         return if (self.type_overlay) |*overlay| overlay.spec(ref) else self.env.types.spec(ref);
     }
 
+    /// What the result denotes, when it is a type value and a checked compile
+    /// knows: `int` for `type(1)`. Its type is a type of `env.types`, which
+    /// `typeSpec` and `formatType` of the program cannot read.
+    pub fn resultDenotes(self: *const Program) ?types.Denoted {
+        return self.result_denotes;
+    }
+
+    /// The text of a type of a node, which the caller owns.
+    pub fn formatType(self: *const Program, allocator: std.mem.Allocator, ref: types.TypeRef) std.mem.Allocator.Error![]u8 {
+        return formatTypeRef(allocator, if (self.type_overlay) |*overlay| overlay else self.env.types, ref);
+    }
+
     pub fn deinit(self: *Program) void {
         self.analysis_allocator.free(self.node_types);
+        self.type_arguments.deinit(self.analysis_allocator);
         if (self.type_overlay) |*overlay| overlay.deinit();
         for (self.prepared.items) |maybe| {
             if (maybe) |ctx| ctx.destroy(self.analysis_allocator, ctx.ptr);
@@ -223,11 +242,11 @@ pub const Program = struct {
     }
 
     fn declaresUint(self: *const Program, name: []const u8) bool {
-        const declared = self.env.lookupVar(name) orelse return false;
+        const found = self.env.findVar(name) orelse return false;
         const uint_type = self.env.types.builtins.uint_type;
-        return switch (self.env.types.spec(declared)) {
+        return switch (found.types.spec(found.decl)) {
             .wrapper => |inner| inner == uint_type,
-            else => declared == uint_type,
+            else => found.decl == uint_type,
         };
     }
 };

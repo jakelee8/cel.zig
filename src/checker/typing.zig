@@ -308,12 +308,14 @@ fn isAssignableSubstituted(comptime ErrorType: type, self: anytype, resolved_exp
     };
 }
 
-pub fn isFieldAssignmentValid(comptime ErrorType: type, self: anytype, field: *const schema.FieldDecl, expr_ty: types.TypeRef) ErrorType!bool {
+/// Whether a value of `expr_ty` can be the field of type `field_ty`, a type of
+/// the compile.
+pub fn isFieldAssignmentValid(comptime ErrorType: type, self: anytype, field_ty: types.TypeRef, encoding: schema.FieldEncoding, expr_ty: types.TypeRef) ErrorType!bool {
     const mark = self.type_mappings.mark();
-    if (try isAssignableType(ErrorType, self, field.ty, expr_ty)) return true;
+    if (try isAssignableType(ErrorType, self, field_ty, expr_ty)) return true;
     self.type_mappings.rollback(mark);
     if (self.env.types.spec(expr_ty) == .null_type) {
-        return switch (field.encoding) {
+        return switch (encoding) {
             .singular => |raw| switch (raw) {
                 .message => |name| blk: {
                     const desc = self.env.lookupMessage(name) orelse break :blk false;

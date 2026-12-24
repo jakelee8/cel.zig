@@ -101,12 +101,13 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
     const macro_name = self.ast.strings.get(call.name);
     const has_list_library = self.env.hasLibrary("cel.lib.ext.lists");
     const has_two_var_library = self.env.hasLibrary("cel.lib.ext.comprev2");
+    const is_optional_macro = self.env.optional_types and
+        (std.mem.eql(u8, macro_name, "optMap") or std.mem.eql(u8, macro_name, "optFlatMap"));
     if (!std.mem.eql(u8, macro_name, "all") and
         !std.mem.eql(u8, macro_name, "exists") and
         !std.mem.eql(u8, macro_name, "exists_one") and
         !std.mem.eql(u8, macro_name, "existsOne") and
-        !std.mem.eql(u8, macro_name, "optMap") and
-        !std.mem.eql(u8, macro_name, "optFlatMap") and
+        !is_optional_macro and
         !std.mem.eql(u8, macro_name, "filter") and
         !std.mem.eql(u8, macro_name, "map") and
         !(has_list_library and std.mem.eql(u8, macro_name, "sortBy")) and
@@ -121,7 +122,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
     const target_optional_inner = self.optionalInnerType(target_ty);
     const target_spec = self.env.types.spec(target_ty);
 
-    if (std.mem.eql(u8, macro_name, "optMap") or std.mem.eql(u8, macro_name, "optFlatMap")) {
+    if (is_optional_macro) {
         if (call.args.len != 2) return ErrorType.InvalidMacro;
         const binding_name = scope_mod.bindingRefOf(self.ast, self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
         const binding_ty = target_optional_inner orelse switch (target_spec) {

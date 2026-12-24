@@ -143,15 +143,14 @@ fn estimateCall(
     return sum.addScalar(10);
 }
 
+/// Whether the node is `s.matches(p)` or `matches(s, p)`.
 fn isMatchesCall(program: *const Program, node_index: ast.Index) bool {
-    const node = program.ast.node(node_index);
-    switch (node.data) {
-        .receiver_call => |call| {
-            const name = program.ast.strings.get(call.name);
-            return std.mem.eql(u8, name, "matches");
-        },
+    const name = switch (program.ast.node(node_index).data) {
+        .receiver_call => |call| call.name,
+        .call => |call| if (call.name.segments.len == 1) program.ast.name_segments.items[call.name.segments.start] else return false,
         else => return false,
-    }
+    };
+    return std.mem.eql(u8, program.ast.strings.get(name), "matches");
 }
 
 fn estimateMacro(

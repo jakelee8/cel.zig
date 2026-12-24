@@ -1,4 +1,4 @@
-//! The cost budget and the deadline of an evaluation.
+//! The cost budget, the deadline and the cancel flag of an evaluation.
 //!
 //! A library function gets only an allocator and its arguments, so the
 //! allocator carries the limits: `Meter.allocator` charges each allocation, and
@@ -7,7 +7,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 
-pub const Error = error{ CostBudgetExceeded, DeadlineExceeded };
+pub const Error = error{ CostBudgetExceeded, DeadlineExceeded, Cancelled };
 
 // The meter counts in bytes. In ReleaseFast on x86-64, under the "cost
 // calibration" of `zig build perf -Doptimize=ReleaseFast`, an evaluated node
@@ -16,7 +16,8 @@ pub const Error = error{ CostBudgetExceeded, DeadlineExceeded };
 // - 1 KiB compared: 200 to 700 ns. Large comparisons end later than the node
 //   count suggests, by this factor.
 // - 16 element comparisons: about 60 ns.
-// - 16 steps of a regular expression search: about 35 ns.
+// - 16 steps of a regular expression search: about 45 ns on the small engine
+//   and 45 to 75 ns on `cel.re2`, the most in its backtracker.
 // A read of a named time zone takes about 3 us.
 
 /// One unit of the budget.
@@ -24,31 +25,55 @@ pub const unit = 1024;
 /// One element comparison or one step of a regular expression search.
 pub const step = unit / 16;
 
-/// How much may be spent between two reads of the clock.
+/// How much may be spent between two reads of the clock and of the cancel
+/// flag.
 const clock_interval = 64 * unit;
+
+/// What an evaluation measures and what stops it.
+pub const Limits = struct {
+    /// The units that may be spent.
+    budget: ?u64 = null,
+    /// A time from the start. A freestanding target has no clock and no
+    /// deadline.
+    deadline_ns: ?u64 = null,
+    /// Another thread stores true to end the evaluation.
+    cancel: ?*const std.atomic.Value(bool) = null,
+    /// Receives the units that were spent, rounded up.
+    cost: ?*u64 = null,
+};
 
 pub const Meter = struct {
     child: std.mem.Allocator,
     spent: u64 = 0,
     limit: u64,
     deadline_ns: ?u64,
+    cancel: ?*const std.atomic.Value(bool),
+    cost: ?*u64,
     /// `spent` from which on `check` has something to do.
     check_at: u64 = 0,
     /// The first limit that was hit. Each later charge fails with it.
     err: ?Error = null,
 
-    /// Null when there is neither a budget nor a deadline: the evaluation then
-    /// uses `child` itself.
-    pub fn init(child: std.mem.Allocator, budget: ?u64, timeout_ns: ?u64) ?Meter {
-        // Without an OS there is no monotonic clock, and no deadline.
-        const timeout = if (comptime builtin.os.tag == .freestanding) null else timeout_ns;
-        if (budget == null and timeout == null) return null;
+    /// Null when `limits` asks for nothing: the evaluation then uses `child`
+    /// itself.
+    pub fn init(child: std.mem.Allocator, limits: Limits) ?Meter {
+        const timeout = if (comptime builtin.os.tag == .freestanding) null else limits.deadline_ns;
+        if (limits.budget == null and timeout == null and limits.cancel == null and limits.cost == null) return null;
+        // An evaluation that ends before it runs spent nothing.
+        if (limits.cost) |out| out.* = 0;
         return .{
             .child = child,
             // A part of a unit is free.
-            .limit = if (budget) |units| units *| unit +| (unit - 1) else std.math.maxInt(u64),
+            .limit = if (limits.budget) |units| units *| unit +| (unit - 1) else std.math.maxInt(u64),
             .deadline_ns = if (timeout) |ns| monotonicNowNs() +| ns else null,
+            .cancel = limits.cancel,
+            .cost = limits.cost,
         };
+    }
+
+    /// Writes what was spent to `Limits.cost`.
+    pub fn report(self: *const Meter) void {
+        if (self.cost) |out| out.* = (self.spent +| (unit - 1)) / unit;
     }
 
     /// The meter behind `from`, when it is one of a meter.
@@ -71,6 +96,10 @@ pub const Meter = struct {
         if (self.err) |err| return err;
         if (self.spent > self.limit) return self.fail(error.CostBudgetExceeded);
         self.check_at = self.limit +| 1;
+        if (self.cancel) |cancel| {
+            if (cancel.load(.monotonic)) return self.fail(error.Cancelled);
+            self.check_at = @min(self.check_at, self.spent +| clock_interval);
+        }
         if (comptime builtin.os.tag != .freestanding) {
             if (self.deadline_ns) |deadline| {
                 if (monotonicNowNs() >= deadline) return self.fail(error.DeadlineExceeded);
@@ -151,9 +180,9 @@ pub fn monotonicNowNs() u64 {
 }
 
 test "a meter charges allocations, growth and steps, and keeps the first limit" {
-    try std.testing.expect(Meter.init(std.testing.allocator, null, null) == null);
+    try std.testing.expect(Meter.init(std.testing.allocator, .{}) == null);
 
-    var meter = Meter.init(std.testing.allocator, 2, null).?;
+    var meter = Meter.init(std.testing.allocator, .{ .budget = 2 }).?;
     const allocator = meter.allocator();
     // Under one unit more than the budget is free.
     var bytes = try allocator.alloc(u8, 2 * unit);
@@ -172,6 +201,19 @@ test "a meter charges allocations, growth and steps, and keeps the first limit" 
 }
 
 test "a meter reads the clock" {
-    var meter = Meter.init(std.testing.allocator, null, 0).?;
+    var meter = Meter.init(std.testing.allocator, .{ .deadline_ns = 0 }).?;
     try std.testing.expectError(error.DeadlineExceeded, meter.spend(0));
+}
+
+test "a meter reads the cancel flag at each clock interval" {
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var cost: u64 = 99;
+    var meter = Meter.init(std.testing.allocator, .{ .cancel = &cancel, .cost = &cost }).?;
+    try std.testing.expectEqual(0, cost);
+    try meter.spend(1);
+    cancel.store(true, .monotonic);
+    try meter.spend(clock_interval - 1);
+    try std.testing.expectError(error.Cancelled, meter.spend(1));
+    meter.report();
+    try std.testing.expectEqual(65, cost);
 }

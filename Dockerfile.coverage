@@ -2,7 +2,7 @@ FROM kcov/kcov
 
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    wget xz-utils ca-certificates libc-dev \
+    wget xz-utils ca-certificates libc-dev tzdata-legacy \
     && rm -rf /var/lib/apt/lists/*
 
 RUN wget -q https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz \

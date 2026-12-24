@@ -1,6 +1,9 @@
 const std = @import("std");
 const cel_time = @import("cel_time.zig");
 const cel_env = @import("../env/env.zig");
+const decodeBase64 = @import("stdlib.zig").decodeBase64;
+const go_number = @import("../util/go_number.zig");
+const limits = @import("../eval/limits.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
 const compile_mod = @import("../compiler/compile.zig");
@@ -12,18 +15,48 @@ pub const json_library = cel_env.Library{
     .install = installJsonLibrary,
 };
 
-/// Deepest nesting of arrays and objects that `json.unmarshal` and
-/// `json.marshal` accept, so that a value that parses can be written back.
+/// Deepest nesting of arrays and objects that the functions of this library
+/// read and write, so that a value that parses can be written back.
 /// `std.json.Stringify` checks nesting up to 256.
 const max_json_depth = 250;
+
+/// The largest integer that a double holds with every smaller one.
+const max_safe_integer = 9_007_199_254_740_991;
 
 fn installJsonLibrary(environment: *cel_env.Env) !void {
     const t = environment.types.builtins;
     _ = try environment.addFunction("json.unmarshal", false, &.{t.string_type}, t.dyn_type, evalJsonUnmarshal);
-    _ = try environment.addDynamicFunction("json.marshal", false, matchMarshalJson, evalJsonMarshal);
+    _ = try environment.addDynamicFunction("json.marshal", false, matchToString, evalJsonMarshal);
+    _ = try environment.addDynamicFunction("json.encode", false, matchToString, evalJsonEncode);
+
+    const target = try environment.types.typeParamOf("T");
+    const optional_target = try environment.types.optionalOf(target);
+    inline for ([_]struct { name: []const u8, rules: Rules }{
+        .{ .name = "json.parse", .rules = .parse },
+        .{ .name = "json.parseStrict", .rules = .parse_strict },
+    }) |function| {
+        const implementation = jsonParser(function.rules);
+        // What a checked compile takes first: it binds the type to parse.
+        for ([_]types.TypeRef{ t.string_type, t.bytes_type }) |input| {
+            _ = try environment.addFunctionSignature(function.name, false, &.{
+                .{ .value = input },
+                .{ .type_value = .{ .type = target } },
+            }, .{ .value = optional_target }, implementation);
+        }
+        _ = try environment.addDynamicFunction(function.name, false, matchParse, implementation);
+    }
 }
 
-fn matchMarshalJson(environment: *const cel_env.Env, params: []const types.TypeRef) ?types.TypeRef {
+/// `json.parse(input)`, and in an unchecked compile the form with a type.
+fn matchParse(environment: *const cel_env.Env, params: []const types.TypeRef) ?types.TypeRef {
+    if (params.len != 1 and params.len != 2) return null;
+    const t = environment.types.builtins;
+    if (params[0] != t.string_type and params[0] != t.bytes_type and params[0] != t.dyn_type) return null;
+    if (params.len == 2 and params[1] != t.type_type and params[1] != t.dyn_type) return null;
+    return environment.types.optionalOf(t.dyn_type) catch null;
+}
+
+fn matchToString(environment: *const cel_env.Env, params: []const types.TypeRef) ?types.TypeRef {
     if (params.len != 1) return null;
     return environment.types.builtins.string_type;
 }
@@ -31,7 +64,7 @@ fn matchMarshalJson(environment: *const cel_env.Env, params: []const types.TypeR
 fn evalJsonUnmarshal(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1 or args[0] != .string) return value.RuntimeError.TypeMismatch;
     return parseJson(allocator, args[0].string) catch |err| switch (err) {
-        error.OutOfMemory, error.CostBudgetExceeded, error.DeadlineExceeded => |e| return e,
+        error.OutOfMemory, error.CostBudgetExceeded, error.DeadlineExceeded, error.Cancelled => |e| return e,
         else => return value.RuntimeError.TypeMismatch,
     };
 }
@@ -41,11 +74,119 @@ fn evalJsonUnmarshal(allocator: std.mem.Allocator, args: []const value.Value) ce
 fn parseJson(allocator: std.mem.Allocator, text: []const u8) !value.Value {
     var scanner = std.json.Scanner.initCompleteInput(allocator, text);
     defer scanner.deinit();
-    var reader: JsonReader = .{ .allocator = allocator, .scanner = &scanner, .max_len = text.len };
+    var reader: JsonReader = .{ .allocator = allocator, .scanner = &scanner, .max_len = text.len, .rules = .unmarshal };
     var out = try reader.read(try reader.next(), 0);
     errdefer out.deinit(allocator);
     if (try reader.next() != .end_of_document) return error.SyntaxError;
     return out;
+}
+
+const Rules = enum {
+    /// `json.unmarshal`: a number is an int, a uint or a double, and a
+    /// repeated key keeps its last value.
+    unmarshal,
+    /// `json.parse`: the number types of cel-go, an int or else a double.
+    parse,
+    /// `json.parseStrict`: `parse`, and a repeated key is no JSON.
+    parse_strict,
+};
+
+/// The type names that `json.parse` converts to.
+const Target = enum { bool, int, uint, double, string, bytes, null_type, list, map, timestamp, duration };
+
+const targets = std.StaticStringMap(Target).initComptime(.{
+    .{ "bool", .bool },
+    .{ "int", .int },
+    .{ "uint", .uint },
+    .{ "double", .double },
+    .{ "string", .string },
+    .{ "bytes", .bytes },
+    .{ "null_type", .null_type },
+    .{ "list", .list },
+    .{ "map", .map },
+    .{ "google.protobuf.Timestamp", .timestamp },
+    .{ "google.protobuf.Duration", .duration },
+});
+
+/// An optional of what the first argument says as JSON, as the type that the
+/// second names when there is one. None when the text is no JSON or does not
+/// convert.
+fn jsonParser(comptime rules: Rules) cel_env.FunctionImpl {
+    return &struct {
+        fn parse(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+            if (args.len != 1 and args.len != 2) return value.RuntimeError.TypeMismatch;
+            const target: ?Target = if (args.len == 1) null else blk: {
+                if (args[1] != .type_name) return value.RuntimeError.TypeMismatch;
+                // No function reaches the fields of a message.
+                break :blk targets.get(args[1].type_name) orelse return value.RuntimeError.TypeMismatch;
+            };
+            const text = switch (args[0]) {
+                .string => |text| text,
+                .bytes => |data| if (std.unicode.utf8ValidateSlice(data)) data else return value.optionalNone(),
+                else => return value.RuntimeError.TypeMismatch,
+            };
+            const found = parseAs(allocator, text, target, rules) catch |err| switch (err) {
+                error.OutOfMemory, error.CostBudgetExceeded, error.DeadlineExceeded, error.Cancelled => |e| return e,
+                else => return value.optionalNone(),
+            };
+            return value.optionalSomeOwned(allocator, found orelse return value.optionalNone());
+        }
+    }.parse;
+}
+
+/// The value of `text`, converted to `target` when there is one. Null when it
+/// does not convert, and an error when it is no JSON.
+fn parseAs(allocator: std.mem.Allocator, text: []const u8, target: ?Target, rules: Rules) !?value.Value {
+    // cel-go reads an unpaired surrogate as U+FFFD, and the scanner rejects it.
+    const paired = if (rules == .parse) try pairSurrogates(allocator, text) else null;
+    defer if (paired) |copy| allocator.free(copy);
+    const input = paired orelse text;
+
+    var scanner = std.json.Scanner.initCompleteInput(allocator, input);
+    defer scanner.deinit();
+    var reader: JsonReader = .{ .allocator = allocator, .scanner = &scanner, .max_len = input.len, .rules = rules };
+    const first = try reader.next();
+    var out: value.Value = if (target) |wanted|
+        try reader.convert(first, wanted) orelse return null
+    else
+        try reader.read(first, 0);
+    errdefer out.deinit(allocator);
+    if (try reader.next() != .end_of_document) return error.SyntaxError;
+    return out;
+}
+
+/// A copy of `text` with `\ufffd` in place of each surrogate escape that has no
+/// partner, or null when there is none.
+fn pairSurrogates(allocator: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!?[]u8 {
+    var copy: ?[]u8 = null;
+    var i: usize = 0;
+    while (std.mem.findScalarPos(u8, text, i, '\\')) |at| {
+        const first = escapedUnit(text[at..]) orelse {
+            i = @min(at + 2, text.len);
+            continue;
+        };
+        i = at + 6;
+        if (first < 0xD800 or first > 0xDFFF) continue;
+        if (first <= 0xDBFF) {
+            if (escapedUnit(text[i..])) |second| {
+                if (second >= 0xDC00 and second <= 0xDFFF) {
+                    i += 6;
+                    continue;
+                }
+            }
+        }
+        if (copy == null) copy = try allocator.dupe(u8, text);
+        @memcpy(copy.?[at + 2 ..][0..4], "fffd");
+    }
+    return copy;
+}
+
+/// The code unit of a `\uXXXX` escape at the start of `text`.
+fn escapedUnit(text: []const u8) ?u16 {
+    if (text.len < 6 or text[0] != '\\' or text[1] != 'u') return null;
+    var unit: u16 = 0;
+    for (text[2..6]) |digit| unit = unit * 16 + (std.fmt.charToDigit(digit, 16) catch return null);
+    return unit;
 }
 
 const JsonReader = struct {
@@ -53,6 +194,56 @@ const JsonReader = struct {
     scanner: *std.json.Scanner,
     /// No string or number is longer than the text.
     max_len: usize,
+    rules: Rules,
+
+    /// The value that starts with `token` as a `target`, by the rules of
+    /// cel-go. Null when it is none.
+    fn convert(self: JsonReader, token: std.json.Token, target: Target) !?value.Value {
+        const text: []const u8, const quoted: bool = switch (token) {
+            .string => |chars| .{ chars, true },
+            .allocated_string => |chars| .{ chars, true },
+            .number => |digits| .{ digits, false },
+            .allocated_number => |digits| .{ digits, false },
+            .true, .false => return if (target == .bool) .{ .bool = token == .true } else null,
+            .null => return if (target == .null_type) .null else null,
+            .array_begin => return if (target == .list) try self.read(token, 0) else null,
+            .object_begin => return if (target == .map) try self.read(token, 0) else null,
+            else => return error.SyntaxError,
+        };
+        defer switch (token) {
+            .allocated_string, .allocated_number => self.allocator.free(text),
+            else => {},
+        };
+        switch (target) {
+            .bool, .null_type, .list, .map => return null,
+            .string => return if (quoted) try value.string(self.allocator, text) else null,
+            // A 64-bit integer and a double can be written as a string.
+            .int, .uint => {
+                if (quoted and !try isNumber(self.allocator, text)) return null;
+                const integer = decimalInteger(text) orelse return null;
+                return if (target == .int)
+                    .{ .int = std.math.cast(i64, integer) orelse return null }
+                else
+                    .{ .uint = std.math.cast(u64, integer) orelse return null };
+            },
+            .double => {
+                if (quoted) {
+                    if (std.mem.eql(u8, text, "NaN")) return .{ .double = std.math.nan(f64) };
+                    if (std.mem.eql(u8, text, "Infinity")) return .{ .double = std.math.inf(f64) };
+                    if (std.mem.eql(u8, text, "-Infinity")) return .{ .double = -std.math.inf(f64) };
+                    if (!try isNumber(self.allocator, text)) return null;
+                }
+                // A JSON number is a number of Go, and one beyond the range is none.
+                return .{ .double = try go_number.parseFloat(self.allocator, text) orelse return null };
+            },
+            .bytes => {
+                if (!quoted) return null;
+                return .{ .bytes = try decodeBase64(self.allocator, std.base64.standard, text) orelse return null };
+            },
+            .timestamp => return if (quoted) .{ .timestamp = try timestampOf(self.allocator, text) orelse return null } else null,
+            .duration => return if (quoted) .{ .duration = cel_time.parseDuration(text) catch return null } else null,
+        }
+    }
 
     fn next(self: JsonReader) !std.json.Token {
         return self.scanner.nextAllocMax(self.allocator, .alloc_if_needed, self.max_len);
@@ -65,10 +256,10 @@ const JsonReader = struct {
             .null => return .null,
             .true => return .{ .bool = true },
             .false => return .{ .bool = false },
-            .number => |digits| return numberValue(digits),
+            .number => |digits| return self.numberOf(digits),
             .allocated_number => |digits| {
                 defer self.allocator.free(digits);
-                return numberValue(digits);
+                return self.numberOf(digits);
             },
             .string => |chars| return value.string(self.allocator, chars),
             .allocated_string => |chars| return .{ .string = chars },
@@ -113,10 +304,23 @@ const JsonReader = struct {
         return out;
     }
 
+    fn numberOf(self: JsonReader, digits: []const u8) !value.Value {
+        if (self.rules == .unmarshal) return numberValue(digits);
+        if (std.fmt.parseInt(i64, digits, 10)) |i| return .{ .int = i } else |_| {}
+        // Beyond the range of a double it is an infinity.
+        return .{ .double = try std.fmt.parseFloat(f64, digits) };
+    }
+
     /// A repeated key stays where it first appeared, with its last value.
     fn keepLastOfEachKey(self: JsonReader, entries: *std.ArrayListUnmanaged(value.MapEntry)) !void {
         const group = try value.firstOfEachKey(value.MapEntry, self.allocator, entries.items, entryKey);
         defer self.allocator.free(group);
+        if (self.rules == .parse_strict) {
+            // Nothing was moved yet: the caller frees every entry.
+            for (group, 0..) |first, i| {
+                if (first != i) return error.DuplicateKey;
+            }
+        }
         // The first entry of a key comes before the others. Its `group` then
         // holds the place where it was kept.
         var kept: u32 = 0;
@@ -140,6 +344,58 @@ const JsonReader = struct {
         return entry.key.string;
     }
 };
+
+/// Whether `text` is one JSON number and nothing else.
+fn isNumber(allocator: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!bool {
+    if (text.len == 0 or !std.ascii.isDigit(text[text.len - 1])) return false;
+    if (text[0] != '-' and !std.ascii.isDigit(text[0])) return false;
+    return std.json.Scanner.validate(allocator, text);
+}
+
+/// The integer that a JSON number is, such as 100 for `1e2` and `100.0`, with
+/// no rounding. Null when it is none, or beyond `i128`.
+fn decimalInteger(text: []const u8) ?i128 {
+    const exponent_at = std.mem.findAny(u8, text, "eE") orelse text.len;
+    const exponent: i64 = if (exponent_at == text.len) 0 else go_number.parseInt(i32, text[exponent_at + 1 ..]) catch return null;
+    const negative = text[0] == '-';
+    const mantissa = text[@intFromBool(negative)..exponent_at];
+    const point = std.mem.findScalar(u8, mantissa, '.') orelse mantissa.len;
+    const fraction = mantissa[@min(point + 1, mantissa.len)..];
+    // The digits beyond the point after the exponent moved it have to be zero.
+    var scale = exponent - @as(i64, @intCast(fraction.len));
+    var out: i128 = 0;
+    var remaining = point + fraction.len;
+    for ([_][]const u8{ mantissa[0..point], fraction }) |part| {
+        for (part) |digit| {
+            if (scale < 0 and remaining <= -scale) {
+                if (digit != '0') return null;
+            } else {
+                out = std.math.add(i128, std.math.mul(i128, out, 10) catch return null, digit - '0') catch return null;
+            }
+            remaining -= 1;
+        }
+    }
+    if (out != 0) {
+        while (scale > 0) : (scale -= 1) out = std.math.mul(i128, out, 10) catch return null;
+    }
+    return if (negative) -out else out;
+}
+
+/// A timestamp as cel-go reads it from a string: RFC 3339, or seconds since
+/// the epoch.
+fn timestampOf(gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!?cel_time.Timestamp {
+    const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
+    if (cel_time.parseTimestamp(trimmed)) |parsed| return parsed else |_| {}
+    if (go_number.parseInt(i64, trimmed)) |seconds| {
+        return cel_time.Timestamp.fromComponents(seconds, 0) catch null;
+    } else |_| {}
+    const number = try go_number.parseFloat(gpa, trimmed) orelse return null;
+    const limit: f64 = @floatFromInt(cel_time.timestamp_max_seconds);
+    if (!(@abs(number) <= limit)) return null;
+    const seconds: i64 = @intFromFloat(number);
+    const nanos: i64 = @intFromFloat((number - @as(f64, @floatFromInt(seconds))) * cel_time.nanos_per_second);
+    return cel_time.Timestamp.fromComponents(seconds, nanos) catch null;
+}
 
 /// The value of a JSON number, as `std.json.Value` reads it.
 fn numberValue(digits: []const u8) !value.Value {
@@ -172,6 +428,193 @@ fn evalJsonMarshal(allocator: std.mem.Allocator, args: []const value.Value) cel_
     };
 
     return .{ .string = try writer.toOwnedSlice() };
+}
+
+/// `json.encode`: JSON as cel-go writes it.
+fn evalJsonEncode(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+    if (args.len != 1) return value.RuntimeError.TypeMismatch;
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
+    encode(allocator, &writer.writer, args[0], 0) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        error.CostBudgetExceeded, error.DeadlineExceeded, error.Cancelled => |e| return e,
+        error.UnsupportedJsonValue => return value.RuntimeError.TypeMismatch,
+    };
+    return .{ .string = try writer.toOwnedSlice() };
+}
+
+fn encode(
+    allocator: std.mem.Allocator,
+    out: *std.Io.Writer,
+    v: value.Value,
+    depth: u32,
+) (JsonStringifyError || limits.Error)!void {
+    if (depth >= max_json_depth and (v == .list or v == .map or v == .message)) return error.UnsupportedJsonValue;
+    switch (v) {
+        .null => try out.writeAll("null"),
+        .bool => |b| try out.writeAll(if (b) "true" else "false"),
+        // Beyond the integers that a double holds, a number is a string.
+        .int => |i| if (i >= -max_safe_integer and i <= max_safe_integer)
+            try out.print("{d}", .{i})
+        else
+            try out.print("\"{d}\"", .{i}),
+        .uint => |u| if (u <= max_safe_integer) try out.print("{d}", .{u}) else try out.print("\"{d}\"", .{u}),
+        .double => |d| try encodeDouble(out, d),
+        .string => |s| try encodeString(out, s),
+        .bytes => |data| {
+            try out.writeByte('"');
+            try std.base64.standard.Encoder.encodeWriter(out, data);
+            try out.writeByte('"');
+        },
+        .timestamp => |ts| {
+            const fields = cel_time.timestampFields(ts, null) catch return error.UnsupportedJsonValue;
+            try out.print("\"{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}", .{
+                @as(u32, @intCast(fields.year)),
+                fields.month,
+                fields.day,
+                fields.hour,
+                fields.minute,
+                fields.second,
+            });
+            try encodeFraction(out, ts.nanos);
+            try out.writeAll("Z\"");
+        },
+        .duration => |dur| {
+            const negative = dur.seconds < 0 or dur.nanos < 0;
+            try out.print("\"{s}{d}", .{ if (negative) "-" else "", @abs(dur.seconds) });
+            try encodeFraction(out, @abs(dur.nanos));
+            try out.writeAll("s\"");
+        },
+        .enum_value => |enum_value| try out.print("{d}", .{enum_value.value}),
+        .optional => |opt| if (opt.value) |inner| try encode(allocator, out, inner.*, depth) else try out.writeAll("null"),
+        .list => |items| {
+            try out.writeByte('[');
+            for (items.items, 0..) |item, i| {
+                if (i != 0) try out.writeByte(',');
+                try encode(allocator, out, item, depth + 1);
+            }
+            try out.writeByte(']');
+        },
+        .map => |entries| {
+            try checkMemberNames(allocator, entries.items);
+            try out.writeByte('{');
+            for (entries.items, 0..) |entry, i| {
+                if (i != 0) try out.writeByte(',');
+                switch (entry.key) {
+                    .string => |s| try encodeString(out, s),
+                    .int => |n| try out.print("\"{d}\"", .{n}),
+                    .uint => |n| try out.print("\"{d}\"", .{n}),
+                    .bool => |b| try out.writeAll(if (b) "\"true\"" else "\"false\""),
+                    else => return error.UnsupportedJsonValue,
+                }
+                try out.writeByte(':');
+                try encode(allocator, out, entry.value, depth + 1);
+            }
+            try out.writeByte('}');
+        },
+        .message => |msg| {
+            try out.writeByte('{');
+            for (msg.fields.items, 0..) |field, i| {
+                if (i != 0) try out.writeByte(',');
+                try encodeString(out, field.name);
+                try out.writeByte(':');
+                try encode(allocator, out, field.value, depth + 1);
+            }
+            try out.writeByte('}');
+        },
+        .host, .unknown, .type_name => return error.UnsupportedJsonValue,
+    }
+}
+
+/// Fails when two keys of a map are written as one name, such as `1` and
+/// `'1'`. Keys that are all strings differ.
+fn checkMemberNames(allocator: std.mem.Allocator, entries: []const value.MapEntry) (JsonStringifyError || limits.Error)!void {
+    for (entries) |entry| {
+        if (entry.key != .string) break;
+    } else return;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const names = try arena.allocator().alloc([]const u8, entries.len);
+    for (names, entries) |*name, entry| name.* = switch (entry.key) {
+        .string => |s| s,
+        .int => |n| try std.fmt.allocPrint(arena.allocator(), "{d}", .{n}),
+        .uint => |n| try std.fmt.allocPrint(arena.allocator(), "{d}", .{n}),
+        .bool => |b| if (b) "true" else "false",
+        else => return error.UnsupportedJsonValue,
+    };
+    const same = struct {
+        fn name(text: []const u8) []const u8 {
+            return text;
+        }
+    };
+    const group = try value.firstOfEachKey([]const u8, allocator, names, same.name);
+    defer allocator.free(group);
+    for (group, 0..) |first, i| {
+        if (first != i) return error.UnsupportedJsonValue;
+    }
+}
+
+/// A double as Go's `encoding/json` writes it, and NaN and the infinities as
+/// the strings of the protobuf JSON mapping.
+fn encodeDouble(out: *std.Io.Writer, d: f64) std.Io.Writer.Error!void {
+    if (std.math.isNan(d)) return out.writeAll("\"NaN\"");
+    if (std.math.isInf(d)) return out.writeAll(if (d > 0) "\"Infinity\"" else "\"-Infinity\"");
+    const magnitude = @abs(d);
+    if (magnitude == 0 or (magnitude >= 1e-6 and magnitude < 1e21)) return out.print("{d}", .{d});
+    var buffer: [32]u8 = undefined;
+    const text = std.fmt.bufPrint(&buffer, "{e}", .{d}) catch unreachable;
+    const exponent = std.mem.findScalar(u8, text, 'e').? + 1;
+    try out.writeAll(text[0..exponent]);
+    if (text[exponent] != '-') try out.writeByte('+');
+    try out.writeAll(text[exponent..]);
+}
+
+/// A string as Go's `encoding/json` writes it, which also escapes what HTML
+/// and JavaScript read.
+fn encodeString(out: *std.Io.Writer, text: []const u8) JsonStringifyError!void {
+    if (!std.unicode.utf8ValidateSlice(text)) return error.UnsupportedJsonValue;
+    try out.writeByte('"');
+    var written: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const byte = text[i];
+        var length: usize = 1;
+        const escape: []const u8 = switch (byte) {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            '<' => "\\u003c",
+            '>' => "\\u003e",
+            '&' => "\\u0026",
+            0...0x07, 0x0b, 0x0e...0x1f => "",
+            // U+2028 and U+2029.
+            0xe2 => if (text[i + 1] == 0x80 and (text[i + 2] == 0xa8 or text[i + 2] == 0xa9)) blk: {
+                length = 3;
+                break :blk if (text[i + 2] == 0xa8) "\\u2028" else "\\u2029";
+            } else continue,
+            else => continue,
+        };
+        try out.writeAll(text[written..i]);
+        if (escape.len == 0) try out.print("\\u00{x:0>2}", .{byte}) else try out.writeAll(escape);
+        i += length - 1;
+        written = i + 1;
+    }
+    try out.writeAll(text[written..]);
+    try out.writeByte('"');
+}
+
+/// The fraction of a second in 3, 6 or 9 digits, as the protobuf JSON mapping
+/// writes it.
+fn encodeFraction(out: *std.Io.Writer, nanos: u32) std.Io.Writer.Error!void {
+    if (nanos == 0) return;
+    if (nanos % 1_000_000 == 0) return out.print(".{d:0>3}", .{nanos / 1_000_000});
+    if (nanos % 1_000 == 0) return out.print(".{d:0>6}", .{nanos / 1_000});
+    try out.print(".{d:0>9}", .{nanos});
 }
 
 const JsonStringifyError = error{ UnsupportedJsonValue, WriteFailed } || std.mem.Allocator.Error;

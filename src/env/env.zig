@@ -1,6 +1,9 @@
 const std = @import("std");
 const ast = @import("../parse/ast.zig");
 const checker = @import("../checker/check.zig");
+const macro_mod = @import("../parse/macro.zig");
+const parser = @import("../parse/parser.zig");
+const validate = @import("../checker/validate.zig");
 const schema = @import("schema.zig");
 const types = @import("types.zig");
 const value = @import("value.zig");
@@ -9,13 +12,14 @@ pub const EvalError = std.mem.Allocator.Error || value.RuntimeError || error{
     UndefinedVariable,
     CostBudgetExceeded,
     DeadlineExceeded,
+    Cancelled,
 };
 
 /// Whether `err` says that the host could not compute, not that the expression
 /// is wrong. Such an error never becomes a value or a CEL error.
 pub fn isResourceError(err: anyerror) bool {
     return switch (err) {
-        error.OutOfMemory, error.CostBudgetExceeded, error.DeadlineExceeded => true,
+        error.OutOfMemory, error.CostBudgetExceeded, error.DeadlineExceeded, error.Cancelled => true,
         else => false,
     };
 }
@@ -31,6 +35,25 @@ pub const Overload = struct {
     params: []types.TypeRef,
     result: types.TypeRef,
     implementation: FunctionImpl,
+    /// For each parameter what the type value of a `type(T)` one denotes, null
+    /// for a value. Empty when all are values.
+    denoted_params: []const ?types.Denoted = &.{},
+    /// What a result of type `type` denotes.
+    result_denoted: ?types.Denoted = null,
+
+    /// Whether a type value takes part in the declaration.
+    pub fn hasTypeValues(self: *const Overload) bool {
+        return self.denoted_params.len != 0 or self.result_denoted != null;
+    }
+};
+
+/// A parameter or the result of a function declaration.
+pub const Param = union(enum) {
+    /// A value of the type.
+    value: types.TypeRef,
+    /// A type value that denotes the type: `type(T)`, or `type(type(T))` with
+    /// a depth of 2.
+    type_value: types.Denoted,
 };
 
 pub const DynamicMatcher = *const fn (
@@ -60,12 +83,25 @@ pub const PreparedContext = struct {
     destroy: *const fn (std.mem.Allocator, *anyopaque) void,
 };
 
+/// Which dynamic functions a lookup takes first. It goes through the whole
+/// chain of environments once for each rank, so a function of one rank is in
+/// front of every function of a later rank, in every order of declaration.
+pub const Rank = enum {
+    /// A function of the host or of a library.
+    ordinary,
+    /// A library that replaces a function of the standard library.
+    engine,
+    /// A function of the standard library that a library can replace.
+    default,
+};
+
 pub const DynamicFunction = struct {
     name: []const u8,
     receiver_style: bool,
     match: DynamicMatcher,
     implementation: FunctionImpl,
     precompile: ?Precompile = null,
+    rank: Rank = .ordinary,
 };
 
 pub const ResolutionRef = struct {
@@ -85,6 +121,7 @@ pub const EnumMode = enum {
 
 pub const EnumValueDecl = types.EnumValueDecl;
 pub const EnumDecl = types.EnumDecl;
+pub const Declared = types.Declared;
 
 pub const Constant = struct {
     ty: types.TypeRef,
@@ -116,6 +153,57 @@ pub const EnvOption = union(enum) {
         fields: []const types.ObjectField,
     },
     custom_types: *types.TypeProvider,
+    /// A qualified name whose last segment then stands for it.
+    abbreviation: []const u8,
+    validators: []const validate.Validator,
+    parse_limits: parser.Limits,
+    optional_types: bool,
+    macro: macro_mod.Macro,
+};
+
+/// The prefixes to try for a name, most qualified first. The empty one stands
+/// for the name as it is written.
+pub const Prefixes = struct {
+    at: ?[]const u8,
+    /// Whether the parents of `at` follow it, down to the empty prefix.
+    parents: bool = false,
+
+    pub fn next(self: *Prefixes) ?[]const u8 {
+        const prefix = self.at orelse return null;
+        self.at = if (self.parents and prefix.len != 0)
+            prefix[0 .. std.mem.lastIndexOfScalar(u8, prefix, '.') orelse 0]
+        else
+            null;
+        return prefix;
+    }
+};
+
+/// The full names to look up for a name: each prefix joined with it.
+pub const Candidates = struct {
+    prefixes: Prefixes,
+    name: []const u8,
+    short: [256]u8 = undefined,
+    long: std.ArrayListUnmanaged(u8) = .empty,
+
+    pub fn deinit(self: *Candidates, allocator: std.mem.Allocator) void {
+        self.long.deinit(allocator);
+    }
+
+    /// The next full name, which is valid until the next call. Only a name
+    /// above 256 bytes uses `allocator`.
+    pub fn next(self: *Candidates, allocator: std.mem.Allocator) std.mem.Allocator.Error!?[]const u8 {
+        const prefix = self.prefixes.next() orelse return null;
+        if (prefix.len == 0) return self.name;
+        const len = prefix.len + 1 + self.name.len;
+        const out = if (len <= self.short.len) self.short[0..len] else blk: {
+            try self.long.resize(allocator, len);
+            break :blk self.long.items;
+        };
+        @memcpy(out[0..prefix.len], prefix);
+        out[prefix.len] = '.';
+        @memcpy(out[prefix.len + 1 ..], self.name);
+        return out;
+    }
 };
 
 pub const Env = struct {
@@ -130,6 +218,16 @@ pub const Env = struct {
     overloads: std.ArrayListUnmanaged(Overload) = .empty,
     dynamic_functions: std.ArrayListUnmanaged(DynamicFunction) = .empty,
     libraries: std.StringHashMapUnmanaged(void) = .empty,
+    /// The qualified name of each abbreviation, under its last segment.
+    abbreviations: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Run by a checked compile after those of the parents.
+    validators: std.ArrayListUnmanaged(validate.Validator) = .empty,
+    parse_limits: parser.Limits = .{},
+    optional_types: bool = true,
+    /// The first that takes a call expands it: this environment's own, the
+    /// first `own_macros`, and then those of its parent.
+    macros: std.ArrayListUnmanaged(macro_mod.Macro) = .empty,
+    own_macros: usize = 0,
 
     pub fn initDefault(allocator: std.mem.Allocator) !Env {
         return init(allocator, &.{});
@@ -174,6 +272,11 @@ pub const Env = struct {
                 .container => |scope| try environment.setContainer(scope),
                 .enum_mode => |mode| environment.setEnumMode(mode),
                 .custom_types => {},
+                .abbreviation => |qualified| try environment.addAbbreviation(qualified),
+                .validators => |validators| try environment.addValidators(validators),
+                .parse_limits => |limits| environment.setParseLimits(limits),
+                .optional_types => |enabled| environment.setOptionalTypes(enabled),
+                .macro => |declared| try environment.addMacro(declared),
             }
         }
 
@@ -198,6 +301,9 @@ pub const Env = struct {
     pub fn extend(self: *const Env, allocator: std.mem.Allocator) !Env {
         const container = if (self.container) |name| try allocator.dupe(u8, name) else null;
         errdefer if (container) |name| allocator.free(name);
+        // The names stay the parent's.
+        var macros = try self.macros.clone(allocator);
+        errdefer macros.deinit(allocator);
         const child_types = try allocator.create(types.TypeProvider);
         child_types.* = self.types.extend(allocator);
 
@@ -208,6 +314,9 @@ pub const Env = struct {
             .parent = self,
             .enum_mode = self.enum_mode,
             .container = container,
+            .parse_limits = self.parse_limits,
+            .optional_types = self.optional_types,
+            .macros = macros,
         };
     }
 
@@ -230,6 +339,7 @@ pub const Env = struct {
         for (self.overloads.items) |overload| {
             self.allocator.free(overload.name);
             self.allocator.free(overload.params);
+            self.allocator.free(overload.denoted_params);
         }
         self.overloads.deinit(self.allocator);
         for (self.dynamic_functions.items) |fn_decl| {
@@ -241,6 +351,12 @@ pub const Env = struct {
             self.allocator.free(entry.key_ptr.*);
         }
         self.libraries.deinit(self.allocator);
+        var abbreviations_it = self.abbreviations.valueIterator();
+        while (abbreviations_it.next()) |qualified| self.allocator.free(qualified.*);
+        self.abbreviations.deinit(self.allocator);
+        self.validators.deinit(self.allocator);
+        for (self.macros.items[0..self.own_macros]) |declared| self.allocator.free(declared.name);
+        self.macros.deinit(self.allocator);
         if (self.owns_types) {
             self.types.deinit();
             self.allocator.destroy(self.types);
@@ -252,6 +368,9 @@ pub const Env = struct {
     }
 
     pub fn setContainer(self: *Env, scope: ?[]const u8) !void {
+        if (scope) |name| {
+            if (self.expansionOf(name) != null) return error.InvalidAbbreviation;
+        }
         if (self.container) |existing| {
             self.allocator.free(existing);
             self.container = null;
@@ -259,6 +378,125 @@ pub const Env = struct {
         if (scope) |name| {
             self.container = try self.allocator.dupe(u8, name);
         }
+    }
+
+    /// Makes the last segment of `qualified` stand for it: a relative name
+    /// that starts with that segment is looked up under the rest only.
+    pub fn addAbbreviation(self: *Env, qualified: []const u8) !void {
+        var segments = std.mem.splitScalar(u8, qualified, '.');
+        var count: usize = 0;
+        var short: []const u8 = "";
+        while (segments.next()) |segment| : (count += 1) {
+            if (segment.len == 0) return error.InvalidAbbreviation;
+            short = segment;
+        }
+        if (count < 2) return error.InvalidAbbreviation;
+        if (self.container) |scope| {
+            if (std.mem.eql(u8, firstSegment(scope), short)) return error.InvalidAbbreviation;
+        }
+        if (self.abbreviations.get(short)) |existing| {
+            if (std.mem.eql(u8, existing, qualified)) return;
+            return error.AbbreviationExists;
+        }
+        const owned = try self.allocator.dupe(u8, qualified);
+        errdefer self.allocator.free(owned);
+        try self.abbreviations.put(self.allocator, owned[owned.len - short.len ..], owned);
+    }
+
+    /// The prefix that an abbreviation gives `name`, if its first segment is
+    /// one. This environment's own come before its parent's.
+    fn expansionOf(self: *const Env, name: []const u8) ?[]const u8 {
+        var scope: ?*const Env = self;
+        while (scope) |current| : (scope = current.parent) {
+            if (current.abbreviations.count() == 0) continue;
+            const first = firstSegment(name);
+            if (current.abbreviations.get(first)) |qualified| return qualified[0 .. qualified.len - first.len - 1];
+        }
+        return null;
+    }
+
+    /// The prefixes that a lookup of `name` tries. A name with a leading dot
+    /// is absolute and stands for itself.
+    pub fn prefixes(self: *const Env, name: []const u8, absolute: bool) Prefixes {
+        if (absolute) return .{ .at = "" };
+        if (self.expansionOf(name)) |prefix| return .{ .at = prefix };
+        return .{ .at = self.container orelse "", .parents = true };
+    }
+
+    pub fn candidates(self: *const Env, name: []const u8, absolute: bool) Candidates {
+        return .{ .prefixes = self.prefixes(name, absolute), .name = name };
+    }
+
+    /// Whether a relative `name` stands for itself where nothing declares it:
+    /// an abbreviated one never does.
+    pub fn standsForItself(self: *const Env, name: []const u8, absolute: bool) bool {
+        return absolute or self.expansionOf(name) == null;
+    }
+
+    /// Whether a relative name can mean more than itself here.
+    pub fn qualifiesNames(self: *const Env) bool {
+        var scope: ?*const Env = self;
+        while (scope) |current| : (scope = current.parent) {
+            if (current.abbreviations.count() != 0) return true;
+            if (current.container) |name| {
+                if (name.len != 0) return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn addValidators(self: *Env, validators: []const validate.Validator) !void {
+        try self.validators.appendSlice(self.allocator, validators);
+    }
+
+    pub fn setParseLimits(self: *Env, limits: parser.Limits) void {
+        self.parse_limits = limits;
+    }
+
+    pub fn setOptionalTypes(self: *Env, enabled: bool) void {
+        self.optional_types = enabled;
+    }
+
+    /// Declares a macro. It comes before those of the parents, and one for an
+    /// exact argument count before one for any count.
+    pub fn addMacro(self: *Env, declared: macro_mod.Macro) !void {
+        if (macro_mod.isStandardName(declared.name)) return error.MacroExists;
+        for (self.macros.items[0..self.own_macros]) |existing| {
+            if (existing.receiver == declared.receiver and existing.args == declared.args and
+                std.mem.eql(u8, existing.name, declared.name)) return error.MacroExists;
+        }
+        var owned = declared;
+        owned.name = try self.allocator.dupe(u8, declared.name);
+        errdefer self.allocator.free(owned.name);
+        try self.macros.insert(self.allocator, if (declared.args == null) self.own_macros else 0, owned);
+        self.own_macros += 1;
+    }
+
+    /// The options of a compile from source.
+    pub fn parserOptions(self: *const Env) parser.Options {
+        return .{ .limits = self.parse_limits, .optional_types = self.optional_types, .macros = self.macros.items };
+    }
+
+    /// Whether a lookup that starts here may find a function with these types
+    /// of `owner`. Without optional types none that holds one is found.
+    pub fn admits(self: *const Env, owner: *const types.TypeProvider, params: []const types.TypeRef, result: types.TypeRef) bool {
+        if (self.optional_types) return true;
+        for (params) |param| {
+            if (holdsOptional(owner, param)) return false;
+        }
+        return !holdsOptional(owner, result);
+    }
+
+    /// `admits` for an overload of `owner`, with what its type values denote.
+    pub fn admitsOverload(self: *const Env, owner: *const types.TypeProvider, overload: *const Overload) bool {
+        if (!self.admits(owner, overload.params, overload.result)) return false;
+        if (self.optional_types) return true;
+        for (overload.denoted_params) |param| {
+            if (param) |denoted| {
+                if (holdsOptional(owner, denoted.type)) return false;
+            }
+        }
+        return if (overload.result_denoted) |denoted| !holdsOptional(owner, denoted.type) else true;
     }
 
     pub fn addHostType(self: *Env, name: []const u8) !types.TypeRef {
@@ -273,7 +511,7 @@ pub const Env = struct {
         const enum_ty = try self.types.addEnum(name);
         if (self.enum_mode == .strong) {
             // Only add the const if we haven't already (avoid double-add on idempotent calls)
-            if (self.lookupConst(name) == null) {
+            if (self.findConst(name) == null) {
                 try self.addConst(name, self.types.builtins.type_type, try value.typeNameValue(self.allocator, name));
             }
         }
@@ -308,8 +546,18 @@ pub const Env = struct {
         gop.value_ptr.* = ty;
     }
 
+    /// The type of the variable as a type of this environment, which the
+    /// lookup adds when only a parent has it: for the time in which a host
+    /// declares. Null, with `types.alloc_failed` set, when there is no memory
+    /// to add it.
     pub fn lookupVar(self: *const Env, name: []const u8) ?types.TypeRef {
-        return self.variables.get(name) orelse if (self.parent) |parent| parent.lookupVar(name) else null;
+        const found = self.findVar(name) orelse return null;
+        return self.types.import(found.types, found.decl) catch null;
+    }
+
+    pub fn findVar(self: *const Env, name: []const u8) ?Declared(types.TypeRef) {
+        if (self.variables.get(name)) |ty| return .{ .types = self.types, .decl = ty };
+        return if (self.parent) |parent| parent.findVar(name) else null;
     }
 
     /// Takes ownership of `constant`, also when it fails. It replaces a
@@ -330,96 +578,103 @@ pub const Env = struct {
         gop.value_ptr.* = .{ .ty = ty, .value = constant };
     }
 
+    /// The constant with its type as a type of this environment, as
+    /// `lookupVar` gives it.
     pub fn lookupConst(self: *const Env, name: []const u8) ?Constant {
-        return self.constants.get(name) orelse if (self.parent) |parent| parent.lookupConst(name) else null;
+        const found = self.findConst(name) orelse return null;
+        var constant = found.decl;
+        constant.ty = self.types.import(found.types, constant.ty) catch return null;
+        return constant;
     }
 
+    pub fn findConst(self: *const Env, name: []const u8) ?Declared(Constant) {
+        if (self.constants.get(name)) |constant| return .{ .types = self.types, .decl = constant };
+        return if (self.parent) |parent| parent.findConst(name) else null;
+    }
+
+    /// The type of the enum is a number of the environment that holds it.
     pub fn lookupEnum(self: *const Env, name: []const u8) ?*const EnumDecl {
         return self.types.lookupEnum(name);
     }
 
+    pub fn findEnum(self: *const Env, name: []const u8) ?Declared(*const EnumDecl) {
+        return self.types.findEnum(name);
+    }
+
+    /// `lookupVar` under each prefix of `name`.
     pub fn lookupVarScoped(
         self: *const Env,
         allocator: std.mem.Allocator,
         name: []const u8,
         absolute: bool,
     ) !?types.TypeRef {
-        var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer candidate_storage.deinit(allocator);
-        var small_buffer: [256]u8 = undefined;
-
-        if (!absolute and self.container != null and self.container.?.len != 0) {
-            var prefix_len = self.container.?.len;
-            while (true) {
-                const candidate = try buildScopedName(
-                    allocator,
-                    &candidate_storage,
-                    small_buffer[0..],
-                    self.container.?[0..prefix_len],
-                    name,
-                );
-                if (self.lookupVar(candidate)) |resolved| return resolved;
-
-                prefix_len = std.mem.lastIndexOfScalar(u8, self.container.?[0..prefix_len], '.') orelse break;
-            }
-        }
-        return self.lookupVar(name);
+        const found = try self.findVarScoped(allocator, name, absolute) orelse return null;
+        return self.types.import(found.types, found.decl) catch null;
     }
 
+    pub fn findVarScoped(
+        self: *const Env,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        absolute: bool,
+    ) !?Declared(types.TypeRef) {
+        return self.findScoped(allocator, name, absolute, findVar);
+    }
+
+    /// The type of the constant is a number of the environment that holds it.
     pub fn lookupConstScoped(
         self: *const Env,
         allocator: std.mem.Allocator,
         name: []const u8,
         absolute: bool,
     ) !?Constant {
-        var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer candidate_storage.deinit(allocator);
-        var small_buffer: [256]u8 = undefined;
-
-        if (!absolute and self.container != null and self.container.?.len != 0) {
-            var prefix_len = self.container.?.len;
-            while (true) {
-                const candidate = try buildScopedName(
-                    allocator,
-                    &candidate_storage,
-                    small_buffer[0..],
-                    self.container.?[0..prefix_len],
-                    name,
-                );
-                if (self.lookupConst(candidate)) |resolved| return resolved;
-
-                prefix_len = std.mem.lastIndexOfScalar(u8, self.container.?[0..prefix_len], '.') orelse break;
-            }
-        }
-        return self.lookupConst(name);
+        const found = try self.findConstScoped(allocator, name, absolute) orelse return null;
+        return found.decl;
     }
 
+    pub fn findConstScoped(
+        self: *const Env,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        absolute: bool,
+    ) !?Declared(Constant) {
+        return self.findScoped(allocator, name, absolute, findConst);
+    }
+
+    /// The type of the enum is a number of the environment that holds it.
     pub fn lookupEnumScoped(
         self: *const Env,
         allocator: std.mem.Allocator,
         name: []const u8,
         absolute: bool,
     ) !?*const EnumDecl {
-        var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer candidate_storage.deinit(allocator);
-        var small_buffer: [256]u8 = undefined;
+        const found = try self.findEnumScoped(allocator, name, absolute) orelse return null;
+        return found.decl;
+    }
 
-        if (!absolute and self.container != null and self.container.?.len != 0) {
-            var prefix_len = self.container.?.len;
-            while (true) {
-                const candidate = try buildScopedName(
-                    allocator,
-                    &candidate_storage,
-                    small_buffer[0..],
-                    self.container.?[0..prefix_len],
-                    name,
-                );
-                if (self.lookupEnum(candidate)) |resolved| return resolved;
+    pub fn findEnumScoped(
+        self: *const Env,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        absolute: bool,
+    ) !?Declared(*const EnumDecl) {
+        return self.findScoped(allocator, name, absolute, findEnum);
+    }
 
-                prefix_len = std.mem.lastIndexOfScalar(u8, self.container.?[0..prefix_len], '.') orelse break;
-            }
+    /// The first of the full names of `name` that `find` knows.
+    fn findScoped(
+        self: *const Env,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        absolute: bool,
+        comptime find: anytype,
+    ) !@typeInfo(@TypeOf(find)).@"fn".return_type.? {
+        var names = self.candidates(name, absolute);
+        defer names.deinit(allocator);
+        while (try names.next(allocator)) |candidate| {
+            if (find(self, candidate)) |found| return found;
         }
-        return self.lookupEnum(name);
+        return null;
     }
 
     pub fn addFunction(
@@ -446,6 +701,62 @@ pub const Env = struct {
         return idx;
     }
 
+    /// `addFunction` for a declaration that takes or returns a type value
+    /// `type(T)`. A checked compile binds `T` to what the argument denotes. A
+    /// depth of 0 is `error.InvalidTypeDepth`.
+    pub fn addFunctionSignature(
+        self: *Env,
+        name: []const u8,
+        receiver_style: bool,
+        params: []const Param,
+        result: Param,
+        implementation: FunctionImpl,
+    ) !u32 {
+        var type_values = false;
+        for (params) |param| switch (param) {
+            .value => {},
+            .type_value => |denoted| {
+                if (denoted.depth == 0) return error.InvalidTypeDepth;
+                type_values = true;
+            },
+        };
+        const result_denoted: ?types.Denoted = switch (result) {
+            .value => null,
+            .type_value => |denoted| if (denoted.depth == 0) return error.InvalidTypeDepth else denoted,
+        };
+        const owned_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned_name);
+        const value_types = try self.allocator.alloc(types.TypeRef, params.len);
+        errdefer self.allocator.free(value_types);
+        const denoted_params = try self.allocator.alloc(?types.Denoted, if (type_values) params.len else 0);
+        errdefer self.allocator.free(denoted_params);
+        for (params, value_types, 0..) |param, *ty, i| {
+            ty.* = switch (param) {
+                .value => |value_ty| value_ty,
+                .type_value => self.types.builtins.type_type,
+            };
+            if (type_values) denoted_params[i] = switch (param) {
+                .value => null,
+                .type_value => |denoted| denoted,
+            };
+        }
+
+        const idx: u32 = @intCast(self.overloads.items.len);
+        try self.overloads.append(self.allocator, .{
+            .name = owned_name,
+            .receiver_style = receiver_style,
+            .params = value_types,
+            .result = switch (result) {
+                .value => |value_ty| value_ty,
+                .type_value => self.types.builtins.type_type,
+            },
+            .implementation = implementation,
+            .denoted_params = denoted_params,
+            .result_denoted = result_denoted,
+        });
+        return idx;
+    }
+
     pub fn addDynamicFunction(
         self: *Env,
         name: []const u8,
@@ -464,6 +775,20 @@ pub const Env = struct {
         implementation: FunctionImpl,
         precompile: ?Precompile,
     ) !u32 {
+        return self.addRankedFunction(name, receiver_style, matcher, implementation, precompile, .ordinary);
+    }
+
+    /// A dynamic function that a call reaches only when no function of an
+    /// earlier rank fits, in this environment and its parents.
+    pub fn addRankedFunction(
+        self: *Env,
+        name: []const u8,
+        receiver_style: bool,
+        matcher: DynamicMatcher,
+        implementation: FunctionImpl,
+        precompile: ?Precompile,
+        rank: Rank,
+    ) !u32 {
         const owned_name = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(owned_name);
 
@@ -474,6 +799,7 @@ pub const Env = struct {
             .match = matcher,
             .implementation = implementation,
             .precompile = precompile,
+            .rank = rank,
         });
         return idx;
     }
@@ -518,29 +844,41 @@ pub const Env = struct {
         return self.addFunction(binaryOperatorName(op), false, &.{ lhs, rhs }, result, implementation);
     }
 
+    /// The types of the overload are numbers of the environment that holds it:
+    /// read them through `declaredOverload`.
     pub fn findOverload(
         self: *const Env,
         name: []const u8,
         receiver_style: bool,
         params: []const types.TypeRef,
     ) ?ResolutionRef {
-        for (self.overloads.items, 0..) |overload, i| {
+        return self.findOverloadIn(self, 0, name, receiver_style, params);
+    }
+
+    fn findOverloadIn(
+        self: *const Env,
+        query_env: *const Env,
+        depth: u32,
+        name: []const u8,
+        receiver_style: bool,
+        params: []const types.TypeRef,
+    ) ?ResolutionRef {
+        for (self.overloads.items, 0..) |*overload, i| {
             if (overload.receiver_style != receiver_style) continue;
             if (!std.mem.eql(u8, overload.name, name)) continue;
-            if (!std.mem.eql(types.TypeRef, overload.params, params)) continue;
+            if (overload.params.len != params.len) continue;
+            const same = for (params, overload.params) |param, declared| {
+                if (!query_env.types.sameType(param, self.types, declared)) break false;
+            } else true;
+            if (!same) continue;
+            if (!query_env.admitsOverload(self.types, overload)) continue;
             return .{
-                .depth = 0,
+                .depth = depth,
                 .index = @intCast(i),
             };
         }
-        if (self.parent) |parent| {
-            const resolved = parent.findOverload(name, receiver_style, params) orelse return null;
-            return .{
-                .depth = resolved.depth + 1,
-                .index = resolved.index,
-            };
-        }
-        return null;
+        const parent = self.parent orelse return null;
+        return parent.findOverloadIn(query_env, depth + 1, name, receiver_style, params);
     }
 
     pub fn findDynamicFunction(
@@ -549,21 +887,27 @@ pub const Env = struct {
         receiver_style: bool,
         params: []const types.TypeRef,
     ) ?DynamicResolution {
-        return self.findDynamicFunctionIn(self, 0, name, receiver_style, params);
+        for (std.enums.values(Rank)) |rank| {
+            if (self.findDynamicFunctionIn(self, 0, rank, name, receiver_style, params)) |resolved| return resolved;
+        }
+        return null;
     }
 
     fn findDynamicFunctionIn(
         self: *const Env,
         query_env: *const Env,
         depth: u32,
+        rank: Rank,
         name: []const u8,
         receiver_style: bool,
         params: []const types.TypeRef,
     ) ?DynamicResolution {
         for (self.dynamic_functions.items, 0..) |fn_decl, i| {
+            if (fn_decl.rank != rank) continue;
             if (fn_decl.receiver_style != receiver_style) continue;
             if (!std.mem.eql(u8, fn_decl.name, name)) continue;
             const result = fn_decl.match(query_env, params) orelse continue;
+            if (!query_env.admits(query_env.types, params, result)) continue;
             return .{
                 .ref = .{
                     .depth = depth,
@@ -573,9 +917,10 @@ pub const Env = struct {
             };
         }
         const parent = self.parent orelse return null;
-        return parent.findDynamicFunctionIn(query_env, depth + 1, name, receiver_style, params);
+        return parent.findDynamicFunctionIn(query_env, depth + 1, rank, name, receiver_style, params);
     }
 
+    /// `findOverload` under each prefix of `name`, with its note on types.
     pub fn findOverloadScoped(
         self: *const Env,
         allocator: std.mem.Allocator,
@@ -584,26 +929,12 @@ pub const Env = struct {
         receiver_style: bool,
         params: []const types.TypeRef,
     ) !?ResolutionRef {
-        var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer candidate_storage.deinit(allocator);
-        var small_buffer: [256]u8 = undefined;
-
-        if (!absolute and self.container != null and self.container.?.len != 0) {
-            var prefix_len = self.container.?.len;
-            while (true) {
-                const candidate = try buildScopedName(
-                    allocator,
-                    &candidate_storage,
-                    small_buffer[0..],
-                    self.container.?[0..prefix_len],
-                    name,
-                );
-                if (self.findOverload(candidate, receiver_style, params)) |resolved| return resolved;
-
-                prefix_len = std.mem.lastIndexOfScalar(u8, self.container.?[0..prefix_len], '.') orelse break;
-            }
+        var names = self.candidates(name, absolute);
+        defer names.deinit(allocator);
+        while (try names.next(allocator)) |candidate| {
+            if (self.findOverload(candidate, receiver_style, params)) |resolved| return resolved;
         }
-        return self.findOverload(name, receiver_style, params);
+        return null;
     }
 
     pub fn findDynamicFunctionScoped(
@@ -614,26 +945,15 @@ pub const Env = struct {
         receiver_style: bool,
         params: []const types.TypeRef,
     ) !?DynamicResolution {
-        var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer candidate_storage.deinit(allocator);
-        var small_buffer: [256]u8 = undefined;
-
-        if (!absolute and self.container != null and self.container.?.len != 0) {
-            var prefix_len = self.container.?.len;
-            while (true) {
-                const candidate = try buildScopedName(
-                    allocator,
-                    &candidate_storage,
-                    small_buffer[0..],
-                    self.container.?[0..prefix_len],
-                    name,
-                );
-                if (self.findDynamicFunction(candidate, receiver_style, params)) |resolved| return resolved;
-
-                prefix_len = std.mem.lastIndexOfScalar(u8, self.container.?[0..prefix_len], '.') orelse break;
+        // All prefixes of one rank come before the next rank.
+        for (std.enums.values(Rank)) |rank| {
+            var names = self.candidates(name, absolute);
+            defer names.deinit(allocator);
+            while (try names.next(allocator)) |candidate| {
+                if (self.findDynamicFunctionIn(self, 0, rank, candidate, receiver_style, params)) |resolved| return resolved;
             }
         }
-        return self.findDynamicFunction(name, receiver_style, params);
+        return null;
     }
 
     pub fn addMessage(self: *Env, name: []const u8) !types.TypeRef {
@@ -684,40 +1004,44 @@ pub const Env = struct {
         return self.types.addProtobufFieldWithOptions(message_name, field_name, number, ty, encoding, presence, default_value);
     }
 
+    /// The types of the fields are numbers of the environment that holds the
+    /// message.
     pub fn lookupMessage(self: *const Env, name: []const u8) ?*const schema.MessageDecl {
         return self.types.lookupMessage(name);
     }
 
+    pub fn findMessage(self: *const Env, name: []const u8) ?Declared(*const schema.MessageDecl) {
+        return self.types.findMessage(name);
+    }
+
+    /// `lookupMessage` under each prefix of `name`.
     pub fn lookupMessageScoped(
         self: *const Env,
         allocator: std.mem.Allocator,
         name: []const u8,
         absolute: bool,
     ) !?*const schema.MessageDecl {
-        var candidate_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer candidate_storage.deinit(allocator);
-        var small_buffer: [256]u8 = undefined;
-
-        if (!absolute and self.container != null and self.container.?.len != 0) {
-            var prefix_len = self.container.?.len;
-            while (true) {
-                const candidate = try buildScopedName(
-                    allocator,
-                    &candidate_storage,
-                    small_buffer[0..],
-                    self.container.?[0..prefix_len],
-                    name,
-                );
-                if (self.lookupMessage(candidate)) |resolved| return resolved;
-
-                prefix_len = std.mem.lastIndexOfScalar(u8, self.container.?[0..prefix_len], '.') orelse break;
-            }
-        }
-        return self.lookupMessage(name);
+        const found = try self.findMessageScoped(allocator, name, absolute) orelse return null;
+        return found.decl;
     }
 
+    pub fn findMessageScoped(
+        self: *const Env,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        absolute: bool,
+    ) !?Declared(*const schema.MessageDecl) {
+        return self.findScoped(allocator, name, absolute, findMessage);
+    }
+
+    /// The types of the overload are numbers of the environment that holds it.
     pub fn overloadAt(self: *const Env, ref: ResolutionRef) *const Overload {
-        return &self.envAtDepth(ref.depth).overloads.items[ref.index];
+        return self.declaredOverload(ref).decl;
+    }
+
+    pub fn declaredOverload(self: *const Env, ref: ResolutionRef) Declared(*const Overload) {
+        const scope = self.envAtDepth(ref.depth);
+        return .{ .types = scope.types, .decl = &scope.overloads.items[ref.index] };
     }
 
     pub fn dynamicFunctionAt(self: *const Env, ref: ResolutionRef) *const DynamicFunction {
@@ -764,26 +1088,21 @@ pub fn binaryOperatorName(op: ast.BinaryOp) []const u8 {
     };
 }
 
-fn buildScopedName(
-    allocator: std.mem.Allocator,
-    dynamic: *std.ArrayListUnmanaged(u8),
-    fixed: []u8,
-    prefix: []const u8,
-    name: []const u8,
-) std.mem.Allocator.Error![]const u8 {
-    const needed = prefix.len + 1 + name.len;
-    if (needed <= fixed.len) {
-        @memcpy(fixed[0..prefix.len], prefix);
-        fixed[prefix.len] = '.';
-        @memcpy(fixed[prefix.len + 1 .. needed], name);
-        return fixed[0..needed];
-    }
+fn firstSegment(name: []const u8) []const u8 {
+    return name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+}
 
-    try dynamic.resize(allocator, needed);
-    @memcpy(dynamic.items[0..prefix.len], prefix);
-    dynamic.items[prefix.len] = '.';
-    @memcpy(dynamic.items[prefix.len + 1 .. needed], name);
-    return dynamic.items[0..needed];
+fn holdsOptional(provider: *const types.TypeProvider, ref: types.TypeRef) bool {
+    return switch (provider.spec(ref)) {
+        .list => |elem| holdsOptional(provider, elem),
+        .map => |pair| holdsOptional(provider, pair.key) or holdsOptional(provider, pair.value),
+        .wrapper => |inner| holdsOptional(provider, inner),
+        .abstract => |abstract_ty| std.mem.eql(u8, abstract_ty.name, "optional_type") or
+            for (abstract_ty.params) |param| {
+                if (holdsOptional(provider, param)) break true;
+            } else false,
+        else => false,
+    };
 }
 
 fn registerWellKnownTypes(environment: *Env) !void {

@@ -15,7 +15,8 @@ fn installSetLibrary(environment: *cel_env.Env) !void {
     _ = try environment.addDynamicFunction("sets.intersects", false, matchTwoLists, evalSetsIntersects);
 }
 
-fn matchTwoLists(environment: *const cel_env.Env, params: []const types.TypeRef) ?types.TypeRef {
+/// The matcher of the functions of two lists, here and in the list library.
+pub fn matchTwoLists(environment: *const cel_env.Env, params: []const types.TypeRef) ?types.TypeRef {
     if (params.len != 2) return null;
     if (!isListLike(environment, params[0])) return null;
     if (!isListLike(environment, params[1])) return null;
@@ -33,7 +34,7 @@ fn isListLike(environment: *const cel_env.Env, actual: types.TypeRef) bool {
 // sets.contains(list, subset) — all elements of subset are in list
 // ---------------------------------------------------------------------------
 
-fn evalSetsContains(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+pub fn evalSetsContains(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 2 or args[0] != .list or args[1] != .list) return value.RuntimeError.TypeMismatch;
     return .{ .bool = try containsAll(allocator, args[0].list.items, args[1].list.items) };
 }
@@ -42,7 +43,7 @@ fn evalSetsContains(allocator: std.mem.Allocator, args: []const value.Value) cel
 // sets.equivalent(a, b) — same elements regardless of order/duplicates
 // ---------------------------------------------------------------------------
 
-fn evalSetsEquivalent(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+pub fn evalSetsEquivalent(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 2 or args[0] != .list or args[1] != .list) return value.RuntimeError.TypeMismatch;
     const a = args[0].list.items;
     const b = args[1].list.items;
@@ -53,7 +54,7 @@ fn evalSetsEquivalent(allocator: std.mem.Allocator, args: []const value.Value) c
 // sets.intersects(a, b) — any common element
 // ---------------------------------------------------------------------------
 
-fn evalSetsIntersects(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+pub fn evalSetsIntersects(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 2 or args[0] != .list or args[1] != .list) return value.RuntimeError.TypeMismatch;
     for (args[0].list.items) |item| {
         if (try value.indexOfEqual(allocator, args[1].list.items, item) != null) return .{ .bool = true };
