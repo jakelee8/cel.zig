@@ -26,6 +26,11 @@ pub fn installStandardLibrary(environment: *cel_env.Env) !void {
     _ = try environment.addFunction("optional.of", false, &.{optional_param}, optional_type, evalOptionalOf);
     _ = try environment.addFunction("optional.ofNonZeroValue", false, &.{optional_param}, optional_type, evalOptionalOfNonZeroValue);
     _ = try environment.addFunction("hasValue", true, &.{optional_type}, environment.types.builtins.bool_type, evalOptionalHasValue);
+    _ = try environment.addFunction("hasValue", true, &.{ optional_type, optional_param }, environment.types.builtins.bool_type, evalOptionalHolds);
+    const optional_list = try environment.types.listOf(optional_type);
+    const unwrapped_list = try environment.types.listOf(optional_param);
+    _ = try environment.addFunction("optional.unwrap", false, &.{optional_list}, unwrapped_list, evalOptionalUnwrap);
+    _ = try environment.addFunction("unwrapOpt", true, &.{optional_list}, unwrapped_list, evalOptionalUnwrap);
     _ = try environment.addFunction("value", true, &.{optional_type}, optional_param, evalOptionalValue);
     _ = try environment.addFunction("or", true, &.{ optional_type, optional_type }, optional_type, evalOptionalOr);
     _ = try environment.addFunction("orValue", true, &.{ optional_type, optional_param }, optional_param, evalOptionalOrValue);
@@ -40,8 +45,10 @@ pub fn installStandardLibrary(environment: *cel_env.Env) !void {
         _ = try environment.addFallbackFunction("matches", receiver_style, matchStringBinaryReceiver, evalMatches, cel_regex.matches_precompile, .default);
     }
 
-    _ = try environment.addDynamicFunction("base64.encode", false, matchBase64Encode, evalBase64Encode);
-    _ = try environment.addDynamicFunction("base64.decode", false, matchBase64Decode, evalBase64Decode);
+    _ = try environment.addDynamicFunction("base64.encode", false, matchBase64Encode, base64Encoder(std.base64.standard));
+    _ = try environment.addDynamicFunction("base64.decode", false, matchBase64Decode, base64Decoder(std.base64.standard));
+    _ = try environment.addDynamicFunction("base64.encodeUrl", false, matchBase64Encode, base64Encoder(std.base64.url_safe));
+    _ = try environment.addDynamicFunction("base64.decodeUrl", false, matchBase64Decode, base64Decoder(std.base64.url_safe));
 
     _ = try environment.addDynamicFunction("type", false, matchAnyUnaryType, evalType);
     _ = try environment.addDynamicFunction("dyn", false, matchAnyUnaryDyn, evalDyn);
@@ -91,6 +98,28 @@ pub fn optionalClone(allocator: std.mem.Allocator, item: value.Value) cel_env.Ev
 fn evalOptionalHasValue(_: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     if (args.len != 1 or args[0] != .optional) return value.RuntimeError.TypeMismatch;
     return .{ .bool = args[0].optional.value != null };
+}
+
+/// Whether the optional holds a value equal to the second argument, which is
+/// not unwrapped.
+fn evalOptionalHolds(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+    if (args.len != 2 or args[0] != .optional) return value.RuntimeError.TypeMismatch;
+    const inner = args[0].optional.value orelse return .{ .bool = false };
+    return .{ .bool = try value.Value.equal(allocator, inner.*, args[1]) };
+}
+
+/// The values of the optionals of a list that hold one.
+fn evalOptionalUnwrap(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+    if (args.len != 1 or args[0] != .list) return value.RuntimeError.TypeMismatch;
+    var out: value.Value = .{ .list = .empty };
+    errdefer out.deinit(allocator);
+    try out.list.ensureTotalCapacity(allocator, args[0].list.items.len);
+    for (args[0].list.items) |item| {
+        if (item != .optional) return value.RuntimeError.TypeMismatch;
+        const inner = item.optional.value orelse continue;
+        out.list.appendAssumeCapacity(try inner.clone(allocator));
+    }
+    return out;
 }
 
 fn evalOptionalValue(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -342,18 +371,30 @@ fn evalMatches(allocator: std.mem.Allocator, args: []const value.Value) cel_env.
         return cel_regex.evalError(err) };
 }
 
-fn evalBase64Encode(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    if (args.len != 1 or args[0] != .bytes) return value.RuntimeError.TypeMismatch;
-    const encoded_len = std.base64.standard.Encoder.calcSize(args[0].bytes.len);
-    const encoded = try allocator.alloc(u8, encoded_len);
-    errdefer allocator.free(encoded);
-    _ = std.base64.standard.Encoder.encode(encoded, args[0].bytes);
-    return .{ .string = encoded };
+fn base64Encoder(comptime codecs: std.base64.Codecs) cel_env.FunctionImpl {
+    return &struct {
+        fn encode(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+            if (args.len != 1 or args[0] != .bytes) return value.RuntimeError.TypeMismatch;
+            const encoded = try allocator.alloc(u8, codecs.Encoder.calcSize(args[0].bytes.len));
+            _ = codecs.Encoder.encode(encoded, args[0].bytes);
+            return .{ .string = encoded };
+        }
+    }.encode;
 }
 
-fn evalBase64Decode(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    if (args.len != 1 or args[0] != .string) return value.RuntimeError.TypeMismatch;
-    const text = args[0].string;
+fn base64Decoder(comptime codecs: std.base64.Codecs) cel_env.FunctionImpl {
+    return &struct {
+        fn decode(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+            if (args.len != 1 or args[0] != .string) return value.RuntimeError.TypeMismatch;
+            const decoded = try decodeBase64(allocator, codecs, args[0].string) orelse return value.RuntimeError.TypeMismatch;
+            return .{ .bytes = decoded };
+        }
+    }.decode;
+}
+
+/// The bytes of base64 text of `codecs`, whose padding may be left out. Null
+/// when the text is none. The caller frees them.
+pub fn decodeBase64(allocator: std.mem.Allocator, codecs: std.base64.Codecs, text: []const u8) std.mem.Allocator.Error!?[]u8 {
     const remainder = text.len % 4;
     const padded = if (remainder == 0)
         try allocator.dupe(u8, text)
@@ -366,11 +407,13 @@ fn evalBase64Decode(allocator: std.mem.Allocator, args: []const value.Value) cel
     };
     defer allocator.free(padded);
 
-    const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(padded) catch return value.RuntimeError.TypeMismatch;
+    const decoded_len = codecs.Decoder.calcSizeForSlice(padded) catch return null;
     const decoded = try allocator.alloc(u8, decoded_len);
-    errdefer allocator.free(decoded);
-    std.base64.standard.Decoder.decode(decoded, padded) catch return value.RuntimeError.TypeMismatch;
-    return .{ .bytes = decoded };
+    codecs.Decoder.decode(decoded, padded) catch {
+        allocator.free(decoded);
+        return null;
+    };
+    return decoded;
 }
 
 /// Public for the checker, which knows what a call of it denotes.

@@ -2,10 +2,10 @@
 
 A Zig implementation of the [Common Expression Language](https://cel.dev/) (CEL).
 
-**2,766/2,771 conformance tests passing · cel-go parity, except for [regular expressions, IPv4-mapped addresses, size limits, an uncapped `lists.range` and type parameters inside a type value](#limits) · 5-21x faster · Zero hidden allocations**
+**2,771/2,771 conformance tests passing · cel-go parity, except for [regular expressions, IPv4-mapped addresses, size limits and an uncapped `lists.range`](#limits) · 5-21x faster · Zero hidden allocations**
 
 ![Zig 0.17](https://img.shields.io/badge/zig-0.17-f7a41d?logo=zig)
-![Conformance](https://img.shields.io/badge/conformance-2%2C766%2F2%2C771-brightgreen)
+![Conformance](https://img.shields.io/badge/conformance-2%2C771%2F2%2C771-brightgreen)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 
 ## Why CEL? Why Zig?
@@ -35,11 +35,11 @@ Beyond the CEL standard library:
 |---------|-----------|
 | **strings** | charAt, indexOf, lastIndexOf, lowerAscii, upperAscii, replace, split, substring, trim, join, reverse, quote |
 | **math** | abs, ceil, floor, round, sign, sqrt, trunc, greatest, least, isNaN, isInf, isFinite, bitAnd/Or/Xor/Not, bitShiftLeft/Right |
-| **lists** | sort, sortBy, flatten, slice, distinct, reverse, range, zip, first, last, sum, min, max, indexOf, lastIndexOf, isSorted |
+| **lists** | sort, sortBy, flatten, slice, distinct, reverse, range, zip, first, last, sum, min, max, indexOf, lastIndexOf, isSorted, hasAll, hasAny, hasExactly, hasOnly. `cel.listsWith(.{ .max_range = n })` caps `lists.range` |
 | **sets** | contains, equivalent, intersects |
 | **regex** | find, findAll, `regex.replace`, `regex.replaceN`, `regex.extract`, `regex.extractAll`; includes **re2** |
 | **re2** | [RE2 syntax for `matches`](#regular-expressions) |
-| **json** | marshal, unmarshal |
+| **json** | marshal, unmarshal, [encode, parse, parseStrict](#json) |
 | **maps** | merge |
 | **format** | named and positional format strings |
 | **hash** | fnv64a, md5, sha256 |
@@ -47,10 +47,10 @@ Beyond the CEL standard library:
 | **semver** | parse, compare, validate |
 | **url** | parse, component access |
 | **jsonpatch** | RFC 6902 patch application |
-| **encoders** | base64 encode/decode |
+| **encoders** (standard) | base64.encode, base64.decode, base64.encodeUrl, base64.decodeUrl |
 | **protos** | message construction, field presence, well-known types, proto2 extensions |
 | **comprehensions** | two-variable transform macros (transformList, transformMap, transformMapEntry) |
-| **optional types** (standard, [on by default](#optional-types)) | optional.of, optional.none, optional.ofNonZeroValue, hasValue, value, or, orValue, optMap, optFlatMap, `.?`, `[?`, `?` elements |
+| **optional types** (standard, [on by default](#optional-types)) | optional.of, optional.none, optional.ofNonZeroValue, optional.unwrap, unwrapOpt, hasValue, value, or, orValue, optMap, optFlatMap, `.?`, `[?`, `?` elements |
 
 ## Quick Start
 
@@ -349,7 +349,7 @@ A `wasm32-freestanding` build has no clock and no deadline. The budget, the cost
 | Nodes that host macros make | 100,000 | `ExpressionTooLarge` |
 | A type that the checker derives | 256 levels or 1024 types | it is `dyn` |
 | Nesting of a value that an evaluation reads | 256 lists, maps, messages and optionals | `Overflow` |
-| `json.marshal` and `json.unmarshal` | 250 levels | error |
+| The `json` functions | 250 levels | an error, and none from `json.parse` |
 | Protobuf decoding | 100 levels | error |
 | Precision in `format` | 1000 | error |
 | Regular expression, small engine | groups nest to 250, a repeat count to 1000, 10,000 instructions | `TypeMismatch` |
@@ -420,14 +420,26 @@ pub const cel_options: cel.Options = .{ .regex_unicode = false };
 
 `ip` and `cidr` reject IPv4-mapped addresses, in each spelling.
 
-### Excluded conformance cases
+### `lists.range`
 
-The conformance run excludes 5 cases by name:
+`cel.lists` puts no cap on `lists.range`: the budget of an evaluation bounds the call. The specification expects an error below 1,000,001 and calls the limit overridable, so the conformance run installs `cel.listsWith(.{ .max_range = 1_000_000 })`.
 
-- `lists.range` has no cap of its own, and the specification case `range/limit_exceeded_error` expects one below 1,000,001. The specification calls that limit overridable. The budget of an evaluation bounds the call.
-- Every type value has the one type `type`, so a host cannot declare a function with a parameter `type(T)` that binds `T`. The 4 cases of `type_parameters_in_type_type` need that.
+The conformance suites that name the zone `US/Central` need zone data that has it, which some systems keep in a package such as `tzdata-legacy`.
 
-The suites that name the zone `US/Central` need zone data that has it, which some systems keep in a package such as `tzdata-legacy`.
+## JSON
+
+`cel.json` has two writers. `json.marshal` writes each number as a number and takes string keys only, and rejects NaN and the infinities. `json.encode` writes what cel-go writes: an integer beyond 2^53-1, NaN and an infinity are strings, int, uint and bool map keys are written as text, `<`, `>` and `&` are escaped, and durations and timestamps have 0, 3, 6 or 9 digits of a second. A message has its field names, where cel-go writes the names of the protobuf JSON mapping.
+
+`json.parse` and `json.parseStrict` take a string or bytes and return an optional, which holds nothing for text that is no JSON. A number is an `int` when it is written as one and fits, else a `double`, where `json.unmarshal` also gives a `uint`. `parseStrict` rejects repeated keys and unpaired surrogates, which `parse` reads as the last value and as U+FFFD.
+
+A second argument names the type to convert to, and the result is then `optional(T)`:
+
+```
+json.parse('"18446744073709551615"', uint)
+json.parse(payload, type(timestamp(0)))
+```
+
+The types are `bool`, `int`, `uint`, `double`, `string`, `bytes`, `null_type`, `list`, `map`, timestamp and duration, by the rules of cel-go. A value that does not convert gives an empty optional. A message, an enum, a wrapper, `optional_type` or a host type is an error: a function has no access to the fields of a message.
 
 ## Protobuf
 

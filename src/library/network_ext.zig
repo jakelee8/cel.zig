@@ -73,6 +73,7 @@ pub fn installNetworkLibrary(environment: *cel_env.Env) !void {
     _ = try environment.addFunction("containsCIDR", true, &.{ cidr_ty, t.string_type }, t.bool_type, evalCIDRContainsCIDR);
     _ = try environment.addFunction("ip", true, &.{cidr_ty}, ip_ty, evalCIDRIP);
     _ = try environment.addFunction("masked", true, &.{cidr_ty}, cidr_ty, evalCIDRMasked);
+    _ = try environment.addFunction("isMask", true, &.{cidr_ty}, t.bool_type, evalCIDRIsMask);
     _ = try environment.addFunction("prefixLength", true, &.{cidr_ty}, t.int_type, evalCIDRPrefixLength);
 }
 
@@ -247,6 +248,13 @@ fn evalCIDRIP(allocator: std.mem.Allocator, args: []const value.Value) cel_env.E
 fn evalCIDRMasked(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
     const cidr = try extractUnaryCIDR(args);
     return wrapCIDR(allocator, maskCIDR(cidr.*));
+}
+
+/// Whether the address of the CIDR has no bit beyond its prefix.
+fn evalCIDRIsMask(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
+    _ = allocator;
+    const cidr = try extractUnaryCIDR(args);
+    return .{ .bool = std.mem.eql(u8, &maskCIDR(cidr.*).bytes, &cidr.bytes) };
 }
 
 fn evalCIDRPrefixLength(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {

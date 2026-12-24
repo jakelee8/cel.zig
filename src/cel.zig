@@ -50,6 +50,8 @@ pub const strings = library.stdlib_ext.string_library;
 pub const math = library.stdlib_ext.math_library;
 pub const protos = library.stdlib_ext.proto_library;
 pub const lists = library.list_ext.list_library;
+/// `lists` with options, such as a cap for `lists.range`.
+pub const listsWith = library.list_ext.listLibraryWith;
 pub const sets = library.set_ext.set_library;
 pub const regex = library.cel_regex.regex_library;
 /// The engine with RE2 syntax for `matches`. `regex` includes it.
@@ -457,6 +459,7 @@ test {
     _ = library;
     _ = util;
     _ = @import("extend_test.zig");
+    _ = @import("functions_test.zig");
     _ = @import("options_test.zig");
     _ = @import("prefix_order_test.zig");
     _ = @import("type_value_test.zig");

@@ -132,39 +132,15 @@ const EnumValue = struct {
     value: i32,
 };
 
-const CaseName = struct {
-    suite: []const u8,
-    section: []const u8,
-    name: []const u8,
-};
-
-/// Cases that ask for what this library does not have. The README names each
-/// difference.
-const excluded_cases = [_]CaseName{
-    // `lists.range` has no cap: the specification calls the limit overridable,
-    // and the budget of an evaluation bounds the call.
-    .{ .suite = "lists_ext", .section = "range", .name = "limit_exceeded_error" },
-};
-
-fn isExcluded(suite: []const u8, test_case: TestCase) bool {
-    for (excluded_cases) |excluded| {
-        if (std.mem.eql(u8, suite, excluded.suite) and
-            std.mem.eql(u8, test_case.section, excluded.section) and
-            std.mem.eql(u8, test_case.name, excluded.name)) return true;
-    }
-    return false;
-}
-
 const Tally = struct {
     passed: usize = 0,
     failed: usize = 0,
     /// Cases that need what the runner does not do: disabled macros, a locale
     /// or an expected unknown.
     skipped: usize = 0,
-    excluded: usize = 0,
 
     fn total(self: Tally) usize {
-        return self.passed + self.failed + self.skipped + self.excluded;
+        return self.passed + self.failed + self.skipped;
     }
 };
 
@@ -179,8 +155,8 @@ pub fn main(init: std.process.Init) !void {
     );
     const leaked = debug_allocator.deinit() == .leak;
     std.debug.print(
-        "conformance: {d} of {d} cases passed, {d} failed, {d} skipped, {d} excluded\n",
-        .{ tally.passed, tally.total(), tally.failed, tally.skipped, tally.excluded },
+        "conformance: {d} of {d} cases passed, {d} failed, {d} skipped\n",
+        .{ tally.passed, tally.total(), tally.failed, tally.skipped },
     );
     if (tally.failed != 0 or leaked) std.process.exit(1);
 }
@@ -212,10 +188,6 @@ fn runSuites(allocator: std.mem.Allocator, io: std.Io, argv: []const [:0]const u
         defer parsed.deinit();
         const suite = std.fs.path.stem(path);
         for (parsed.value.tests) |test_case| {
-            if (isExcluded(suite, test_case)) {
-                tally.excluded += 1;
-                continue;
-            }
             const base = if (enumModeForSection(test_case.section) == .strong) &base_strong else &base_legacy;
             if (runSuiteCase(allocator, test_case, base)) {
                 tally.passed += 1;
@@ -245,7 +217,8 @@ fn baseEnv(allocator: std.mem.Allocator, descriptors: DescriptorSummary, mode: e
     try installDescriptorSummary(&base, descriptors);
     try base.addLibrary(stdlib_ext.string_library);
     try base.addLibrary(stdlib_ext.math_library);
-    try base.addLibrary(list_ext.list_library);
+    // The specification's case of the limit of `lists.range` asks for this cap.
+    try base.addLibrary(list_ext.listLibraryWith(.{ .max_range = 1_000_000 }));
     try base.addLibrary(set_ext.set_library);
     try base.addLibrary(network_ext.library);
     try base.addLibrary(stdlib_ext.proto_library);

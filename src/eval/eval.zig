@@ -4128,6 +4128,9 @@ const library_calls = [_][]const u8{
     "[size('ab'), size([1]), size(b'a'), size({'a': 1}), 'ab'.size(), [1].size(), b'a'.size(), {'a': 1}.size()]",
     "'abc'.startsWith('a') && 'abc'.endsWith('c') && 'abc'.contains('b') && 'abc'.matches('a(b)c')",
     "[base64.encode(b'hello'), base64.decode('aGVsbG8=')]",
+    "[base64.encodeUrl(b'hello'), base64.decodeUrl('aGVsbG8'), base64.decodeUrl('_-_-')]",
+    "[optional.of('a').hasValue('a'), optional.none().hasValue('a')]",
+    "[optional.unwrap([optional.of('a'), optional.none()]), [optional.of(['a'])].unwrapOpt()]",
     "[type(1), dyn(1), duration('1h'), timestamp('2024-01-01T00:00:00Z'), timestamp(1), string(1), string(b'a')]",
     "[string(duration('1s')), string(timestamp(1)), string(1.5), string(true), int('1'), uint('1'), double('1'), bool('true'), bytes('a')]",
     "[timestamp(1).getDate(), timestamp(1).getDayOfMonth(), timestamp(1).getDayOfWeek(), timestamp(1).getDayOfYear()]",
@@ -4156,6 +4159,7 @@ const library_calls = [_][]const u8{
     "[lists.insertAtIndex(['a'], 1, 'b'), lists.removeAtIndex(['a', 'b'], 0), ['a', 'b'].zip(['c', 'd'])]",
     // sets
     "[sets.contains(['a', 'b'], ['a']), sets.equivalent(['a'], ['a']), sets.intersects(['a'], ['b', 'a'])]",
+    "[['a', 'b'].hasAll(['a']), ['a'].hasOnly(['a', 'b']), ['a'].hasAny(['b', 'a']), ['a'].hasExactly(['a', 'a'])]",
     // maps
     "{'a': ['x'], 'b': ['y']}.merge({'a': ['z'], 'c': ['w']})",
     // regex
@@ -4165,6 +4169,12 @@ const library_calls = [_][]const u8{
     "[regex.extractAll('abab', 'a(b)'), [regex.extract('abab', 'a(b)').value()], [regex.replace('abab', 'a(b)', 'x\\\\1\\\\\\\\', 2)]]",
     // json, hash, jsonpatch
     "[json.unmarshal('{\"a\": [1, \"b\", null]}'), json.marshal({'a': [1, b'x', duration('1s'), timestamp(1)]})]",
+    "[json.encode({'a': [1, b'x', 1.5, '<', duration('1.5s'), timestamp(1)]}), json.encode({1: 'a', 'b': 2u, true: null})]",
+    "[json.parse('{\"a\": [1.5, \"b\\\\ud800\", {\"c\": null}]}'), json.parseStrict(b'[\"\\\\u0041\", {\"a\": 1, \"b\": 2}]')]",
+    "[json.parse('\"a\\\\nb\"', string), json.parse(b'\"aGVsbG8=\"', bytes), json.parse('[\"a\"]', list), json.parse('{\"a\": \"b\"}', map)]",
+    "[json.parse('\"1\\\\u0030\"', int), json.parse(b'2', uint), json.parse('1e2', double), json.parse('true', bool)]",
+    "[json.parseStrict('\"2024-01-01T00:00:00Z\"', type(timestamp(1))), json.parseStrict(b'\"1h\"', type(duration('1s')))]",
+    "[json.parseStrict('null', null_type), json.parse('nope', int), json.parseStrict('{\"a\": 1, \"a\": 2}', map)]",
     "[hash.fnv64a('a'), hash.sha256('a'), hash.md5('a')]",
     "jsonpatch.escapeKey('a/b~c')",
     // format
@@ -4181,6 +4191,7 @@ const library_calls = [_][]const u8{
     "[cidr('10.0.0.0/8').containsIP('10.0.0.1'), cidr('10.0.0.0/8').containsCIDR(cidr('10.1.0.0/16'))]",
     "[cidr('10.0.0.0/8').containsCIDR('10.1.0.0/16'), cidr('10.0.0.1/8').ip(), cidr('10.0.0.1/8').masked()]",
     "cidr('10.0.0.0/8').prefixLength()",
+    "cidr('10.0.0.0/8').isMask()",
     // semver
     "[semver('1.2.3-a+b'), semver('v1.2', true), isSemver('1.2.3'), isSemver('v1', true), semver('1.2.3').major()]",
     "[semver('1.2.3').minor(), semver('1.2.3').patch(), semver('1.2.3').isGreaterThan(semver('1.0.0'))]",
