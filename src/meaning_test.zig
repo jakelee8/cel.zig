@@ -439,6 +439,8 @@ test "the types that the static rules of cel-go accept compile" {
         "[] in [[1]] == false",
         "{} in [{}]",
         "[true].slice(0, 1)[0]",
+        "[].slice(0, 0).all(i, [true][i])",
+        "[].all(i, {1: true}[i])",
     }) |source| try expectBool(&environment, &activation, source, true);
     var program = try cel.compile(gpa, &environment, "[true].slice(0, 1)");
     defer program.deinit();

@@ -993,15 +993,17 @@ const Checker = struct {
     pub fn indexType(self: *Checker, target_ty: types.TypeRef, index_ty: types.TypeRef, optional: bool) Error!types.TypeRef {
         const optional_inner = self.optionalInnerType(target_ty);
         const base_ty = optional_inner orelse target_ty;
+        // An index that nothing has typed, such as an element of `[]`, fits.
+        const untyped = self.env.types.spec(index_ty) == .type_param;
         const result_ty = try switch (self.env.types.spec(base_ty)) {
-            .list => |elem_ty| if (index_ty == self.env.types.builtins.int_type or self.env.types.spec(index_ty) == .dyn)
+            .list => |elem_ty| if (index_ty == self.env.types.builtins.int_type or self.env.types.spec(index_ty) == .dyn or untyped)
                 elem_ty
             else
                 Error.InvalidIndexOperand,
             .map => |m| if (m.key == self.env.types.builtins.dyn_type or
                 index_ty == m.key or
                 self.env.types.spec(m.key) == .type_param or
-                self.env.types.spec(index_ty) == .dyn)
+                self.env.types.spec(index_ty) == .dyn or untyped)
                 m.value
             else
                 Error.InvalidIndexOperand,
