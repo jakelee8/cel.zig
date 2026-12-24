@@ -403,14 +403,7 @@ const Evaluator = struct {
         defer joined_storage.deinit(self.allocator);
         var joined_small: [256]u8 = undefined;
         const joined = try self.joinNameRefInto(name_ref, &joined_storage, joined_small[0..]);
-        if (try self.lookupActivationScoped(joined, name_ref.absolute)) |found| {
-            return self.cloneValue(found);
-        }
-        if (try self.program.env.lookupConstScoped(self.allocator, joined, name_ref.absolute)) |constant| {
-            return self.cloneValue(constant.value);
-        }
-        if (try self.typeNamed(joined, name_ref.absolute)) |type_value| return type_value;
-        return error.UndefinedVariable;
+        return try self.lookupName(joined, name_ref.absolute) orelse error.UndefinedVariable;
     }
 
     fn evalUnary(self: *Evaluator, index: ast.Index, unary: ast.Unary) env.EvalError!value.Value {
@@ -505,11 +498,7 @@ const Evaluator = struct {
         defer lhs.deinit(self.allocator);
         var rhs = try self.outcomeOf(right orelse self.evalNode(binary.right));
         defer rhs.deinit(self.allocator);
-        return switch (binary.op) {
-            .logical_and => self.combineLogicalAnd(lhs, rhs),
-            .logical_or => self.combineLogicalOr(lhs, rhs),
-            else => unreachable,
-        };
+        return self.combineLogical(binary.op == .logical_or, lhs, rhs);
     }
 
     fn evalConditional(self: *Evaluator, conditional: ast.Conditional) env.EvalError!value.Value {
@@ -531,14 +520,11 @@ const Evaluator = struct {
     }
 
     fn evalList(self: *Evaluator, range: ast.Range) env.EvalError!value.Value {
-        var out: std.ArrayListUnmanaged(value.Value) = .empty;
+        var out: value.Value = .{ .list = .empty };
+        errdefer out.deinit(self.allocator);
         var unknowns: ?partial.UnknownCollector = null;
         defer if (unknowns) |*collector| collector.deinit(self.allocator);
-        errdefer {
-            for (out.items) |*item| item.deinit(self.allocator);
-            out.deinit(self.allocator);
-        }
-        try out.ensureTotalCapacity(self.allocator, range.len);
+        try out.list.ensureTotalCapacity(self.allocator, range.len);
         for (0..range.len) |i| {
             const item = self.program.ast.list_items.items[range.start + i];
             var item_value = try self.evalElement(item.value, item.optional) orelse continue;
@@ -547,28 +533,21 @@ const Evaluator = struct {
                 try collectUnknown(self.allocator, &unknowns, item_value);
                 continue;
             }
-            out.appendAssumeCapacity(item_value);
+            out.list.appendAssumeCapacity(item_value);
         }
         if (try finishUnknown(self.allocator, &unknowns)) |unknown| {
-            for (out.items) |*item| item.deinit(self.allocator);
             out.deinit(self.allocator);
             return unknown;
         }
-        return .{ .list = out };
+        return out;
     }
 
     fn evalMap(self: *Evaluator, range: ast.Range) env.EvalError!value.Value {
-        var out: std.ArrayListUnmanaged(value.MapEntry) = .empty;
+        var out: value.Value = .{ .map = .empty };
+        errdefer out.deinit(self.allocator);
         var unknowns: ?partial.UnknownCollector = null;
         defer if (unknowns) |*collector| collector.deinit(self.allocator);
-        errdefer {
-            for (out.items) |*entry| {
-                entry.key.deinit(self.allocator);
-                entry.value.deinit(self.allocator);
-            }
-            out.deinit(self.allocator);
-        }
-        try out.ensureTotalCapacity(self.allocator, range.len);
+        try out.map.ensureTotalCapacity(self.allocator, range.len);
         for (0..range.len) |i| {
             const entry = self.program.ast.map_entries.items[range.start + i];
             // An entry that is not appended is freed where it is left. Freeing
@@ -592,23 +571,19 @@ const Evaluator = struct {
                 continue;
             }
             if (!isValidMapKeyValue(key)) return value.RuntimeError.TypeMismatch;
-            for (out.items) |existing| {
+            for (out.map.items) |existing| {
                 if (try self.equals(existing.key, key)) return value.RuntimeError.DuplicateMapKey;
             }
-            out.appendAssumeCapacity(.{
+            out.map.appendAssumeCapacity(.{
                 .key = key,
                 .value = val,
             });
         }
         if (try finishUnknown(self.allocator, &unknowns)) |unknown| {
-            for (out.items) |*entry| {
-                entry.key.deinit(self.allocator);
-                entry.value.deinit(self.allocator);
-            }
             out.deinit(self.allocator);
             return unknown;
         }
-        return .{ .map = out };
+        return out;
     }
 
     /// One select or index of a chain.
@@ -975,14 +950,13 @@ const Evaluator = struct {
         };
         const binding_expr = self.program.ast.expr_ranges.items[args_range.start + 1];
         const body_expr = self.program.ast.expr_ranges.items[args_range.start + 2];
-        var bound = try self.evalNode(binding_expr);
+        const bound = try self.evalNode(binding_expr);
+        try self.pushBinding(binding_id, bound);
+        defer self.popBinding();
         var unknowns: ?partial.UnknownCollector = null;
         defer if (unknowns) |*collector| collector.deinit(self.allocator);
-        collectUnknown(self.allocator, &unknowns, bound) catch |err| {
-            bound.deinit(self.allocator);
-            return err;
-        };
-        return self.orPendingUnknown(&unknowns, try self.withBinding(binding_id, bound, body_expr));
+        try collectUnknown(self.allocator, &unknowns, bound);
+        return self.orPendingUnknown(&unknowns, try self.evalNode(body_expr));
     }
 
     /// `cel.bind` and `cel.block` evaluate their bindings whether or not the
@@ -1020,15 +994,12 @@ const Evaluator = struct {
         defer if (unknowns) |*collector| collector.deinit(self.allocator);
         for (0..bindings_range.len) |i| {
             const item = self.program.ast.list_items.items[bindings_range.start + i];
-            var bound = try self.evalNode(item.value);
-            collectUnknown(self.allocator, &unknowns, bound) catch |err| {
-                bound.deinit(self.allocator);
-                return err;
-            };
+            const bound = try self.evalNode(item.value);
             try self.pushBinding(.{ .block_index = .{
                 .depth = depth,
                 .index = @intCast(i),
             } }, bound);
+            try collectUnknown(self.allocator, &unknowns, bound);
         }
 
         return self.orPendingUnknown(&unknowns, try self.evalNode(body_index));
@@ -1345,7 +1316,7 @@ const Evaluator = struct {
         var inits: std.ArrayListUnmanaged(protobuf.MessageFieldInit) = .empty;
         var unknowns: ?partial.UnknownCollector = null;
         defer if (unknowns) |*collector| collector.deinit(self.allocator);
-        errdefer {
+        defer {
             for (inits.items) |*init| init.value.deinit(self.allocator);
             inits.deinit(self.allocator);
         }
@@ -1372,12 +1343,9 @@ const Evaluator = struct {
         }
         var out = try protobuf.buildMessageLiteral(self.allocator, self.program.env, desc, inits.items);
         errdefer out.deinit(self.allocator);
-        const unknown = try finishUnknown(self.allocator, &unknowns);
-        for (inits.items) |*init| init.value.deinit(self.allocator);
-        inits.deinit(self.allocator);
-        if (unknown) |result| {
+        if (try finishUnknown(self.allocator, &unknowns)) |unknown| {
             out.deinit(self.allocator);
-            return result;
+            return unknown;
         }
         return out;
     }
@@ -1607,19 +1575,19 @@ const Evaluator = struct {
         defer buffer.deinit(self.allocator);
         var absolute = false;
         _ = try static_bool.appendQualifiedName(self.allocator, &self.program.ast, node, &buffer, &absolute);
-        const name = buffer.items;
-        if (try self.lookupActivationScoped(name, absolute)) |resolved| {
-            return try self.cloneValue(resolved);
+        return self.lookupName(buffer.items, absolute);
+    }
+
+    /// The value of a name that no macro binds: a variable, a constant or a
+    /// type. A message type has the full name of the message that `name`
+    /// finds, so that the value does not depend on the container.
+    inline fn lookupName(self: *Evaluator, name: []const u8, absolute: bool) env.EvalError!?value.Value {
+        if (try self.lookupActivationScoped(name, absolute)) |found| {
+            return try self.cloneValue(found);
         }
         if (try self.program.env.lookupConstScoped(self.allocator, name, absolute)) |constant| {
             return try self.cloneValue(constant.value);
         }
-        return self.typeNamed(name, absolute);
-    }
-
-    /// The type that `name` denotes, under the full name of the message that it
-    /// finds, so that the value does not depend on the container.
-    fn typeNamed(self: *Evaluator, name: []const u8, absolute: bool) env.EvalError!?value.Value {
         if (types.isBuiltinTypeDenotation(name)) return try value.typeNameValue(self.allocator, name);
         const message = try self.program.env.lookupMessageScoped(self.allocator, name, absolute) orelse return null;
         return try value.typeNameValue(self.allocator, message.name);
@@ -1783,18 +1751,17 @@ const Evaluator = struct {
         return false;
     }
 
-    fn combineLogicalAnd(self: *Evaluator, lhs: LogicOutcome, rhs: LogicOutcome) env.EvalError!value.Value {
-        if ((lhs == .bool and !lhs.bool) or (rhs == .bool and !rhs.bool)) return .{ .bool = false };
-        if (lhs == .unknown or rhs == .unknown) return mergeUnknownOutcomes(self.allocator, &.{ lhs, rhs });
-        if (lhs == .bool and rhs == .bool) return .{ .bool = true };
-        if (lhs == .err) return lhs.err;
-        return rhs.err;
-    }
-
-    fn combineLogicalOr(self: *Evaluator, lhs: LogicOutcome, rhs: LogicOutcome) env.EvalError!value.Value {
-        if ((lhs == .bool and lhs.bool) or (rhs == .bool and rhs.bool)) return .{ .bool = true };
-        if (lhs == .unknown or rhs == .unknown) return mergeUnknownOutcomes(self.allocator, &.{ lhs, rhs });
-        if (lhs == .bool and rhs == .bool) return .{ .bool = false };
+    /// `&&` and `||`. `deciding` is the bool that gives the result on its own.
+    /// It wins over an unknown, and an unknown wins over an error.
+    fn combineLogical(self: *Evaluator, deciding: bool, lhs: LogicOutcome, rhs: LogicOutcome) env.EvalError!value.Value {
+        if ((lhs == .bool and lhs.bool == deciding) or (rhs == .bool and rhs.bool == deciding)) return .{ .bool = deciding };
+        if (lhs == .unknown or rhs == .unknown) {
+            return mergeUnknownValues(self.allocator, &.{
+                if (lhs == .unknown) lhs.unknown else .null,
+                if (rhs == .unknown) rhs.unknown else .null,
+            });
+        }
+        if (lhs == .bool and rhs == .bool) return .{ .bool = !deciding };
         if (lhs == .err) return lhs.err;
         return rhs.err;
     }
@@ -1889,15 +1856,6 @@ fn mergeUnknownValues(allocator: std.mem.Allocator, vals: []const value.Value) e
     var unknowns: ?partial.UnknownCollector = null;
     defer if (unknowns) |*collector| collector.deinit(allocator);
     for (vals) |val| try collectUnknown(allocator, &unknowns, val);
-    return (try finishUnknown(allocator, &unknowns)).?;
-}
-
-fn mergeUnknownOutcomes(allocator: std.mem.Allocator, outcomes: []const Evaluator.LogicOutcome) env.EvalError!value.Value {
-    var unknowns: ?partial.UnknownCollector = null;
-    defer if (unknowns) |*collector| collector.deinit(allocator);
-    for (outcomes) |outcome| {
-        if (outcome == .unknown) try collectUnknown(allocator, &unknowns, outcome.unknown);
-    }
     return (try finishUnknown(allocator, &unknowns)).?;
 }
 
