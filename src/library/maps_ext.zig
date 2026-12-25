@@ -1,6 +1,7 @@
 const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const types = @import("../env/types.zig");
+const typing = @import("../checker/typing.zig");
 const value = @import("../env/value.zig");
 const limits = @import("../eval/limits.zig");
 const compile_mod = @import("../compiler/compile.zig");
@@ -24,16 +25,27 @@ fn matchMapMerge(environment: *const cel_env.Env, params: []const types.TypeRef)
     const spec_a = environment.types.spec(params[0]);
     const spec_b = environment.types.spec(params[1]);
     if (spec_a == .dyn or spec_b == .dyn) return environment.types.builtins.dyn_type;
-    const key = commonType(environment, spec_a.map.key, spec_b.map.key) orelse return null;
-    const item = commonType(environment, spec_a.map.value, spec_b.map.value) orelse return null;
-    return environment.types.mapOf(key, item) catch null;
+    return mergedType(environment, spec_a.map, spec_b.map) catch {
+        environment.types.alloc_failed = true;
+        return null;
+    };
 }
 
-/// The type of both `a` and `b` when they are one once a wrapper is read as its
-/// scalar: the wrapper of the two, which holds null too.
-fn commonType(environment: *const cel_env.Env, a: types.TypeRef, b: types.TypeRef) ?types.TypeRef {
-    if (environment.types.readType(a) != environment.types.readType(b)) return null;
-    return if (environment.types.spec(a) == .wrapper) a else b;
+/// The map of the common key type and the common value type of `a` and `b`, by
+/// the rules of the checker: null when the two types of one of them do not fit.
+fn mergedType(environment: *const cel_env.Env, a: anytype, b: @TypeOf(a)) std.mem.Allocator.Error!?types.TypeRef {
+    var match: struct {
+        env: *const cel_env.Env,
+        allocator: std.mem.Allocator,
+        type_mappings: typing.TypeMappings = .{},
+    } = .{ .env = environment, .allocator = environment.types.allocator };
+    defer match.type_mappings.deinit(match.allocator);
+    var parts: [2]types.TypeRef = undefined;
+    for (&parts, [_]types.TypeRef{ a.key, a.value }, [_]types.TypeRef{ b.key, b.value }) |*part, left, right| {
+        if (!try typing.isAssignableType(std.mem.Allocator.Error, &match, left, right)) return null;
+        part.* = try typing.mostGeneral(std.mem.Allocator.Error, &match, left, right);
+    }
+    return try environment.types.mapOf(parts[0], parts[1]);
 }
 
 fn isMapLike(environment: *const cel_env.Env, actual: types.TypeRef) bool {
@@ -96,11 +108,32 @@ test "maps merge library works" {
     var activation = Activation.init(std.testing.allocator);
     defer activation.deinit();
 
-    var program = try compile_mod.compile(std.testing.allocator, &environment, "{'a': 1}.merge({'a': 2, 'b': 3}) == {'a': 2, 'b': 3}");
-    defer program.deinit();
-    var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expect(result.bool);
+    const t = environment.types.builtins;
+    try environment.addVarTyped("st", try environment.types.mapOf(t.string_type, t.dyn_type));
+    var key = "a".*;
+    var entries: [1]value.MapEntry = .{.{ .key = .{ .string = &key }, .value = .{ .int = 2 } }};
+    try activation.put("st", .{ .map = .fromOwnedSlice(&entries) });
+
+    for ([_][]const u8{
+        "{'a': 1}.merge({'a': 2, 'b': 3}) == {'a': 2, 'b': 3}",
+        // `dyn` beside another key or value type, as for `st`.
+        "{'b': 1}.merge(st).size() == 2",
+        "st.merge({'b': 1}).size() == 2",
+        "{'b': 1}.merge({'a': dyn(2)}).a == 2",
+    }) |source| {
+        errdefer std.debug.print("expression: {s}\n", .{source});
+        for ([_]bool{ false, true }) |unchecked| {
+            var program = if (unchecked)
+                try compile_mod.compileUnchecked(std.testing.allocator, &environment, source)
+            else
+                try compile_mod.compile(std.testing.allocator, &environment, source);
+            defer program.deinit();
+            var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
+            defer result.deinit(std.testing.allocator);
+            try std.testing.expect(result.bool);
+        }
+    }
+    try std.testing.expectError(error.InvalidCall, compile_mod.compile(std.testing.allocator, &environment, "{'a': 1}.merge({1: 1})"));
 }
 
 test "maps merge treats numeric keys with CEL equality" {

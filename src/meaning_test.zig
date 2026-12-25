@@ -520,6 +520,11 @@ test "a well-known message is the type of its values wherever it is declared" {
     var activation = cel.Activation.init(gpa);
     defer activation.deinit();
     try activation.put("vNull", .null);
+    // An `Any` and a `Value` can be used as whatever they hold.
+    try environment.addVarTyped("x", try environment.types.messageOf("google.protobuf.Any"));
+    var key = "n".*;
+    var entries: [1]cel.value.MapEntry = .{.{ .key = .{ .string = &key }, .value = int(1) }};
+    try activation.put("x", .{ .map = .fromOwnedSlice(&entries) });
     var buffer: [1024]u8 = undefined;
     for (well_known_messages) |known| {
         const name, const literal = known;
@@ -542,6 +547,7 @@ test "a well-known message is the type of its values wherever it is declared" {
     }
     for ([_][]const u8{
         "pNull(vNull) && pNull(null) && pNull([vNull][0]) && vNull == null && [vNull, null][0] == null",
+        "x.n == 1 && x.n + 1 == 2 && vAny + 1 == 2 && vValue + 1.0 == 2.0",
         // The declaration keeps the message, whose name says how a field is
         // encoded.
         "type(M{fValue: 1}.fValue) == double",
@@ -604,6 +610,7 @@ test "the first of two overloads that a value fits runs" {
     try activation.put("i", int(1));
     const cases = [_]struct { name: []const u8, first: cel.TypeRef, second: cel.TypeRef, argument: []const u8, result: cel.TypeRef }{
         .{ .name = "a", .first = any, .second = b.int_type, .argument = "1", .result = b.string_type },
+        .{ .name = "v", .first = try t.messageOf("google.protobuf.Value"), .second = b.int_type, .argument = "1", .result = b.string_type },
         .{ .name = "b", .first = b.int_type, .second = any, .argument = "1", .result = b.string_type },
         .{ .name = "c", .first = any, .second = m, .argument = "t.M{}", .result = b.string_type },
         .{ .name = "d", .first = int32, .second = int64, .argument = "i", .result = b.string_type },
