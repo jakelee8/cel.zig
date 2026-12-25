@@ -1866,6 +1866,7 @@ test "messages are equal by the fields that are present" {
         "t.M{n: 1} != t.M{} && t.M{} != t.M{xs: [0]} && t.M{m: {'': 0}} != t.M{}",
         // -0.0 is not the default, as in protobuf.
         "t.M{d: -0.0} != t.M{} && has(t.M{d: -0.0}.d)",
+        "t.M{d: -0.0} != t.M{d: 0.0} && t.M{d: 0.0} != t.M{d: -0.0} && t.M{d: -0.0} == t.M{d: -0.0}",
         // Fields with presence: a oneof member, a message and a wrapper.
         "t.M{e: 0} != t.M{} && t.M{} != t.M{e: 0} && t.M{e: 0} == t.M{e: 0}",
         "t.M{inner: t.M{}} != t.M{} && t.M{w: 0} != t.M{} && t.M{w: null} == t.M{}",
@@ -2004,6 +2005,14 @@ test "a message that a host builds is compared by the fields that it holds" {
         const result = try program.evaluate(gpa, &activation, .{});
         try std.testing.expect(result.bool);
     }
+    // Without a mark a value compares with the default as a number.
+    var zero = [_]value.MessageField{.{ .name = @constCast("d"), .value = .{ .double = -0.0 } }};
+    try activation.put("z", .{ .message = .{ .name = @constCast("t.M"), .fields = .fromOwnedSlice(&zero) } });
+    try environment.addVarTyped("z", try environment.types.messageOf("t.M"));
+    var unmarked = try @import("../compiler/compile.zig").compile(gpa, &environment, "z == t.M{d: 0.0} && t.M{d: 0.0} == z");
+    defer unmarked.deinit();
+    const same = try unmarked.evaluate(gpa, &activation, .{});
+    try std.testing.expect(same.bool);
     // A message of an evaluation keeps the marks as the value of a variable.
     var made = try @import("../compiler/compile.zig").compile(gpa, &environment, "t.M{n: 0}");
     defer made.deinit();

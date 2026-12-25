@@ -638,7 +638,6 @@ try std.testing.expectEqual(1, try intOf(&env, "paint(dyn(7))", &activation));
 - `math.greatest` and `math.least` pass over NaN, where cel-go gives an error. `sort` and `sortBy` of a list with NaN are an error, where cel-go gives a list.
 - A duration can be longer than the 292 years of Go.
 - A binding that nothing reads still costs its units.
-- `t.M{d: -0.0} == t.M{d: 0.0}` is `true`, where cel-go gives `false`.
 - `has(x.a)` on a value without fields is an error, as cel-spec requires, where cel-go gives `false`, except for a list.
 - An invalid escape in a query stays literal text, see [URLs](#urls).
 
@@ -653,7 +652,6 @@ for ([_][]const u8{
     "9007199254740993 != 9007199254740992.0",
     "math.greatest(1.0, 0.0 / 0.0) == 1.0",
     "duration('2600000h') > duration('1h')",
-    "t.M{d: -0.0} == t.M{d: 0.0}",
     "t.M{nums: []} == t.M{}",
     "t.M{d: 0.0} != t.M{}",
 }) |source| {
@@ -758,7 +756,7 @@ Code that used an earlier version of the library has to expect these:
 - The parser groups an `&&` or `||` chain so that its tree is as low as the operands allow. Unparsed text writes the chain without parentheses, and a number before a call, select or index in them: `(5).f()`. The parentheses of a number count no nesting.
 - A minus and a number are one literal, as in cel-go: `-5.f()` is `(-5).f()`, where it was `-(5.f())`, and `-5` is one `literal_int` node.
 - `proto.hasExt` is false for a declared field without presence that holds its default, and `proto.getExt` of a declared field that is not set gives its default.
-- Messages are equal by proto3: a field without presence that holds its default equals an absent one, so `t.User{nums: []} == t.User{}`.
+- Messages are equal by proto3: a field without presence that holds its default equals an absent one, so `t.User{nums: []} == t.User{}`. Its default differs from each other value of the field, so `t.M{d: -0.0} != t.M{d: 0.0}`.
 - `string(1e6)` is `'1e+06'`, and the infinities are `'+Inf'` and `'-Inf'`.
 - The time zone `Z` and a precision above 100 are errors.
 - `isURL`, `url`, `format.uri`, `isIP`, `ip`, `cidr`, `isSemver` and `semver` refuse texts that Go refuses. Wire data that protobuf refuses is refused, and a field that occurs twice is read as protobuf reads it.
@@ -821,7 +819,7 @@ A message keeps the fields of the wire that its declaration does not read, and `
 
 A declared message has no `oneof`, so two members of one can both be present.
 
-Messages are equal as in proto3: a field without presence that holds its default equals an absent one. A host that builds a message value by hand sets `MessageField.implicit` on such a field for this; without it, the field equals only one that holds the same value. `has` of a proto3 `double` field that holds -0.0 is true.
+Messages are equal as in proto3: a field without presence that holds its default equals an absent one, and differs from one that holds any other value, -0.0 too. A host that builds a message value by hand sets `MessageField.implicit` on such a field for this; without it, the field equals only one that holds the same value. `has` of a proto3 `double` field that holds -0.0 is true.
 
 `proto.hasExt` and `proto.getExt` of a field that the message's declaration has are `has` and a select of it, so an unset one gives its default. Of any other name they read what the message holds, such as an extension that a host set and nothing declares, and `proto.getExt` of one that it does not hold is `NoSuchField`.
 
