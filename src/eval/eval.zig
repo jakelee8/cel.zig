@@ -364,7 +364,7 @@ const Evaluator = struct {
             .literal_null => value.Value{ .null = {} },
             .literal_string => |id| try value.string(self.allocator, self.program.ast.strings.getText(id)),
             .literal_bytes => |id| try value.bytesValue(self.allocator, self.program.ast.strings.get(id)),
-            .ident => |name_ref| self.evalIdent(index, name_ref),
+            .ident => |name| self.evalIdent(index, name),
             .unary => |u| self.evalUnary(index, u),
             .binary => |b| self.evalBinary(index, b),
             .conditional => |c| self.evalConditional(c),
@@ -420,13 +420,12 @@ const Evaluator = struct {
         try state.capture(index, result);
     }
 
-    fn evalIdent(self: *Evaluator, index: ast.Index, name_ref: ast.NameRef) env.EvalError!value.Value {
-        if (!name_ref.absolute and name_ref.segments.len == 1) {
-            const id = self.program.ast.name_segments.items[name_ref.segments.start];
-            if (self.scope.lookupName(.{ .ident = id })) |bound| return self.cloneValue(try bound);
+    fn evalIdent(self: *Evaluator, index: ast.Index, name: ast.Name) env.EvalError!value.Value {
+        if (!name.absolute) {
+            if (self.scope.lookupName(.{ .ident = name.id })) |bound| return self.cloneValue(try bound);
         }
         if (self.activation.unknown_patterns.items.len != 0) {
-            var attribute = try self.rootAttribute(index, name_ref);
+            var attribute = try self.rootAttribute(index, name);
             defer attribute.deinit(self.allocator);
             if (try self.matchUnknown(&attribute, 0)) |unknown| return unknown;
         }
@@ -719,9 +718,9 @@ const Evaluator = struct {
     }
 
     /// The name that the chain reads from, when it is no local binding.
-    fn rootName(self: *Evaluator, chain: *const Chain) ?ast.NameRef {
+    fn rootName(self: *Evaluator, chain: *const Chain) ?ast.Name {
         return switch (self.program.ast.node(chain.root).data) {
-            .ident => |name_ref| if (self.isLocalName(name_ref)) null else name_ref,
+            .ident => |name| if (self.isLocalName(name)) null else name,
             else => null,
         };
     }
@@ -764,8 +763,8 @@ const Evaluator = struct {
     /// The index expressions are evaluated here, before the root, only when a
     /// pattern applies to a name at the root.
     fn matchChain(self: *Evaluator, chain: *Chain, presence: bool, out: *value.Value) env.EvalError!bool {
-        const name_ref = self.rootName(chain) orelse return false;
-        chain.attribute = try self.rootAttribute(chain.root, name_ref);
+        const name = self.rootName(chain) orelse return false;
+        chain.attribute = try self.rootAttribute(chain.root, name);
         const attribute = &chain.attribute.?;
         attribute.fields = self.leadingFields(chain, presence);
         const links = chain.links.itemsMut();
@@ -1708,17 +1707,14 @@ const Evaluator = struct {
     }
 
     /// Whether an enclosing macro binds the name.
-    fn isLocalName(self: *Evaluator, name_ref: ast.NameRef) bool {
-        if (name_ref.absolute or name_ref.segments.len != 1) return false;
-        return self.scope.binds(self.program.ast.name_segments.items[name_ref.segments.start]);
+    fn isLocalName(self: *Evaluator, name: ast.Name) bool {
+        return !name.absolute and self.scope.binds(name.id);
     }
 
     /// The attribute of a root name, before any qualifier.
-    fn rootAttribute(self: *Evaluator, index: ast.Index, name_ref: ast.NameRef) env.EvalError!CapturedAttribute {
-        const root_name = try self.allocator.alloc(u8, resolve.joinedNameRefLen(&self.program.ast, name_ref));
-        resolve.writeJoinedNameRef(&self.program.ast, name_ref, root_name);
+    fn rootAttribute(self: *Evaluator, index: ast.Index, name: ast.Name) env.EvalError!CapturedAttribute {
         return .{
-            .root_name = root_name,
+            .root_name = try self.allocator.dupe(u8, self.program.ast.strings.getName(name.id)),
             .root_expr_id = @backingInt(index),
         };
     }

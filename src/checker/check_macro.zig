@@ -3,9 +3,9 @@ const ast = @import("../parse/ast.zig");
 const scope_mod = @import("../compiler/scope.zig");
 const types = @import("../env/types.zig");
 
-pub fn checkHasMacro(comptime ErrorType: type, self: anytype, index: ast.Index, call: ast.Call) ErrorType!types.TypeRef {
-    if (call.args.len != 1) return ErrorType.InvalidMacro;
-    const arg_index = self.ast.expr_ranges.items[call.args.start];
+pub fn checkHasMacro(comptime ErrorType: type, self: anytype, index: ast.Index, args: ast.Range) ErrorType!types.TypeRef {
+    if (args.len != 1) return ErrorType.InvalidMacro;
+    const arg_index = self.ast.expr_ranges.items[args.start];
     switch (self.ast.node(arg_index).data) {
         .select => |select| {
             const target_ty = try self.check(select.target);
@@ -43,22 +43,22 @@ pub fn checkHasMacro(comptime ErrorType: type, self: anytype, index: ast.Index, 
     return self.env.types.builtins.bool_type;
 }
 
-pub fn checkBindMacro(comptime ErrorType: type, self: anytype, index: ast.Index, call: ast.Call) ErrorType!types.TypeRef {
-    if (call.args.len != 3) return ErrorType.InvalidMacro;
-    const binding_name = scope_mod.simpleIdent(self.ast, self.ast.expr_ranges.items[call.args.start]) orelse return ErrorType.InvalidMacro;
-    const binding_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 1]);
+pub fn checkBindMacro(comptime ErrorType: type, self: anytype, index: ast.Index, args: ast.Range) ErrorType!types.TypeRef {
+    if (args.len != 3) return ErrorType.InvalidMacro;
+    const binding_name = scope_mod.simpleIdent(self.ast, self.ast.expr_ranges.items[args.start]) orelse return ErrorType.InvalidMacro;
+    const binding_ty = try self.check(self.ast.expr_ranges.items[args.start + 1]);
     try self.bindName(.{ .ident = binding_name }, binding_ty);
     defer _ = self.scope.popName();
 
-    const body_ty = try self.check(self.ast.expr_ranges.items[call.args.start + 2]);
+    const body_ty = try self.check(self.ast.expr_ranges.items[args.start + 2]);
     self.resolutions[@backingInt(index)] = .{ .macro = .bind };
     return body_ty;
 }
 
-pub fn checkBlockMacro(comptime ErrorType: type, self: anytype, index: ast.Index, call: ast.Call) ErrorType!types.TypeRef {
-    if (call.args.len != 2) return ErrorType.InvalidMacro;
-    const bindings_index = self.ast.expr_ranges.items[call.args.start];
-    const body_index = self.ast.expr_ranges.items[call.args.start + 1];
+pub fn checkBlockMacro(comptime ErrorType: type, self: anytype, index: ast.Index, args: ast.Range) ErrorType!types.TypeRef {
+    if (args.len != 2) return ErrorType.InvalidMacro;
+    const bindings_index = self.ast.expr_ranges.items[args.start];
+    const body_index = self.ast.expr_ranges.items[args.start + 1];
     const bindings_range = switch (self.ast.node(bindings_index).data) {
         .list => |range| range,
         else => return ErrorType.InvalidMacro,
@@ -79,18 +79,18 @@ pub fn checkBlockMacro(comptime ErrorType: type, self: anytype, index: ast.Index
     return body_ty;
 }
 
-pub fn checkBlockIndexCall(comptime ErrorType: type, self: anytype, index: ast.Index, call: ast.Call) ErrorType!types.TypeRef {
-    if (call.args.len != 1) return ErrorType.InvalidCall;
+pub fn checkBlockIndexCall(comptime ErrorType: type, self: anytype, index: ast.Index, args: ast.Range) ErrorType!types.TypeRef {
+    if (args.len != 1) return ErrorType.InvalidCall;
     if (self.scope.depth() == 0) return ErrorType.InvalidCall;
     const depth = self.scope.depth() - 1;
-    const slot = try self.parseU32LiteralArg(self.ast.expr_ranges.items[call.args.start]);
+    const slot = try self.parseU32LiteralArg(self.ast.expr_ranges.items[args.start]);
     const binding_ty = self.scope.slot(depth, slot) orelse return ErrorType.InvalidCall;
     self.resolutions[@backingInt(index)] = .{ .block_index = .{ .depth = depth, .index = slot } };
     return binding_ty;
 }
 
-pub fn checkIterVarCall(comptime ErrorType: type, self: anytype, index: ast.Index, call: ast.Call) ErrorType!types.TypeRef {
-    const ref = scope_mod.iterVarOf(self.ast, call.args) orelse return ErrorType.InvalidCall;
+pub fn checkIterVarCall(comptime ErrorType: type, self: anytype, index: ast.Index, args: ast.Range) ErrorType!types.TypeRef {
+    const ref = scope_mod.iterVarOf(self.ast, args) orelse return ErrorType.InvalidCall;
     const binding_ty = self.scope.lookupName(.{ .iter_var = ref }) orelse return ErrorType.InvalidCall;
     self.resolutions[@backingInt(index)] = .{ .iter_var = ref };
     return binding_ty;

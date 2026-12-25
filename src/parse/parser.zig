@@ -181,7 +181,7 @@ pub fn stackKind(tree: *const ast.Ast, data: ast.Data) StackKind {
         .message => .message,
         .select => .select,
         .index => .index,
-        .call => |call| if (call.args.len == 1 and std.mem.eql(u8, tree.strings.getName(tree.name_segments.items[call.name.segments.start]), "has"))
+        .call => |call| if (call.args.len == 1 and std.mem.eql(u8, tree.strings.getName(call.name.id), "has"))
             .has
         else
             .call,
@@ -229,8 +229,7 @@ fn receiverKind(tree: *const ast.Ast, call: ast.ReceiverCall) StackKind {
 
 fn isCelNamespace(tree: *const ast.Ast, index: ast.Index) bool {
     const data = tree.node(index).data;
-    return data == .ident and data.ident.segments.len == 1 and
-        std.mem.eql(u8, tree.strings.getName(tree.name_segments.items[data.ident.segments.start]), "cel");
+    return data == .ident and std.mem.eql(u8, tree.strings.getName(data.ident.id), "cel");
 }
 
 /// One expansion of a host macro.
@@ -748,7 +747,7 @@ const Parser = struct {
         }
 
         const name_id = try self.expectIdentifier(false);
-        const name_ref = try self.ast.appendName(absolute, &.{name_id});
+        const name: ast.Name = .{ .absolute = absolute, .id = name_id };
 
         if (self.matchTag(.l_paren)) {
             const args = try self.parseArgumentList();
@@ -761,7 +760,7 @@ const Parser = struct {
             return self.addNode(.{
                 .where = where,
                 .data = .{ .call = .{
-                    .name = name_ref,
+                    .name = name,
                     .args = args,
                 } },
             });
@@ -770,7 +769,7 @@ const Parser = struct {
         const end_span = self.previous().where;
         return self.addNode(.{
             .where = mergeSpans(start_tok.where, end_span),
-            .data = .{ .ident = name_ref },
+            .data = .{ .ident = name },
         });
     }
 
@@ -852,15 +851,14 @@ const Parser = struct {
             absolute = true;
         }
 
-        var segments: std.ArrayListUnmanaged(strings.StringTable.NameId) = .empty;
-        defer segments.deinit(self.allocator);
-
-        try segments.append(self.allocator, try self.expectIdentifier(true));
+        const first = try self.expectIdentifier(true);
+        var rest: std.ArrayListUnmanaged(strings.StringTable.NameId) = .empty;
+        defer rest.deinit(self.allocator);
         while (self.matchTag(.dot)) {
-            try segments.append(self.allocator, try self.expectIdentifier(true));
+            try rest.append(self.allocator, try self.expectIdentifier(true));
         }
 
-        const name = try self.ast.appendName(absolute, segments.items);
+        const name = try self.ast.appendMessageName(absolute, first, rest.items);
         _ = try self.expectTag(.l_brace);
 
         var fields: std.ArrayListUnmanaged(ast.FieldInit) = .empty;
@@ -962,7 +960,7 @@ const Parser = struct {
             .boolean => |v| .{ .literal_bool = v },
             .null_value => .literal_null,
             .ident => |name| .{ .ident = try self.templateName(name) },
-            .fresh => |number| .{ .ident = try self.ast.appendName(false, &.{try self.freshName(number)}) },
+            .fresh => |number| .{ .ident = .{ .absolute = false, .id = try self.freshName(number) } },
             .unary => |unary| .{ .unary = .{ .op = unary.op, .expr = try self.build(scratch, expansion, unary.expr) } },
             .binary => |binary| .{ .binary = .{
                 .op = binary.op,
@@ -1096,9 +1094,9 @@ const Parser = struct {
         return self.addNode(node);
     }
 
-    fn templateName(self: *Parser, name: []const u8) Error!ast.NameRef {
+    fn templateName(self: *Parser, name: []const u8) Error!ast.Name {
         const absolute = std.mem.startsWith(u8, name, ".");
-        return self.ast.appendName(absolute, &.{try self.templateNameId(name[@intFromBool(absolute)..])});
+        return .{ .absolute = absolute, .id = try self.templateNameId(name[@intFromBool(absolute)..]) };
     }
 
     fn templateNameId(self: *Parser, name: []const u8) Error!strings.StringTable.NameId {

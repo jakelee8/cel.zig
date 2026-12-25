@@ -78,7 +78,7 @@ pub const Writer = struct {
             .literal_null => try self.buffer.appendSlice(self.allocator, "null"),
             .literal_string => |id| try self.appendQuoted(self.tree.strings.getText(id), false),
             .literal_bytes => |id| try self.appendQuoted(self.tree.strings.get(id), true),
-            .ident => |name_ref| try self.writeNameRef(name_ref),
+            .ident => |name| try self.writeName(name),
             .unary => |unary| {
                 try self.buffer.appendSlice(self.allocator, switch (unary.op) {
                     .logical_not => "!",
@@ -123,7 +123,7 @@ pub const Writer = struct {
                 try self.buffer.append(self.allocator, '}');
             },
             .message => |msg| {
-                try self.writeNameRef(msg.name);
+                try self.writeMessageName(msg.name);
                 try self.buffer.append(self.allocator, '{');
                 for (0..msg.fields.len) |i| {
                     if (i != 0) try self.buffer.appendSlice(self.allocator, ", ");
@@ -136,7 +136,7 @@ pub const Writer = struct {
                 try self.buffer.append(self.allocator, '}');
             },
             .call => |call| {
-                try self.writeNameRef(call.name);
+                try self.writeName(call.name);
                 try self.buffer.append(self.allocator, '(');
                 for (0..call.args.len) |i| {
                     if (i != 0) try self.buffer.appendSlice(self.allocator, ", ");
@@ -220,11 +220,15 @@ pub const Writer = struct {
         try self.buffer.append(self.allocator, '"');
     }
 
-    fn writeNameRef(self: *Writer, name_ref: ast.NameRef) std.mem.Allocator.Error!void {
-        if (name_ref.absolute) try self.buffer.append(self.allocator, '.');
-        for (0..name_ref.segments.len) |i| {
-            if (i != 0) try self.buffer.append(self.allocator, '.');
-            const id = self.tree.name_segments.items[name_ref.segments.start + i];
+    fn writeName(self: *Writer, name: ast.Name) std.mem.Allocator.Error!void {
+        if (name.absolute) try self.buffer.append(self.allocator, '.');
+        try self.writeIdentifier(self.tree.strings.getName(name.id));
+    }
+
+    fn writeMessageName(self: *Writer, name: ast.MessageName) std.mem.Allocator.Error!void {
+        try self.writeName(.{ .absolute = name.absolute, .id = name.first });
+        for (self.tree.restOf(name)) |id| {
+            try self.buffer.append(self.allocator, '.');
             try self.writeIdentifier(self.tree.strings.getName(id));
         }
     }

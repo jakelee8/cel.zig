@@ -443,6 +443,18 @@ test "without optional types their syntax is an error" {
     program.deinit();
 }
 
+test "without optional types a finished tree that holds their syntax is refused" {
+    var environment = try cel.Env.init(gpa, &.{ cel.optionalTypes(false), cel.variable("d", cel.DynType) });
+    defer environment.deinit();
+    for ([_][]const u8{ "d.?a", "d[?'a']", "[?d]", "{?'a': d}", "google.protobuf.Int64Value{?value: d}", "has(d.?a)", "[1].map(x, !d.?a)" }) |source| {
+        errdefer std.debug.print("source: {s}\n", .{source});
+        try std.testing.expectError(error.UnexpectedToken, cel.compileParsed(gpa, &environment, try cel.parseExpr(gpa, source)));
+        try std.testing.expectError(error.UnexpectedToken, cel.compileParsedUnchecked(gpa, &environment, try cel.parseExpr(gpa, source)));
+    }
+    var program = try cel.compileParsed(gpa, &environment, try cel.parseExpr(gpa, "d.a[0] in [d, {'a': d}]"));
+    program.deinit();
+}
+
 test "without optional types no function that holds one is found" {
     const gone = [_][]const u8{
         "optional.of(1)",
