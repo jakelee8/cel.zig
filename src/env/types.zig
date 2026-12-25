@@ -748,7 +748,25 @@ pub const TypeProvider = struct {
             _ = try self.addMessage(message_name);
             return self.addProtobufFieldWithOptions(message_name, field_name, number, ty, encoding, presence, default_value);
         };
-        try self.messages.items[idx].addFieldWithDefault(field_name, number, ty, encoding, presence, default_value);
+        try self.messages.items[idx].addFieldWithDefault(field_name, number, try self.fieldType(ty), encoding, presence, default_value);
+    }
+
+    /// The type that a field declared with `ty` has: an `Any` or `Value`, also
+    /// in a list or a map, holds every value, so it is `dyn`, as in cel-go.
+    fn fieldType(self: *TypeProvider, ty: TypeRef) !TypeRef {
+        return switch (self.spec(ty)) {
+            .message => if (self.holdsEveryValue(ty)) self.builtins.dyn_type else ty,
+            .list => |element| if (self.holdsEveryValue(element)) try self.listOf(self.builtins.dyn_type) else ty,
+            .map => |map| if (self.holdsEveryValue(map.value)) try self.mapOf(map.key, self.builtins.dyn_type) else ty,
+            else => ty,
+        };
+    }
+
+    fn holdsEveryValue(self: *const TypeProvider, ty: TypeRef) bool {
+        return switch (self.spec(ty)) {
+            .message => |name| std.mem.eql(u8, name, "google.protobuf.Any") or std.mem.eql(u8, name, "google.protobuf.Value"),
+            else => false,
+        };
     }
 
     /// The types of the fields are numbers of the provider that holds the

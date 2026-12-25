@@ -351,7 +351,7 @@ test "each parse limit at its bound and one beyond" {
     try expectLimit(.{ .nodes = 3 }, null, "1 + 1");
     try expectLimit(.{ .nodes = 2 }, error.ExpressionTooLarge, "1 + 1");
     try expectLimit(.{ .nesting_depth = 3 }, null, "((1))");
-    try expectLimit(.{ .nesting_depth = 3 }, error.ExpressionNestingExceeded, "(((1)))");
+    try expectLimit(.{ .nesting_depth = 3 }, error.ExpressionNestingExceeded, "(((x)))");
     try expectLimit(.{ .nesting_depth = 2 }, error.ExpressionNestingExceeded, "!!1");
     const two_additions = 2 * cel.parse.parser.stackWeight(.arithmetic);
     try expectLimit(.{ .stack_bytes = two_additions }, null, "1 + 1 + 1");
@@ -360,18 +360,24 @@ test "each parse limit at its bound and one beyond" {
     // get there, so that the source, which takes most of the memory, is short.
     const calls = std.math.maxInt(u32) / cel.parse.parser.stackWeight(.select) / many_selects + 1;
     {
-        const endless = try repeated("", "x", ".m()", calls);
+        const tall = try repeated("", "x", ".m()", calls);
+        defer gpa.free(tall);
+        const endless = try std.mem.concat(gpa, u8, &.{ tall, " && a && b" });
         defer gpa.free(endless);
         const unlimited = std.math.maxInt(u32);
         var tree = try cel.parse.parseWithOptions(gpa, endless, .{
             .limits = .{ .stack_bytes = unlimited, .macro_nodes = unlimited },
             .macros = &.{.{ .name = "m", .receiver = true, .args = 0, .expand = gives(&selects) }},
         });
-        tree.deinit();
+        defer tree.deinit();
+        // The chain keeps each operand.
+        var links: usize = 0;
+        for (tree.nodes.items) |node| links += @intFromBool(node.data == .binary);
+        try std.testing.expectEqual(2, links);
     }
 
     // The defaults, and limits above them.
-    const parens = try repeated("(", "1", ")", 250);
+    const parens = try repeated("(", "x", ")", 250);
     defer gpa.free(parens);
     try expectLimit(.{}, error.ExpressionNestingExceeded, parens);
     try expectLimit(.{ .nesting_depth = 251 }, null, parens);

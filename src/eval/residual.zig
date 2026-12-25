@@ -1,5 +1,6 @@
 const std = @import("std");
 const ast = @import("../parse/ast.zig");
+const parser = @import("../parse/parser.zig");
 const unparse_mod = @import("../parse/unparse.zig");
 const appendFormat = @import("../util/fmt.zig").appendFormat;
 const cel_time = @import("../library/cel_time.zig");
@@ -33,8 +34,8 @@ pub const PartialEvaluation = struct {
 /// `cel.compileExpanded` reads the text in the environment of the program. A
 /// value stands in it only as text that means it there: a name is written from
 /// the root, and only when the root gives that name the meaning, and no value
-/// nests deeper than the parse limit. Else the expression that gave the value
-/// stays.
+/// is taller than the nesting and the stack weight that the parser accepts.
+/// Else the expression that gave the value stays.
 pub fn residualize(
     allocator: std.mem.Allocator,
     program: *const compiler_program.Program,
@@ -47,7 +48,7 @@ pub fn residualize(
         .bindings = &bindings,
         .state = state,
     };
-    defer allocator.free(ctx.nestings);
+    defer allocator.free(ctx.heights);
     var writer = unparse_mod.Writer{
         .allocator = allocator,
         .tree = &program.ast,
@@ -92,8 +93,8 @@ const ResidualCtx = struct {
     program: *const compiler_program.Program,
     bindings: *const static_bool.Bindings,
     state: *const eval.EvalState,
-    /// `unparse.nestings` of the program, made when first read.
-    nestings: []u32 = &.{},
+    /// `unparse.heights` of the program, made when first read.
+    heights: []unparse_mod.Height = &.{},
 };
 
 /// Writes `known` as text whose static type is exactly `ty`, the type of the
@@ -111,6 +112,7 @@ fn writeTyped(
 ) std.mem.Allocator.Error!bool {
     const checkpoint = writer.buffer.items.len;
     const depth = writer.depth;
+    const weight = writer.weight;
     const spec = ctx.program.typeSpec(ty);
     const written = switch (spec) {
         .dyn => blk: {
@@ -120,7 +122,7 @@ fn writeTyped(
             break :blk true;
         },
         .list => |element| blk: {
-            if (known != .list or known.list.items.len == 0 or !enter(ctx, writer)) break :blk false;
+            if (known != .list or known.list.items.len == 0 or !enter(ctx, writer, .list)) break :blk false;
             try writer.buffer.append(writer.allocator, '[');
             for (known.list.items, 0..) |item, i| {
                 if (i != 0) try writer.buffer.appendSlice(writer.allocator, ", ");
@@ -130,7 +132,7 @@ fn writeTyped(
             break :blk true;
         },
         .map => |map| blk: {
-            if (known != .map or known.map.items.len == 0 or !enter(ctx, writer)) break :blk false;
+            if (known != .map or known.map.items.len == 0 or !enter(ctx, writer, .map)) break :blk false;
             try writer.buffer.append(writer.allocator, '{');
             for (known.map.items, 0..) |entry, i| {
                 if (i != 0) try writer.buffer.appendSlice(writer.allocator, ", ");
@@ -155,17 +157,40 @@ fn writeTyped(
             try appendOperand(ctx, writer, known, parent_prec, pos),
     };
     writer.depth = depth;
+    writer.weight = weight;
     if (!written) writer.buffer.items.len = checkpoint;
     return written;
 }
 
-/// Goes one level deeper in the text, as the parser does for a list item, an
-/// argument or a part in parentheses. False when the parser would refuse it.
-/// `writeTyped` and `appendValue` restore the depth.
-fn enter(ctx: *const ResidualCtx, writer: *unparse_mod.Writer) bool {
-    if (writer.depth >= ctx.program.env.parse_limits.nesting_depth) return false;
+/// Goes into a node of `kind`, as the parser does for a list item or an
+/// argument: one level deeper, and below its stack weight. False when the
+/// parser would refuse it. `writeTyped` and `appendValue` restore both.
+fn enter(ctx: *const ResidualCtx, writer: *unparse_mod.Writer, kind: parser.StackKind) bool {
+    if (writer.depth >= ctx.program.env.parse_limits.nesting_depth or !bear(ctx, writer, kind)) return false;
     writer.depth += 1;
     return true;
+}
+
+/// Goes below the stack weight of a node of `kind`. False when the parser would
+/// refuse it.
+fn bear(ctx: *const ResidualCtx, writer: *unparse_mod.Writer, kind: parser.StackKind) bool {
+    const weight = writer.weight +| parser.stackWeight(kind);
+    if (weight > ctx.program.env.parse_limits.stack_bytes) return false;
+    writer.weight = weight;
+    return true;
+}
+
+/// Goes into a call of `name` from the root. What stands before the last dot is
+/// the target of the call.
+fn enterCall(ctx: *const ResidualCtx, writer: *unparse_mod.Writer, name: []const u8) bool {
+    const last = std.mem.lastIndexOfScalar(u8, name, '.') orelse return enter(ctx, writer, .call);
+    return enter(ctx, writer, .receiver_call) and nameFits(ctx, writer, name[0..last]);
+}
+
+/// Whether the parser takes `name` from the root here, a select for each dot.
+fn nameFits(ctx: *const ResidualCtx, writer: *const unparse_mod.Writer, name: []const u8) bool {
+    const selects: u32 = @intCast(std.mem.countScalar(u8, name, '.'));
+    return writer.weight +| selects *| parser.stackWeight(.select) <= ctx.program.env.parse_limits.stack_bytes;
 }
 
 /// The argument that a written call of a function gets.
@@ -182,7 +207,7 @@ fn openCall(
     argument: Argument,
 ) std.mem.Allocator.Error!bool {
     if (!isStandardFunction(ctx.program.env, name, argument, standard)) return false;
-    if (argument != .none and !enter(ctx, writer)) return false;
+    if (!(if (argument == .none) bear(ctx, writer, .receiver_call) else enterCall(ctx, writer, name))) return false;
     try writer.buffer.appendSlice(writer.allocator, "." ++ name ++ "(");
     return true;
 }
@@ -244,8 +269,8 @@ fn literalBuilds(declared: *const schema.MessageDecl, message: value.DynamicMess
     return true;
 }
 
-/// `appendValue` for an operand: a negative number binds like a unary minus,
-/// so the target of a select, index or call needs parentheses.
+/// `appendValue` for an operand: a number binds like a unary minus, so the
+/// target of a select, index or call needs parentheses.
 fn appendOperand(
     ctx: *const ResidualCtx,
     writer: *unparse_mod.Writer,
@@ -259,9 +284,6 @@ fn appendOperand(
         else => .literal_null,
     };
     if (!unparse_mod.needsParens(data, parent_prec, pos)) return appendValue(ctx, writer, known);
-    const depth = writer.depth;
-    defer writer.depth = depth;
-    if (!enter(ctx, writer)) return false;
     const checkpoint = writer.buffer.items.len;
     try writer.buffer.append(writer.allocator, '(');
     if (!try appendValue(ctx, writer, known)) {
@@ -277,24 +299,21 @@ fn appendOperand(
 fn appendValue(ctx: *const ResidualCtx, writer: *unparse_mod.Writer, known: value.Value) std.mem.Allocator.Error!bool {
     const checkpoint = writer.buffer.items.len;
     const depth = writer.depth;
+    const weight = writer.weight;
     var committed = false;
     defer {
         writer.depth = depth;
+        writer.weight = weight;
         if (!committed) writer.buffer.items.len = checkpoint;
     }
     const allocator = writer.allocator;
     const environment = ctx.program.env;
 
     switch (known) {
-        .int => |v| {
-            // A minus is one level of the parser.
-            if (v < 0 and !enter(ctx, writer)) return false;
-            try appendFormat(&writer.buffer, allocator, "{d}", .{v});
-        },
+        .int => |v| try appendFormat(&writer.buffer, allocator, "{d}", .{v}),
         .uint => |v| try appendFormat(&writer.buffer, allocator, "{d}u", .{v}),
         .double => |v| {
             if (!std.math.isFinite(v)) return false;
-            if (std.math.signbit(v) and !enter(ctx, writer)) return false;
             try writer.appendDouble(v);
         },
         .bool => |v| try writer.buffer.appendSlice(allocator, if (v) "true" else "false"),
@@ -320,11 +339,10 @@ fn appendValue(ctx: *const ResidualCtx, writer: *unparse_mod.Writer, known: valu
         },
         .enum_value => |enum_value| {
             if (environment.enum_mode != .strong or environment.findEnum(enum_value.type_name) == null) return false;
-            if (!unparse_mod.isTypeLiteralName(enum_value.type_name) or !enter(ctx, writer)) return false;
+            if (!unparse_mod.isTypeLiteralName(enum_value.type_name) or !enterCall(ctx, writer, enum_value.type_name)) return false;
             try writer.buffer.append(allocator, '.');
             try writer.buffer.appendSlice(allocator, enum_value.type_name);
             try writer.buffer.append(allocator, '(');
-            if (enum_value.value < 0 and !enter(ctx, writer)) return false;
             try appendFormat(&writer.buffer, allocator, "{d}", .{enum_value.value});
             try writer.buffer.append(allocator, ')');
         },
@@ -343,12 +361,12 @@ fn appendValue(ctx: *const ResidualCtx, writer: *unparse_mod.Writer, known: valu
         },
         .type_name => |name| {
             // Always from the root: a macro can bind the name.
-            if (!unparse_mod.isTypeLiteralName(name) or !namesType(environment, name)) return false;
+            if (!unparse_mod.isTypeLiteralName(name) or !namesType(environment, name) or !nameFits(ctx, writer, name)) return false;
             try writer.buffer.append(allocator, '.');
             try writer.buffer.appendSlice(allocator, name);
         },
         .list => |items| {
-            if (items.items.len != 0 and !enter(ctx, writer)) return false;
+            if (!(if (items.items.len == 0) bear(ctx, writer, .list) else enter(ctx, writer, .list))) return false;
             try writer.buffer.append(allocator, '[');
             for (items.items, 0..) |item, i| {
                 if (i != 0) try writer.buffer.appendSlice(allocator, ", ");
@@ -357,7 +375,7 @@ fn appendValue(ctx: *const ResidualCtx, writer: *unparse_mod.Writer, known: valu
             try writer.buffer.append(allocator, ']');
         },
         .map => |entries| {
-            if (entries.items.len != 0 and !enter(ctx, writer)) return false;
+            if (!(if (entries.items.len == 0) bear(ctx, writer, .map) else enter(ctx, writer, .map))) return false;
             try writer.buffer.append(allocator, '{');
             for (entries.items, 0..) |entry, i| {
                 if (i != 0) try writer.buffer.appendSlice(allocator, ", ");
@@ -371,7 +389,7 @@ fn appendValue(ctx: *const ResidualCtx, writer: *unparse_mod.Writer, known: valu
             const declared = resolve.findDeclaration(environment, msg.name, true) orelse return false;
             if (declared != .message or !std.mem.eql(u8, declared.message.name, msg.name)) return false;
             if (!unparse_mod.isTypeLiteralName(msg.name) or !literalBuilds(declared.message, msg)) return false;
-            if (msg.fields.items.len != 0 and !enter(ctx, writer)) return false;
+            if (!(if (msg.fields.items.len == 0) bear(ctx, writer, .message) else enter(ctx, writer, .message))) return false;
             try writer.buffer.append(allocator, '.');
             try writer.buffer.appendSlice(allocator, msg.name);
             try writer.buffer.append(allocator, '{');
@@ -442,14 +460,20 @@ fn overrideNode(
                 if (ctx.program.nodeType(branch) == ty) {
                     try writer.writeNode(branch, parent_prec, pos);
                 } else if (ctx.program.typeSpec(ty) == .dyn) {
-                    // `dyn(` puts the branch one level deeper than it can
-                    // stand in the conditional.
+                    // `dyn(` can put the branch deeper than it stands in the
+                    // conditional.
+                    if (ctx.heights.len == 0) ctx.heights = try unparse_mod.heights(writer.allocator, writer.tree);
+                    const need = ctx.heights[@backingInt(branch)];
                     const depth = writer.depth;
-                    if (ctx.nestings.len == 0) ctx.nestings = try unparse_mod.nestings(writer.allocator, writer.tree);
-                    const need = ctx.nestings[@backingInt(branch)];
-                    if (depth + 1 + need > ctx.program.env.parse_limits.nesting_depth) return false;
+                    const weight = writer.weight;
+                    const limits = ctx.program.env.parse_limits;
+                    if (depth + 1 + need.nesting > limits.nesting_depth) return false;
+                    if (weight +| parser.stackWeight(.call) +| need.weight > limits.stack_bytes) return false;
                     if (!try openCall(ctx, writer, "dyn", &stdlib.evalDyn, .any)) return false;
-                    defer writer.depth = depth;
+                    defer {
+                        writer.depth = depth;
+                        writer.weight = weight;
+                    }
                     try writer.writeNode(branch, 0, .none);
                     try writer.buffer.append(writer.allocator, ')');
                 } else return false;
@@ -1478,6 +1502,68 @@ test "no written value or wrapper nests deeper than the parse limit" {
     // `dyn(` around the branch would be one level too many.
     try expectWritten(&environment, &.{.{ "n", .{ .int = 1 } }}, "[[[true ? size(q) : 's']]]", "[[[true ? size(q) : \"s\"]]]");
     try expectWritten(&environment, &.{.{ "n", .{ .int = 1 } }}, "[[true ? size(q) : 's']]", "[[.dyn(size(q))]]");
+    // A negative number is no level, also in parentheses.
+    _ = try environment.addFunction("plus", true, &.{ b.int_type, b.int_type }, b.int_type, Pick.ofInt);
+    try expectWritten(&environment, &.{.{ "n", .{ .int = -5 } }}, "[[[[n, q]]]]", "[[[[-5, q]]]]");
+    try expectWritten(&environment, &.{.{ "n", .{ .int = -5 } }}, "[[[n.plus(q)]]]", "[[[(-5).plus(q)]]]");
+}
+
+test "no written value or wrapper is taller than the stack limit" {
+    const allocator = std.testing.allocator;
+    var environment = try env.Env.initDefault(allocator);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    environment.setEnumMode(.strong);
+    try environment.addEnumValue("p.q.Color", "RED", 1);
+    _ = try environment.addMessage("t.M");
+    try environment.addVarTyped("q", b.dyn_type);
+    try environment.addVarTyped("v", b.dyn_type);
+    try environment.addVarTyped("l", try environment.types.listOf(b.int_type));
+    try environment.addVarTyped("c", environment.types.lookupEnum("p.q.Color").?.ty);
+
+    var one = [_]value.Value{.{ .int = -1 }};
+    const list: value.Value = .{ .list = .fromOwnedSlice(&one) };
+    var entry = [_]value.MapEntry{.{ .key = .{ .int = 1 }, .value = list }};
+    var some = list;
+    for ([_]struct { []const u8, value.Value, []const u8 }{
+        .{ "l", list, "[-1]" },
+        .{ "v", list, ".dyn([-1])" },
+        .{ "v", .{ .list = .empty }, ".dyn([])" },
+        .{ "v", .{ .map = .fromOwnedSlice(&entry) }, ".dyn({1: [-1]})" },
+        .{ "v", .{ .optional = .{ .value = &some } }, ".dyn(.optional.of([-1]))" },
+        .{ "v", .{ .optional = .{ .value = null } }, ".dyn(.optional.none())" },
+        .{ "v", .{ .timestamp = .{ .seconds = 5, .nanos = 0 } }, ".dyn(.timestamp(\"1970-01-01T00:00:05Z\"))" },
+        .{ "v", .{ .type_name = @constCast("google.protobuf.Timestamp") }, ".dyn(.google.protobuf.Timestamp)" },
+        .{ "v", .{ .message = .{ .name = @constCast("t.M") } }, ".dyn(.t.M{})" },
+        .{ "c", .{ .enum_value = .{ .type_name = @constCast("p.q.Color"), .value = 1 } }, ".p.q.Color(1)" },
+        // A wrapper around a branch, which holds no value.
+        .{ "v", .null, ".dyn(size(q))" },
+    }) |case| {
+        const source = try std.fmt.allocPrint(allocator, "[{s}, q]", .{if (case[1] == .null) "true ? size(q) : \"s\"" else case[0]});
+        defer allocator.free(source);
+        const written = try std.fmt.allocPrint(allocator, "[{s}, q]", .{case[2]});
+        defer allocator.free(written);
+
+        // The parser refuses the text from one byte below its weight, and there
+        // the writer keeps the source.
+        var tree = try parser.parse(allocator, written);
+        defer tree.deinit();
+        const heights = try unparse_mod.heights(allocator, &tree);
+        defer allocator.free(heights);
+        const weight = heights[@backingInt(tree.root.?)].weight;
+        try expectParses(written, weight);
+        try std.testing.expectError(error.ExpressionNestingExceeded, expectParses(written, weight - 1));
+        for ([_]struct { u32, []const u8 }{ .{ weight, written }, .{ weight - 1, source } }) |limit| {
+            environment.setParseLimits(.{ .stack_bytes = limit[0] });
+            try expectWritten(&environment, &.{.{ case[0], case[1] }}, source, limit[1]);
+        }
+        environment.setParseLimits(.{});
+    }
+}
+
+fn expectParses(source: []const u8, stack_bytes: u32) !void {
+    var tree = try parser.parseWithOptions(std.testing.allocator, source, .{ .limits = .{ .stack_bytes = stack_bytes } });
+    tree.deinit();
 }
 
 test "no rewrite is made where a later part gives a binding its type" {

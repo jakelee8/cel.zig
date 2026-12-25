@@ -45,8 +45,8 @@ const shapes = [_]Shape{
     .{ .kind = .comparison, .core = "b", .close = " < true" },
     .{ .kind = .comparison, .core = "b", .close = " in [true]" },
     .{ .kind = .logical, .core = "b", .close = " && b" },
-    .{ .kind = .logical, .open = "(", .core = "b", .close = " && b)" },
-    .{ .kind = .logical, .open = "b || (", .core = "b", .close = ")" },
+    .{ .kind = .logical, .open = "(", .core = "b", .close = " && b || b)", .others = &.{.logical} },
+    .{ .kind = .logical, .open = "b || b && (", .core = "b", .close = ")", .others = &.{.logical} },
     .{ .kind = .conditional, .open = "b ? i : ", .core = "i" },
     .{ .kind = .conditional, .open = "(", .core = "b", .close = " ? b : b)" },
     .{ .kind = .conditional, .open = "b ? (", .core = "i", .close = ") : i" },
@@ -138,8 +138,6 @@ const deep_shapes = [_]Shape{
 const deep_levels = 248;
 const message_levels = 99;
 
-/// Both sizes stay below `max_left_deep_operands`, so that a chain keeps one
-/// level per operand.
 const small_levels = 8;
 const large_levels = 40;
 

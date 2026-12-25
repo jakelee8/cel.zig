@@ -1850,7 +1850,7 @@ test "long logical chains compile, evaluate and round-trip" {
     try activation.put("f", .{ .bool = false });
     try activation.put("zero", .{ .int = 0 });
 
-    // A chain that is not balanced is too tall for the stack at this length.
+    // A left-deep chain is too tall for the stack at this length.
     const operands = parser.max_stack_weight / parser.stackWeight(.logical) + 2;
     const failing = "1 / zero == 1";
     const cases = [_]struct { op: []const u8, fill: []const u8, first: ?[]const u8 = null, one: []const u8, expected: env.EvalError!bool }{

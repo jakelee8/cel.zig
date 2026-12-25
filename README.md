@@ -381,7 +381,7 @@ try std.testing.expectEqualStrings("x > 0 && x < 100", partial.residual);
 
 `cel.compileExpanded` reads a residual, in the `Env` of its program, under its [parse limits](#parse-limits): a residual that holds known values can be longer than its source, so it can be `ExpressionTooLarge` where `source_bytes` or `nodes` is set. A residual can name a known variable, such as one that holds an empty list, so evaluate it with the known variables too.
 
-A value stands in a residual only as text that means it there. The writer adds names from the root (`.int`, `.timestamp(...)`, `.dyn(...)`), and only when the root of the `Env` gives that name the type, message, enum or standard function; `dyn(...)` keeps the static type of a part. It opens no more nesting than `nesting_depth` allows. Else the expression that gave the value stays.
+A value stands in a residual only as text that means it there. The writer adds names from the root (`.int`, `.timestamp(...)`, `.dyn(...)`), and only when the root of the `Env` gives that name the type, message, enum or standard function; `dyn(...)` keeps the static type of a part. The text of a value is no taller than `nesting_depth` and `stack_bytes` allow. Else the expression that gave the value stays.
 
 A rewrite could take away the part that gives an empty literal its type: `[]` beside `[1]` in a conditional, or a binding such as `cel.bind(x, [], ...)` that a later `x + [1]` types. No rewrite puts such a branch in place of its conditional. A program with such a binding is not rewritten: its residual is its unparsed text, and `compileOptimized` folds nothing in it.
 
@@ -733,7 +733,7 @@ program.deinit();
 
 ### Limits that differ
 
-[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). Some values drop the [unknown fields](#protobuf) of the wire, where cel-spec compares them. `google.protobuf.Any` fields have the limits that [Protobuf](#protobuf) names.
+[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). Some values drop the [unknown fields](#protobuf) of the wire, where cel-spec compares them. The checker refuses a map, list or scalar in a field of the message type `Struct`, `ListValue` or a wrapper, see [Protobuf](#protobuf). To it a variable of the type `Any` or `Value` is a message, so `x + 1` does not compile, and a parameter of one of them takes only an argument that is `dyn`, a message of that type or `null`.
 
 ## Changes that a caller has to expect
 
@@ -748,6 +748,9 @@ Code that used an earlier version of the library has to expect these:
 - `optional.ofNonZeroValue` keeps `timestamp(0)` and `optional.of(false)`.
 - `==`, `!=`, `in`, `distinct`, the set functions and `optional.ofNonZeroValue` see the [unknown fields](#protobuf) of a message from the wire. A host that declares only a part of its schema meets this. `DynamicMessage.fields` of such a message has an entry with the empty name.
 - A declaration of a field with an empty name is the error `EmptyFieldName`.
+- A field declared with the type `google.protobuf.Any` or `google.protobuf.Value`, also in a list or a map, has the type `dyn`, which changes `FieldDecl.ty` and `Program.result_type`.
+- The parser groups an `&&` or `||` chain so that its tree is as low as the operands allow. Unparsed text writes the chain without parentheses, and a number before a call, select or index in them: `(5).f()`. The parentheses of a number count no nesting.
+- A minus and a number are one literal, as in cel-go: `-5.f()` is `(-5).f()`, where it was `-(5.f())`, and `-5` is one `literal_int` node.
 - `proto.hasExt` is false for a declared field without presence that holds its default, and `proto.getExt` of a declared field that is not set gives its default.
 - Messages are equal by proto3: a field without presence that holds its default equals an absent one, so `t.User{nums: []} == t.User{}`.
 - `string(1e6)` is `'1e+06'`, and the infinities are `'+Inf'` and `'-Inf'`.
@@ -802,7 +805,7 @@ Two results differ from Go. `getEscapedPath` keeps each `%XX` of the text, so th
 Descriptor-driven protobuf support:
 
 - Message types and field selection with proto2/proto3 presence semantics
-- Well-known types: `Any`, `Struct`, `Value`, `ListValue`, `Timestamp`, `Duration`
+- Well-known types: `Any`, `Struct`, `Value`, `ListValue`, `Timestamp`, `Duration`. A field of the message type `Any` or `Value` takes every value. The checker refuses a map in a field that is declared with the message type `Struct`, a list for `ListValue` and a scalar for a wrapper, so declare such a field with `addProtobufField`, the encoding of the message and the type `mapOf(string, dyn)`, `listOf(dyn)` or `wrapperOf(...)`
 - Wrapper types: `BoolValue`, `Int32Value`, `Int64Value`, `UInt32Value`, `UInt64Value`, `FloatValue`, `DoubleValue`, `StringValue`, `BytesValue`
 - Proto2 extensions via `proto.hasExt` and `proto.getExt`
 
@@ -814,7 +817,7 @@ A declared message has no `oneof`, so two members of one can both be present.
 
 Messages are equal as in proto3: a field without presence that holds its default equals an absent one. A host that builds a message value by hand sets `MessageField.implicit` on such a field for this; without it, the field equals only one that holds the same value. `has` of a proto3 `double` field that holds -0.0 is true.
 
-`proto.hasExt` and `proto.getExt` of a field that the message's declaration has are `has` and a select of it, so an unset one gives its default. Of any other name they read what the message holds, such as an extension that a host set and nothing declares, and `proto.getExt` of one that it does not hold is `NoSuchField`. The checker refuses a message value in a field of the type `google.protobuf.Any`, and a field that is declared as `dyn` takes it.
+`proto.hasExt` and `proto.getExt` of a field that the message's declaration has are `has` and a select of it, so an unset one gives its default. Of any other name they read what the message holds, such as an extension that a host set and nothing declares, and `proto.getExt` of one that it does not hold is `NoSuchField`.
 
 ## Benchmarks
 
@@ -851,6 +854,7 @@ zig build test-conformance -Dsuite=parse  # one suite
 zig build perf         # run benchmarks
 zig build regex-sizes  # build a program with each regex engine
 make fuzz TARGET=eval  # fuzz one target: lexer, parser or eval
+make coverage          # line coverage of the tests (requires kcov); run zig build conformance-data first to count the conformance cases
 ```
 
 ### Examples
