@@ -155,6 +155,75 @@ pub fn stackWeight(kind: StackKind) u32 {
     };
 }
 
+/// The kind of a node with `data`. A call with the name and argument count of a macro counts as the macro,
+/// also when the environment holds a function of that name instead.
+pub fn stackKind(tree: *const ast.Ast, data: ast.Data) StackKind {
+    return switch (data) {
+        .ident, .literal_int, .literal_uint, .literal_double, .literal_string, .literal_bytes, .literal_bool, .literal_null => .leaf,
+        .unary => .unary,
+        .binary => |binary| switch (binary.op) {
+            .logical_or, .logical_and => .logical,
+            .less, .less_equal, .greater, .greater_equal, .equal, .not_equal, .in_set => .comparison,
+            .add, .subtract, .multiply, .divide, .remainder => .arithmetic,
+        },
+        .conditional => .conditional,
+        .list => .list,
+        .map => .map,
+        .message => .message,
+        .select => .select,
+        .index => .index,
+        .call => |call| if (call.args.len == 1 and std.mem.eql(u8, tree.strings.get(tree.name_segments.items[call.name.segments.start]), "has"))
+            .has
+        else
+            .call,
+        .receiver_call => |call| receiverKind(tree, call),
+    };
+}
+
+fn receiverKind(tree: *const ast.Ast, call: ast.ReceiverCall) StackKind {
+    const name = tree.strings.get(call.name);
+    const args = call.args.len;
+    const Macro = struct { name: []const u8, args: u32, kind: StackKind };
+    const macros = [_]Macro{
+        .{ .name = "all", .args = 2, .kind = .all },
+        .{ .name = "all", .args = 3, .kind = .all },
+        .{ .name = "exists", .args = 2, .kind = .exists },
+        .{ .name = "exists", .args = 3, .kind = .exists },
+        .{ .name = "exists_one", .args = 2, .kind = .exists_one },
+        .{ .name = "exists_one", .args = 3, .kind = .exists_one },
+        .{ .name = "existsOne", .args = 2, .kind = .exists_one },
+        .{ .name = "existsOne", .args = 3, .kind = .exists_one },
+        .{ .name = "filter", .args = 2, .kind = .filter },
+        .{ .name = "map", .args = 2, .kind = .map_macro },
+        .{ .name = "map", .args = 3, .kind = .map_filter },
+        .{ .name = "sortBy", .args = 2, .kind = .sort_by },
+        .{ .name = "optMap", .args = 2, .kind = .opt_map },
+        .{ .name = "optFlatMap", .args = 2, .kind = .opt_flat_map },
+        .{ .name = "transformList", .args = 3, .kind = .transform_list },
+        .{ .name = "transformList", .args = 4, .kind = .transform_list_filter },
+        .{ .name = "transformMap", .args = 3, .kind = .transform_map },
+        .{ .name = "transformMap", .args = 4, .kind = .transform_map_filter },
+        .{ .name = "transformMapEntry", .args = 3, .kind = .transform_map_entry },
+        .{ .name = "transformMapEntry", .args = 4, .kind = .transform_map_entry_filter },
+    };
+    for (macros) |macro| {
+        if (macro.args == args and std.mem.eql(u8, macro.name, name)) return macro.kind;
+    }
+    // `cel.bind`, `cel.block`, `cel.index` and `cel.iterVar` are written
+    // as receiver calls.
+    if (isCelNamespace(tree, call.target)) {
+        if (args == 3 and std.mem.eql(u8, name, "bind")) return .bind;
+        if (args == 2 and std.mem.eql(u8, name, "block")) return .block;
+    }
+    return .receiver_call;
+}
+
+fn isCelNamespace(tree: *const ast.Ast, index: ast.Index) bool {
+    const data = tree.node(index).data;
+    return data == .ident and data.ident.segments.len == 1 and
+        std.mem.eql(u8, tree.strings.get(tree.name_segments.items[data.ident.segments.start]), "cel");
+}
+
 /// A `&&` or `||` chain with more operands than this is built as a balanced
 /// tree, so that its height and weight grow with the logarithm of its length.
 const max_left_deep_operands = 64;
@@ -208,7 +277,7 @@ const Parser = struct {
     /// Adds a node, or rejects an expression too tall for the stack of the
     /// functions that recurse over it.
     fn addNode(self: *Parser, node: ast.Node) Error!ast.Index {
-        const weight = stackWeight(self.stackKind(node.data)) +| self.childWeight(node.data);
+        const weight = stackWeight(stackKind(&self.ast, node.data)) +| self.childWeight(node.data);
         if (weight > self.options.limits.stack_bytes) return Error.ExpressionNestingExceeded;
         if (self.ast.nodes.items.len >= self.options.limits.nodes) return Error.ExpressionTooLarge;
         try self.weights.append(weight);
@@ -249,69 +318,6 @@ const Parser = struct {
             max = @max(max, self.weightOf(index));
         }
         return max;
-    }
-
-    /// A call with the name and argument count of a macro counts as the macro,
-    /// also when the environment holds a function of that name instead.
-    fn stackKind(self: *const Parser, data: ast.Data) StackKind {
-        return switch (data) {
-            .ident, .literal_int, .literal_uint, .literal_double, .literal_string, .literal_bytes, .literal_bool, .literal_null => .leaf,
-            .unary => .unary,
-            .binary => |binary| switch (binary.op) {
-                .logical_or, .logical_and => .logical,
-                .less, .less_equal, .greater, .greater_equal, .equal, .not_equal, .in_set => .comparison,
-                .add, .subtract, .multiply, .divide, .remainder => .arithmetic,
-            },
-            .conditional => .conditional,
-            .list => .list,
-            .map => .map,
-            .message => .message,
-            .select => .select,
-            .index => .index,
-            .call => |call| if (call.args.len == 1 and std.mem.eql(u8, self.ast.strings.get(self.ast.name_segments.items[call.name.segments.start]), "has"))
-                .has
-            else
-                .call,
-            .receiver_call => |call| self.receiverKind(call),
-        };
-    }
-
-    fn receiverKind(self: *const Parser, call: ast.ReceiverCall) StackKind {
-        const name = self.ast.strings.get(call.name);
-        const args = call.args.len;
-        const Macro = struct { name: []const u8, args: u32, kind: StackKind };
-        const macros = [_]Macro{
-            .{ .name = "all", .args = 2, .kind = .all },
-            .{ .name = "all", .args = 3, .kind = .all },
-            .{ .name = "exists", .args = 2, .kind = .exists },
-            .{ .name = "exists", .args = 3, .kind = .exists },
-            .{ .name = "exists_one", .args = 2, .kind = .exists_one },
-            .{ .name = "exists_one", .args = 3, .kind = .exists_one },
-            .{ .name = "existsOne", .args = 2, .kind = .exists_one },
-            .{ .name = "existsOne", .args = 3, .kind = .exists_one },
-            .{ .name = "filter", .args = 2, .kind = .filter },
-            .{ .name = "map", .args = 2, .kind = .map_macro },
-            .{ .name = "map", .args = 3, .kind = .map_filter },
-            .{ .name = "sortBy", .args = 2, .kind = .sort_by },
-            .{ .name = "optMap", .args = 2, .kind = .opt_map },
-            .{ .name = "optFlatMap", .args = 2, .kind = .opt_flat_map },
-            .{ .name = "transformList", .args = 3, .kind = .transform_list },
-            .{ .name = "transformList", .args = 4, .kind = .transform_list_filter },
-            .{ .name = "transformMap", .args = 3, .kind = .transform_map },
-            .{ .name = "transformMap", .args = 4, .kind = .transform_map_filter },
-            .{ .name = "transformMapEntry", .args = 3, .kind = .transform_map_entry },
-            .{ .name = "transformMapEntry", .args = 4, .kind = .transform_map_entry_filter },
-        };
-        for (macros) |macro| {
-            if (macro.args == args and std.mem.eql(u8, macro.name, name)) return macro.kind;
-        }
-        // `cel.bind`, `cel.block`, `cel.index` and `cel.iterVar` are written
-        // as receiver calls.
-        if (self.isCelNamespace(call.target)) {
-            if (args == 3 and std.mem.eql(u8, name, "bind")) return .bind;
-            if (args == 2 and std.mem.eql(u8, name, "block")) return .block;
-        }
-        return .receiver_call;
     }
 
     fn releaseAst(self: *Parser) ast.Ast {
@@ -507,32 +513,54 @@ const Parser = struct {
                 } },
             });
         }
-        if (self.matchTag(.minus)) {
-            try self.descend();
-            defer self.depth -= 1;
-            const op_tok = self.previous();
-            const tok = self.current();
-            if (tok.tag == .int_lit and tok.data == .uint_value and tok.data.uint_value == @as(u64, std.math.maxInt(i64)) + 1) {
-                _ = self.advance();
-                return self.addNode(.{
-                    .where = mergeSpans(op_tok.where, tok.where),
-                    .data = .{ .literal_int = std.math.minInt(i64) },
-                });
-            }
-            const expr = try self.parseUnary();
-            return self.addNode(.{
-                .where = mergeSpans(op_tok.where, self.ast.node(expr).where),
-                .data = .{ .unary = .{
-                    .op = .negate,
-                    .expr = expr,
-                } },
-            });
-        }
+        if (self.current().tag == .minus and !self.beginsNegativeNumber()) return self.parseNegation();
         return self.parseMember();
     }
 
+    /// A minus that is an operator. The one after it is an operator too, also
+    /// before a number: `--5.f()` negates `5.f()` twice.
+    fn parseNegation(self: *Parser) Error!ast.Index {
+        const op_tok = try self.expectTag(.minus);
+        try self.descend();
+        defer self.depth -= 1;
+        const expr = if (self.current().tag == .minus) try self.parseNegation() else try self.parseUnary();
+        return self.addNode(.{
+            .where = mergeSpans(op_tok.where, self.ast.node(expr).where),
+            .data = .{ .unary = .{
+                .op = .negate,
+                .expr = expr,
+            } },
+        });
+    }
+
+    /// Whether a minus and a number follow, which are one literal.
+    fn beginsNegativeNumber(self: *const Parser) bool {
+        if (self.current().tag != .minus) return false;
+        // The last token is `eof`, so a minus has one after it.
+        return switch (self.tokens.items[self.index + 1].tag) {
+            .int_lit, .float_lit => true,
+            else => false,
+        };
+    }
+
+    fn parseNegativeNumber(self: *Parser) Error!ast.Index {
+        const minus = try self.expectTag(.minus);
+        const tok = self.advance();
+        return self.addNode(.{
+            .where = mergeSpans(minus.where, tok.where),
+            .data = switch (tok.data) {
+                .int_value => |v| .{ .literal_int = -v },
+                // More than the largest int: only the smallest one is that far
+                // below zero.
+                .uint_value => |v| .{ .literal_int = std.math.negateCast(v) catch return Error.IntegerOverflow },
+                .float_value => |v| .{ .literal_double = -v },
+                else => unreachable,
+            },
+        });
+    }
+
     fn parseMember(self: *Parser) Error!ast.Index {
-        var expr = try self.parsePrimary();
+        var expr = if (self.beginsNegativeNumber()) try self.parseNegativeNumber() else try self.parsePrimary();
 
         while (true) {
             switch (self.current().tag) {
@@ -653,7 +681,12 @@ const Parser = struct {
             },
             .l_paren => {
                 _ = self.advance();
-                const expr = try self.parseExpr();
+                // `(-5)` opens no level, so a negative number fits wherever a
+                // positive one does.
+                const expr = if (self.beginsNegativeNumber() and self.tokens.items[self.index + 2].tag == .r_paren)
+                    try self.parseNegativeNumber()
+                else
+                    try self.parseExpr();
                 _ = try self.expectTag(.r_paren);
                 return expr;
             },
@@ -828,7 +861,7 @@ const Parser = struct {
         if (self.options.macros.len == 0) return null;
         // `cel.bind` and its relatives are the language's.
         if (target) |receiver| {
-            if (self.isCelNamespace(receiver)) return null;
+            if (isCelNamespace(&self.ast, receiver)) return null;
         }
         const text = self.ast.strings.get(name);
         const macro = for (self.options.macros) |macro| {
@@ -1056,12 +1089,6 @@ const Parser = struct {
         return entry.value_ptr.*;
     }
 
-    fn isCelNamespace(self: *const Parser, index: ast.Index) bool {
-        const data = self.ast.node(index).data;
-        return data == .ident and data.ident.segments.len == 1 and
-            std.mem.eql(u8, self.ast.strings.get(self.ast.name_segments.items[data.ident.segments.start]), "cel");
-    }
-
     fn beginsMessageLiteral(self: *const Parser) bool {
         var i = self.index;
         if (self.tokens.items[i].tag == .dot) {
@@ -1118,7 +1145,14 @@ test "parse builds the tree of the grammar" {
         .{ "foo", .ident, "foo" },
         .{ "((1))", .literal_int, "1" },
         .{ "!!x", .unary, "!!x" },
-        .{ "-5", .unary, "-5" },
+        // A minus and a number are one literal. After a minus they are not.
+        .{ "- 5", .literal_int, "-5" },
+        .{ "(-1.5)", .literal_double, "-1.5" },
+        .{ "-5.f()", .receiver_call, "(-5).f()" },
+        .{ "-9223372036854775808.f()", .receiver_call, "(-9223372036854775808).f()" },
+        .{ "--5.f()", .unary, "--5.f()" },
+        .{ "-(-5)", .unary, "-(-5)" },
+        .{ "1 -5", .binary, "1 - 5" },
         .{ "-x", .unary, "-x" },
         .{ "a - b", .binary, "a - b" },
         .{ "a < b", .binary, "a < b" },
@@ -1181,14 +1215,15 @@ test "parse error cases" {
 }
 
 test "parse bounds the nesting of an expression" {
-    // The expression itself is one level, and each `(` or `!` one more.
-    for ([_][2][]const u8{ .{ "(", ")" }, .{ "!", "" } }) |level| {
-        const fits = try repeated(level[0], "1", level[1], max_nesting_depth - 1);
+    // The expression itself is one level, and each `(` or `!` one more. The
+    // parentheses of a negative number are none.
+    for ([_][3][]const u8{ .{ "(", "1", ")" }, .{ "!", "1", "" }, .{ "[", "(-1)", "]" } }) |level| {
+        const fits = try repeated(level[0], level[1], level[2], max_nesting_depth - 1);
         defer std.testing.allocator.free(fits);
         var tree = try parse(std.testing.allocator, fits);
         tree.deinit();
 
-        const source = try repeated(level[0], "1", level[1], max_nesting_depth);
+        const source = try repeated(level[0], level[1], level[2], max_nesting_depth);
         defer std.testing.allocator.free(source);
         try std.testing.expectError(Error.ExpressionNestingExceeded, parse(std.testing.allocator, source));
     }

@@ -1,6 +1,7 @@
 const std = @import("std");
 const appendFormat = @import("../util/fmt.zig").appendFormat;
 const ast = @import("ast.zig");
+const parser = @import("parser.zig");
 const token = @import("token.zig");
 
 /// The tree as text. Its macros are expanded, so `cel.compileExpanded` reads
@@ -29,8 +30,12 @@ pub const Writer = struct {
     buffer: std.ArrayListUnmanaged(u8) = .empty,
     /// The nesting of what is written next, as the parser counts it: one for
     /// the expression, and one for each item, argument, index, unary operator,
-    /// pair of parentheses and `else` around it.
+    /// pair of parentheses and `else` around it. A negative number and its
+    /// parentheses are none.
     depth: u32 = 1,
+    /// The stack weight of the nodes around what is written next, as the
+    /// parser counts it.
+    weight: u32 = 0,
 
     /// Optional callback invoked before writing each node. If it returns true
     /// the node was handled externally (e.g. substituted with a known value)
@@ -54,7 +59,12 @@ pub const Writer = struct {
         const prec = precedence(node.data);
         const needs_parens = needsParens(node.data, parent_prec, pos);
         const depth = self.depth;
-        defer self.depth = depth;
+        const weight = self.weight;
+        defer {
+            self.depth = depth;
+            self.weight = weight;
+        }
+        self.weight +|= parser.stackWeight(parser.stackKind(self.tree, node.data));
         if (needs_parens) {
             try self.buffer.append(self.allocator, '(');
             self.depth += 1;
@@ -241,66 +251,85 @@ fn isPlainIdentifier(name: []const u8) bool {
     return !token.isReservedWord(name);
 }
 
-/// For each node of the tree the levels of nesting that its text takes below
-/// the place where it stands, when it stands there without parentheses. It
-/// counts as `Writer.writeNode` does, in one walk from the leaves up. The
-/// caller frees the result.
-pub fn nestings(allocator: std.mem.Allocator, tree: *const ast.Ast) std.mem.Allocator.Error![]u32 {
-    const out = try allocator.alloc(u32, tree.nodes.items.len);
-    @memset(out, 0);
+/// What a text takes of the limits of the parser.
+pub const Height = struct {
+    /// The levels of nesting below the place where the text stands.
+    nesting: u32 = 0,
+    /// The stack weight.
+    weight: u32 = 0,
+
+    fn add(self: *Height, below: Height) void {
+        self.nesting = @max(self.nesting, below.nesting);
+        self.weight = @max(self.weight, below.weight);
+    }
+};
+
+/// The height of the text of each node of the tree, when it stands without
+/// parentheses. It counts as `Writer.writeNode` does, in one walk from the
+/// leaves up. The caller frees the result.
+pub fn heights(allocator: std.mem.Allocator, tree: *const ast.Ast) std.mem.Allocator.Error![]Height {
+    const out = try allocator.alloc(Height, tree.nodes.items.len);
+    @memset(out, .{});
     _ = measure(tree, tree.root.?, out);
     return out;
 }
 
-fn measure(tree: *const ast.Ast, index: ast.Index, out: []u32) u32 {
+fn measure(tree: *const ast.Ast, index: ast.Index, out: []Height) Height {
     const data = tree.node(index).data;
     const prec = precedence(data);
-    var most: u32 = 0;
+    var most: Height = .{};
     switch (data) {
-        .literal_int => |v| most = @intFromBool(v < 0),
-        .literal_double => |v| most = @intFromBool(std.math.signbit(v)),
-        .literal_uint, .literal_string, .literal_bytes, .literal_bool, .literal_null, .ident => {},
-        .unary => |unary| most = below(tree, unary.expr, prec, .right, 1, out),
-        .binary => |binary| most = @max(
-            below(tree, binary.left, prec, .left, 0, out),
-            below(tree, binary.right, prec, .right, 0, out),
-        ),
-        .conditional => |c| most = @max(
-            below(tree, c.condition, prec, .left, 0, out),
-            below(tree, c.then_expr, prec, .left, 0, out),
-            below(tree, c.else_expr, prec, .right, 1, out),
-        ),
+        .literal_int, .literal_double, .literal_uint, .literal_string, .literal_bytes, .literal_bool, .literal_null, .ident => {},
+        .unary => |unary| most.add(measureChild(tree, unary.expr, prec, .right, 1, out)),
+        .binary => |binary| {
+            most.add(measureChild(tree, binary.left, prec, .left, 0, out));
+            most.add(measureChild(tree, binary.right, prec, .right, 0, out));
+        },
+        .conditional => |c| {
+            most.add(measureChild(tree, c.condition, prec, .left, 0, out));
+            most.add(measureChild(tree, c.then_expr, prec, .left, 0, out));
+            most.add(measureChild(tree, c.else_expr, prec, .right, 1, out));
+        },
         .list => |range| for (tree.list_items.items[range.start..][0..range.len]) |item| {
-            most = @max(most, below(tree, item.value, 0, .none, 1, out));
+            most.add(measureChild(tree, item.value, 0, .none, 1, out));
         },
         .map => |range| for (tree.map_entries.items[range.start..][0..range.len]) |entry| {
-            most = @max(most, below(tree, entry.key, 0, .none, 1, out), below(tree, entry.value, 0, .none, 1, out));
+            most.add(measureChild(tree, entry.key, 0, .none, 1, out));
+            most.add(measureChild(tree, entry.value, 0, .none, 1, out));
         },
         .message => |msg| for (tree.field_inits.items[msg.fields.start..][0..msg.fields.len]) |field| {
-            most = @max(most, below(tree, field.value, 0, .none, 1, out));
+            most.add(measureChild(tree, field.value, 0, .none, 1, out));
         },
         .call => |call| for (tree.expr_ranges.items[call.args.start..][0..call.args.len]) |arg| {
-            most = @max(most, below(tree, arg, 0, .none, 1, out));
+            most.add(measureChild(tree, arg, 0, .none, 1, out));
         },
         .receiver_call => |call| {
-            most = below(tree, call.target, prec, .target, 0, out);
+            most.add(measureChild(tree, call.target, prec, .target, 0, out));
             for (tree.expr_ranges.items[call.args.start..][0..call.args.len]) |arg| {
-                most = @max(most, below(tree, arg, 0, .none, 1, out));
+                most.add(measureChild(tree, arg, 0, .none, 1, out));
             }
         },
-        .select => |select| most = below(tree, select.target, prec, .target, 0, out),
-        .index => |access| most = @max(
-            below(tree, access.target, prec, .left, 0, out),
-            below(tree, access.index, 0, .none, 1, out),
-        ),
+        .select => |select| most.add(measureChild(tree, select.target, prec, .target, 0, out)),
+        .index => |access| {
+            most.add(measureChild(tree, access.target, prec, .left, 0, out));
+            most.add(measureChild(tree, access.index, 0, .none, 1, out));
+        },
     }
+    most.weight +|= parser.stackWeight(parser.stackKind(tree, data));
     out[@backingInt(index)] = most;
     return most;
 }
 
 /// `measure` of a child, as its parent writes it.
-fn below(tree: *const ast.Ast, child: ast.Index, parent_prec: u8, pos: Position, nested: u32, out: []u32) u32 {
-    return nested + @intFromBool(needsParens(tree.node(child).data, parent_prec, pos)) + measure(tree, child, out);
+fn measureChild(tree: *const ast.Ast, child: ast.Index, parent_prec: u8, pos: Position, nested: u32, out: []Height) Height {
+    const data = tree.node(child).data;
+    var height = measure(tree, child, out);
+    height.nesting += nested;
+    switch (data) {
+        .literal_int, .literal_double => {},
+        else => height.nesting += @intFromBool(needsParens(data, parent_prec, pos)),
+    }
+    return height;
 }
 
 pub fn precedence(data: ast.Data) u8 {
@@ -337,6 +366,9 @@ pub fn needsParens(data: ast.Data, parent_prec: u8, pos: Position) bool {
         // CEL grammar forbids a naked conditional in the condition or
         // then position, so those must be parenthesized.
         .conditional => pos == .left,
+        // A minus before a minus and a number negates the number twice, and
+        // `-(-5)` negates a literal.
+        .literal_int, .literal_double => true,
         else => false,
     };
 }
@@ -385,8 +417,6 @@ fn isIdentifierStart(ch: u8) bool {
 fn isIdentifierContinue(ch: u8) bool {
     return isIdentifierStart(ch) or std.ascii.isDigit(ch);
 }
-
-const parser = @import("parser.zig");
 
 test "unparse writes a text that parses to the tree it came from" {
     for ([_][2][]const u8{
