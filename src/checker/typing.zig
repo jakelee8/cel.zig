@@ -365,6 +365,32 @@ pub fn isFieldAssignmentValid(comptime ErrorType: type, self: anytype, field_ty:
     return false;
 }
 
+/// The common type of each pair of `left` and `right` by the rules of a check,
+/// null when the two types of one pair do not fit: for a dynamic matcher,
+/// which has no check to ask. `environment` is the one that the matcher gets.
+pub fn commonTypes(comptime len: usize, environment: anytype, left: [len]types.TypeRef, right: [len]types.TypeRef) ?[len]types.TypeRef {
+    var match: struct {
+        env: @TypeOf(environment),
+        allocator: std.mem.Allocator,
+        type_mappings: TypeMappings = .{},
+    } = .{ .env = environment, .allocator = environment.types.allocator };
+    defer match.type_mappings.deinit(match.allocator);
+    // A matcher has no error to return, so the check reads this mark.
+    return matchPairs(len, &match, left, right) catch {
+        environment.types.alloc_failed = true;
+        return null;
+    };
+}
+
+fn matchPairs(comptime len: usize, self: anytype, left: [len]types.TypeRef, right: [len]types.TypeRef) std.mem.Allocator.Error!?[len]types.TypeRef {
+    var common: [len]types.TypeRef = undefined;
+    for (&common, left, right) |*out, a, b| {
+        if (!try isAssignableType(std.mem.Allocator.Error, self, a, b)) return null;
+        out.* = try mostGeneral(std.mem.Allocator.Error, self, a, b);
+    }
+    return common;
+}
+
 pub fn isValidMapKey(self: anytype, ref: types.TypeRef) bool {
     return switch (self.env.types.spec(ref)) {
         .int, .uint, .bool, .string, .dyn, .type_param => true,

@@ -2,6 +2,7 @@ const std = @import("std");
 const cel_time = @import("cel_time.zig");
 const cel_env = @import("../env/env.zig");
 const types = @import("../env/types.zig");
+const typing = @import("../checker/typing.zig");
 const value = @import("../env/value.zig");
 const limits = @import("../eval/limits.zig");
 const mergeSort = @import("../util/sort.zig").mergeSort;
@@ -161,11 +162,7 @@ fn matchListIndexOf(environment: *const cel_env.Env, params: []const types.TypeR
     if (params.len != 2) return null;
     const t = environment.types.builtins;
     return switch (environment.types.spec(params[0])) {
-        .list => |elem_ty| if (environment.types.readType(elem_ty) == params[1] or environment.types.spec(elem_ty) == .dyn or
-            environment.types.spec(elem_ty) == .type_param or environment.types.spec(params[1]) == .dyn)
-            t.int_type
-        else
-            null,
+        .list => |elem_ty| if (typing.commonTypes(1, environment, .{elem_ty}, .{params[1]}) != null) t.int_type else null,
         .dyn => t.int_type,
         else => null,
     };

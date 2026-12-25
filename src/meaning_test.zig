@@ -747,6 +747,9 @@ test "a wrapper is read as its scalar wherever one is wanted" {
         "math.least(ws) == 1 && math.greatest(ws) + 1 == 2",
         "ws.sum() + 1 == 2 && ws.min() + 1 == 2 && ws.isSorted()",
         "ws.indexOf(1) == 0 && ws.lastIndexOf(iv) == 0 && [1].indexOf(iv) == 0",
+        // A `dyn` and a wrapper fit at each depth.
+        "[[iv]].indexOf([1]) == 0 && [[1]].lastIndexOf([iv]) == 0",
+        "[st].indexOf({'a': 1}) == 0 && [{'a': 1}].indexOf(st) == 0 && [[1]].indexOf([dyn(1)]) == 0",
         "[iv, 2].sortBy(x, x) == [1, 2]",
         "[1, 2].sortBy(x, iv) == [1, 2]",
         "[1, 2].sortBy(x, x + iv) == [1, 2]",
@@ -821,6 +824,7 @@ test "a wrapper is read as its scalar wherever one is wanted" {
         .{ error.InvalidBinaryOperand, "iv in [1.0]" },
         .{ error.InvalidBinaryOperand, "iv + dv" },
         .{ error.InvalidCall, "[iv].contains(1)" },
+        .{ error.InvalidCall, "[[iv]].indexOf(['a'])" },
     }) |case| {
         errdefer std.debug.print("expression: {s}\n", .{case[1]});
         try std.testing.expectError(case[0], cel.compile(gpa, &environment, case[1]));

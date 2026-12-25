@@ -25,27 +25,8 @@ fn matchMapMerge(environment: *const cel_env.Env, params: []const types.TypeRef)
     const spec_a = environment.types.spec(params[0]);
     const spec_b = environment.types.spec(params[1]);
     if (spec_a == .dyn or spec_b == .dyn) return environment.types.builtins.dyn_type;
-    return mergedType(environment, spec_a.map, spec_b.map) catch {
-        environment.types.alloc_failed = true;
-        return null;
-    };
-}
-
-/// The map of the common key type and the common value type of `a` and `b`, by
-/// the rules of the checker: null when the two types of one of them do not fit.
-fn mergedType(environment: *const cel_env.Env, a: anytype, b: @TypeOf(a)) std.mem.Allocator.Error!?types.TypeRef {
-    var match: struct {
-        env: *const cel_env.Env,
-        allocator: std.mem.Allocator,
-        type_mappings: typing.TypeMappings = .{},
-    } = .{ .env = environment, .allocator = environment.types.allocator };
-    defer match.type_mappings.deinit(match.allocator);
-    var parts: [2]types.TypeRef = undefined;
-    for (&parts, [_]types.TypeRef{ a.key, a.value }, [_]types.TypeRef{ b.key, b.value }) |*part, left, right| {
-        if (!try typing.isAssignableType(std.mem.Allocator.Error, &match, left, right)) return null;
-        part.* = try typing.mostGeneral(std.mem.Allocator.Error, &match, left, right);
-    }
-    return try environment.types.mapOf(parts[0], parts[1]);
+    const key, const item = typing.commonTypes(2, environment, .{ spec_a.map.key, spec_a.map.value }, .{ spec_b.map.key, spec_b.map.value }) orelse return null;
+    return environment.types.mapOf(key, item) catch null;
 }
 
 fn isMapLike(environment: *const cel_env.Env, actual: types.TypeRef) bool {
