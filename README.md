@@ -211,7 +211,7 @@ var env = try cel.Env.init(allocator, &.{cel.optionalTypes(false)});
 defer env.deinit();
 ```
 
-Without them `.?`, `[?`, `{?` and `?` before a list item, map entry or message field are syntax errors, and no function whose parameters or result hold an optional type is found, in the standard library or any other. `optMap` and `optFlatMap` are then unknown functions.
+Without them `.?`, `[?`, `{?` and `?` before a list item, map entry or message field are syntax errors, and no function whose parameters or result hold an optional type is found, in the standard library or any other. `optMap` and `optFlatMap` are then unknown functions. `compileParsed` refuses a tree that holds this syntax with the same `error.UnexpectedToken`.
 
 ### Macros
 
@@ -245,7 +245,7 @@ defer program.deinit();
 - `.fresh = k` is a name that no name of the source can meet.
 - `.args = null` takes any count. The nearest environment's macro wins, and within one environment an exact count before any count. `error.MacroExists` rejects a second one for the same name, style and count, and the name of a macro of the language. Calls on `cel` are never given to a host macro.
 - Text that cel.zig wrote, a residual or an unparsed program, holds the expansion. `cel.compileExpanded`, or `cel.compileExpandedUnchecked` for the text of an unchecked program, reads it without the host macros, which could expand one of its calls once more, so `cel.compile` reads such text only for an `Env` without host macros. The expansion can nest deeper than its source and then needs a higher `nesting_depth`.
-- A template with a double that is not finite, with a string that is not UTF-8, or with a name that holds a backtick is `error.InvalidMacro`: it has no text.
+- A template with a double that is not finite, with a string that is not UTF-8, or with a name that holds a backtick is `error.InvalidMacro`: CEL cannot write it.
 
 ### Type parameters in type values
 
@@ -402,7 +402,13 @@ const source = try cel.unparseProgram(allocator, &program);
 defer allocator.free(source);
 ```
 
-A host can change a parsed tree before `cel.compileParsed` or `cel.compileParsedUnchecked` takes it. A name in the tree is a `NameId`, which `tree.strings.internName` gives. It gives null for a text that holds a backtick, because CEL cannot write such a name. A declared message can have a field with such a name. No select and no message literal can name it, and `proto.hasExt` and `proto.getExt` read it.
+A host can change a parsed tree before `cel.compileParsed` or `cel.compileParsedUnchecked` takes it. The types of a tree leave no place for a name or a literal that has no text:
+
+- A name is a `NameId`. `tree.strings.internName` gives one, or null for a text that holds a backtick. An identifier and a function have one name, and `a.b` is a select. Only the name of a message has segments, which `tree.appendMessageName` takes.
+- A string literal is a `TextId`. `tree.strings.internText` gives one, or null for bytes that are not UTF-8.
+- A double literal is a `cel.parse.ast.Double`. `Double.of` gives one, or null for NaN. An infinity is written `1e999`, which cel-go does not read.
+
+A declared message can have a field whose name holds a backtick. No select and no message literal can name it, and `proto.hasExt` and `proto.getExt` read it.
 
 ### Accessing Internals
 
@@ -426,7 +432,7 @@ A `switch` without `else` names every tag, so it has to name these too:
 - `cel.checker.Error`: `ValidationFailed` and `ExpressionTooLarge`
 - `cel.EnvOption`: `abbreviation`, `validators`, `parse_limits`, `optional_types` and `macro`
 
-Code that used these internal declarations has to expect that they are gone: `cel.eval.scratch.LocalBinding`; `compiler.program.bindingMatchesIdent`; the `block_index` tag of `compiler.program.BindingRef`; `joinNameRef`, `isLocalBinding` and `buildScopedName` of `checker/resolve.zig`; `appendName`, `appendValueOperand`, `appendValueLiteral` and `absolute_names` of `parse.unparse.Writer`; `Env.qualifiesNames`; `lookupTypeMapping` and `setTypeMapping` of `checker/typing.zig`; `findFirst`, `findAll` and `Match` of `library/cel_regex.zig`; `tagName` of `parse/token.zig`. `EvalState.initBorrowed` takes no `eval_counts`.
+Code that used these internal declarations has to expect that they are gone: `cel.eval.scratch.LocalBinding`; `compiler.program.bindingMatchesIdent`; the `block_index` tag of `compiler.program.BindingRef`; `joinNameRef`, `isLocalBinding` and `buildScopedName` of `checker/resolve.zig`; `appendName`, `appendValueOperand`, `appendValueLiteral` and `absolute_names` of `parse.unparse.Writer`; `Env.qualifiesNames`; `lookupTypeMapping` and `setTypeMapping` of `checker/typing.zig`; `findFirst`, `findAll` and `Match` of `library/cel_regex.zig`; `tagName` of `parse/token.zig`; `NameRef` and `Ast.appendName` of `parse/ast.zig`. `EvalState.initBorrowed` takes no `eval_counts`.
 
 ## Limits
 
@@ -768,7 +774,10 @@ Code that used an earlier version of the library has to expect these:
 - `compileOptimized` does not run a host function with constant arguments unless its library is pure.
 - A second library under an installed name with another installer is `LibraryExists`. `Env.init` owns the constants that it gets, also when it fails.
 - A template literal that has no text is `InvalidMacro`, and so is a template name that holds a backtick.
-- A name in a tree is a `StringTable.NameId`: `strings.internName` makes it and `strings.getName` reads it. The token of an identifier holds it as `name`.
+- A name in a tree is a `StringTable.NameId`: `strings.internName` makes it and `strings.getName` reads it. A string literal is a `StringTable.TextId`, with `strings.internText` and `strings.getText`. A double literal is an `ast.Double`, with `of` and `value`. A token holds its id as `name`, `text` or `bytes`.
+- An identifier and a call hold an `ast.Name`, and a message literal an `ast.MessageName`.
+- `compileParsed` and `compileParsedUnchecked` refuse the syntax of optional types in an `Env` without them.
+- A reserved word in backticks is an identifier or the name of a function, as in `` `if` + 1 ``. cel-go takes no name in backticks there.
 - The names that a residual adds have a leading dot.
 - `Program.call_resolution` has the tags `optional_or` and `several`, and `enum_ctor` holds a name.
 

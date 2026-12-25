@@ -93,7 +93,7 @@ const Walk = struct {
             .literal_bool,
             .literal_null,
             => none,
-            .ident => |name_ref| try self.ident(index, name_ref),
+            .ident => |name| try self.ident(index, name),
             .unary => |u| try self.node(u.expr),
             .binary => |b| @min(try self.node(b.left), try self.node(b.right)),
             .conditional => |c| @min(
@@ -129,11 +129,9 @@ const Walk = struct {
         return lowest;
     }
 
-    fn ident(self: *Walk, index: ast.Index, name_ref: ast.NameRef) std.mem.Allocator.Error!usize {
-        const tree = &self.program.ast;
-        if (name_ref.segments.len == 1 and !name_ref.absolute) {
-            const id = tree.name_segments.items[name_ref.segments.start];
-            if (self.scope.lookupName(.{ .ident = id })) |binding| {
+    fn ident(self: *Walk, index: ast.Index, name: ast.Name) std.mem.Allocator.Error!usize {
+        if (!name.absolute) {
+            if (self.scope.lookupName(.{ .ident = name.id })) |binding| {
                 self.out.bound.set(@backingInt(index));
                 if (binding.value) self.out.values.set(@backingInt(index));
                 return binding.at + 1;
@@ -256,13 +254,9 @@ pub fn appendQualifiedName(
     absolute: *bool,
 ) std.mem.Allocator.Error!bool {
     switch (tree.node(index).data) {
-        .ident => |name_ref| {
-            absolute.* = name_ref.absolute;
-            for (0..name_ref.segments.len) |i| {
-                if (buffer.items.len > 0) try buffer.append(allocator, '.');
-                const id = tree.name_segments.items[name_ref.segments.start + i];
-                try buffer.appendSlice(allocator, tree.strings.getName(id));
-            }
+        .ident => |name| {
+            absolute.* = name.absolute;
+            try buffer.appendSlice(allocator, tree.strings.getName(name.id));
             return true;
         },
         .select => |select| {

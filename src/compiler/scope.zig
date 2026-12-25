@@ -97,13 +97,13 @@ pub fn Scope(comptime T: type) type {
     };
 }
 
-/// The binding that the node names: an identifier of one segment, or
+/// The binding that the node names: a relative identifier, or
 /// `cel.iterVar(depth, slot)`. Null when it names none.
 pub fn bindingRefOf(tree: *const ast.Ast, index: ast.Index) ?BindingRef {
     return switch (tree.node(index).data) {
         .ident => if (simpleIdent(tree, index)) |id| .{ .ident = id } else null,
         .call => |call| {
-            if (call.name.absolute or !spells(tree, call.name, "cel.iterVar")) return null;
+            if (call.name.absolute or !std.mem.eql(u8, tree.strings.getName(call.name.id), "cel.iterVar")) return null;
             return .{ .iter_var = iterVarOf(tree, call.args) orelse return null };
         },
         .receiver_call => |call| {
@@ -116,30 +116,12 @@ pub fn bindingRefOf(tree: *const ast.Ast, index: ast.Index) ?BindingRef {
     };
 }
 
-/// The name of a node that is a relative identifier of one segment.
+/// The name of a node that is a relative identifier.
 pub fn simpleIdent(tree: *const ast.Ast, index: ast.Index) ?@FieldType(BindingRef, "ident") {
     return switch (tree.node(index).data) {
-        .ident => |name_ref| if (name_ref.absolute or name_ref.segments.len != 1)
-            null
-        else
-            tree.name_segments.items[name_ref.segments.start],
+        .ident => |name| if (name.absolute) null else name.id,
         else => null,
     };
-}
-
-/// Whether the segments of the name, joined by dots, are `text`.
-fn spells(tree: *const ast.Ast, name_ref: ast.NameRef, text: []const u8) bool {
-    var rest = text;
-    for (tree.name_segments.items[name_ref.segments.start..][0..name_ref.segments.len], 0..) |id, i| {
-        if (i != 0) {
-            if (!std.mem.startsWith(u8, rest, ".")) return false;
-            rest = rest[1..];
-        }
-        const segment = tree.strings.getName(id);
-        if (!std.mem.startsWith(u8, rest, segment)) return false;
-        rest = rest[segment.len..];
-    }
-    return rest.len == 0;
 }
 
 /// The arguments of `cel.iterVar`, two literals.

@@ -204,7 +204,7 @@ fn estimateCall(
 fn functionName(program: *const Program, node_index: ast.Index) []const u8 {
     const name = switch (program.ast.node(node_index).data) {
         .receiver_call => |call| call.name,
-        .call => |call| if (call.name.segments.len == 1) program.ast.name_segments.items[call.name.segments.start] else return "",
+        .call => |call| call.name.id,
         else => return "",
     };
     return program.ast.strings.getName(name);

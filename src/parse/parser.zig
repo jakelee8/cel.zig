@@ -181,7 +181,7 @@ pub fn stackKind(tree: *const ast.Ast, data: ast.Data) StackKind {
         .message => .message,
         .select => .select,
         .index => .index,
-        .call => |call| if (call.args.len == 1 and std.mem.eql(u8, tree.strings.getName(tree.name_segments.items[call.name.segments.start]), "has"))
+        .call => |call| if (call.args.len == 1 and std.mem.eql(u8, tree.strings.getName(call.name.id), "has"))
             .has
         else
             .call,
@@ -229,8 +229,7 @@ fn receiverKind(tree: *const ast.Ast, call: ast.ReceiverCall) StackKind {
 
 fn isCelNamespace(tree: *const ast.Ast, index: ast.Index) bool {
     const data = tree.node(index).data;
-    return data == .ident and data.ident.segments.len == 1 and
-        std.mem.eql(u8, tree.strings.getName(tree.name_segments.items[data.ident.segments.start]), "cel");
+    return data == .ident and std.mem.eql(u8, tree.strings.getName(data.ident.id), "cel");
 }
 
 /// One expansion of a host macro.
@@ -602,7 +601,7 @@ const Parser = struct {
                 // More than the largest int: only the smallest one is that far
                 // below zero.
                 .uint_value => |v| .{ .literal_int = std.math.negateCast(v) catch return Error.IntegerOverflow },
-                .float_value => |v| .{ .literal_double = -v },
+                .float_value => |v| .{ .literal_double = ast.Double.of(-v).? },
                 else => unreachable,
             },
         });
@@ -690,21 +689,21 @@ const Parser = struct {
                 _ = self.advance();
                 return self.addNode(.{
                     .where = tok.where,
-                    .data = .{ .literal_double = tok.data.float_value },
+                    .data = .{ .literal_double = ast.Double.of(tok.data.float_value).? },
                 });
             },
             .string_lit => {
                 _ = self.advance();
                 return self.addNode(.{
                     .where = tok.where,
-                    .data = .{ .literal_string = tok.data.string_id },
+                    .data = .{ .literal_string = tok.data.text },
                 });
             },
             .bytes_lit => {
                 _ = self.advance();
                 return self.addNode(.{
                     .where = tok.where,
-                    .data = .{ .literal_bytes = tok.data.string_id },
+                    .data = .{ .literal_bytes = tok.data.bytes },
                 });
             },
             .bool_true => {
@@ -748,7 +747,7 @@ const Parser = struct {
         }
 
         const name_id = try self.expectIdentifier(false);
-        const name_ref = try self.ast.appendName(absolute, &.{name_id});
+        const name: ast.Name = .{ .absolute = absolute, .id = name_id };
 
         if (self.matchTag(.l_paren)) {
             const args = try self.parseArgumentList();
@@ -761,7 +760,7 @@ const Parser = struct {
             return self.addNode(.{
                 .where = where,
                 .data = .{ .call = .{
-                    .name = name_ref,
+                    .name = name,
                     .args = args,
                 } },
             });
@@ -770,7 +769,7 @@ const Parser = struct {
         const end_span = self.previous().where;
         return self.addNode(.{
             .where = mergeSpans(start_tok.where, end_span),
-            .data = .{ .ident = name_ref },
+            .data = .{ .ident = name },
         });
     }
 
@@ -852,15 +851,14 @@ const Parser = struct {
             absolute = true;
         }
 
-        var segments: std.ArrayListUnmanaged(strings.StringTable.NameId) = .empty;
-        defer segments.deinit(self.allocator);
-
-        try segments.append(self.allocator, try self.expectIdentifier(true));
+        const first = try self.expectIdentifier(true);
+        var rest: std.ArrayListUnmanaged(strings.StringTable.NameId) = .empty;
+        defer rest.deinit(self.allocator);
         while (self.matchTag(.dot)) {
-            try segments.append(self.allocator, try self.expectIdentifier(true));
+            try rest.append(self.allocator, try self.expectIdentifier(true));
         }
 
-        const name = try self.ast.appendName(absolute, segments.items);
+        const name = try self.ast.appendMessageName(absolute, first, rest.items);
         _ = try self.expectTag(.l_brace);
 
         var fields: std.ArrayListUnmanaged(ast.FieldInit) = .empty;
@@ -956,13 +954,13 @@ const Parser = struct {
             .arg, .target => unreachable,
             .int => |v| .{ .literal_int = v },
             .uint => |v| .{ .literal_uint = v },
-            .double => |v| if (std.math.isFinite(v)) .{ .literal_double = v } else return Error.InvalidMacro,
-            .string => |text| .{ .literal_string = if (std.unicode.utf8ValidateSlice(text)) try self.intern(text) else return Error.InvalidMacro },
-            .bytes => |text| .{ .literal_bytes = try self.intern(text) },
+            .double => |v| if (std.math.isFinite(v)) .{ .literal_double = ast.Double.of(v).? } else return Error.InvalidMacro,
+            .string => |text| .{ .literal_string = try self.ast.strings.internText(self.allocator, text) orelse return Error.InvalidMacro },
+            .bytes => |text| .{ .literal_bytes = try self.ast.strings.intern(self.allocator, text) },
             .boolean => |v| .{ .literal_bool = v },
             .null_value => .literal_null,
             .ident => |name| .{ .ident = try self.templateName(name) },
-            .fresh => |number| .{ .ident = try self.ast.appendName(false, &.{try self.freshName(number)}) },
+            .fresh => |number| .{ .ident = .{ .absolute = false, .id = try self.freshName(number) } },
             .unary => |unary| .{ .unary = .{ .op = unary.op, .expr = try self.build(scratch, expansion, unary.expr) } },
             .binary => |binary| .{ .binary = .{
                 .op = binary.op,
@@ -1096,13 +1094,9 @@ const Parser = struct {
         return self.addNode(node);
     }
 
-    fn intern(self: *Parser, text: []const u8) Error!strings.StringTable.Id {
-        return self.ast.strings.intern(self.allocator, text);
-    }
-
-    fn templateName(self: *Parser, name: []const u8) Error!ast.NameRef {
+    fn templateName(self: *Parser, name: []const u8) Error!ast.Name {
         const absolute = std.mem.startsWith(u8, name, ".");
-        return self.ast.appendName(absolute, &.{try self.templateNameId(name[@intFromBool(absolute)..])});
+        return .{ .absolute = absolute, .id = try self.templateNameId(name[@intFromBool(absolute)..]) };
     }
 
     fn templateNameId(self: *Parser, name: []const u8) Error!strings.StringTable.NameId {
@@ -1155,13 +1149,15 @@ const Parser = struct {
         return i < self.tokens.items.len and self.tokens.items[i].tag == .l_brace;
     }
 
+    /// A name in backticks can be a reserved word everywhere.
     fn expectIdentifier(self: *Parser, allow_reserved: bool) Error!strings.StringTable.NameId {
         const tok = self.current();
         if (tok.tag != .identifier) {
             return if (tok.tag == .eof) Error.UnexpectedEof else Error.ExpectedIdentifier;
         }
         const id = tok.data.name;
-        if (!allow_reserved and token.isReservedWord(self.ast.strings.getName(id))) {
+        const quoted = self.source[tok.where.start] == '`';
+        if (!allow_reserved and !quoted and token.isReservedWord(self.ast.strings.getName(id))) {
             return Error.ReservedIdentifier;
         }
         _ = self.advance();

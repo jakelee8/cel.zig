@@ -124,6 +124,29 @@ pub fn compileParsedUnchecked(
     return compileParsedMode(.unchecked, analysis_allocator, environment, tree);
 }
 
+/// Whether the node or one below it is written with the `?` of the optional
+/// types.
+fn holdsOptionalSyntax(tree: *const ast.Ast, index: ast.Index) bool {
+    const marked = switch (tree.node(index).data) {
+        .select => |select| select.optional,
+        .index => |access| access.optional,
+        .list => |range| for (tree.list_items.items[range.start..][0..range.len]) |item| {
+            if (item.optional) break true;
+        } else false,
+        .map => |range| for (tree.map_entries.items[range.start..][0..range.len]) |entry| {
+            if (entry.optional) break true;
+        } else false,
+        .message => |msg| for (tree.field_inits.items[msg.fields.start..][0..msg.fields.len]) |field| {
+            if (field.optional) break true;
+        } else false,
+        else => false,
+    };
+    if (marked) return true;
+    var children = tree.children(index);
+    while (children.next()) |child| if (holdsOptionalSyntax(tree, child)) return true;
+    return false;
+}
+
 const CompileMode = enum {
     checked,
     unchecked,
@@ -139,6 +162,8 @@ fn compileParsedMode(
         var temp = tree;
         temp.deinit();
     }
+    // A host can hand over a tree that was parsed under another option.
+    if (!environment.optional_types and holdsOptionalSyntax(&tree, tree.root.?)) return error.UnexpectedToken;
     try prepareEnvironment(environment);
 
     // The types that a compile derives go to an overlay that ends with the
@@ -321,7 +346,7 @@ const UncheckedCompiler = struct {
             .literal_bytes => builtins.bytes_type,
             .literal_bool => builtins.bool_type,
             .literal_null => builtins.null_type,
-            .ident => |name_ref| self.walkIdent(index, name_ref),
+            .ident => |name| self.walkIdent(index, name),
             .unary => |unary| blk: {
                 const operand = try self.walk(unary.expr);
                 _ = c.unaryType(index, unary.op, operand) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -406,22 +431,18 @@ const UncheckedCompiler = struct {
         var storage: std.ArrayListUnmanaged(u8) = .empty;
         defer storage.deinit(c.allocator);
         var small: [256]u8 = undefined;
-        const name = try resolve.joinNameRefInto(parser.Error, c, msg.name, &storage, small[0..]);
+        const name = try resolve.joinMessageNameInto(parser.Error, c, msg.name, &storage, small[0..]);
         const desc = try c.env.lookupMessageScoped(c.allocator, name, msg.name.absolute) orelse return c.env.types.builtins.dyn_type;
         try c.record(index, .{ .found = .{ .type_name = desc.name } });
         return c.env.types.compiledType(c.env.types, try c.env.types.messageOf(desc.name));
     }
 
-    fn walkIdent(self: *UncheckedCompiler, index: ast.Index, name_ref: ast.NameRef) parser.Error!types.TypeRef {
+    fn walkIdent(self: *UncheckedCompiler, index: ast.Index, name: ast.Name) parser.Error!types.TypeRef {
         const c = &self.checker;
-        if (!name_ref.absolute and name_ref.segments.len == 1) {
-            if (c.scope.lookupName(.{ .ident = c.ast.name_segments.items[name_ref.segments.start] })) |ty| return ty;
+        if (!name.absolute) {
+            if (c.scope.lookupName(.{ .ident = name.id })) |ty| return ty;
         }
-        var storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer storage.deinit(c.allocator);
-        var small: [256]u8 = undefined;
-        const name = try resolve.joinNameRefInto(parser.Error, c, name_ref, &storage, small[0..]);
-        return self.walkName(index, name, name_ref.absolute);
+        return self.walkName(index, c.ast.strings.getName(name.id), name.absolute);
     }
 
     /// Records the macro of the node and walks its arguments, each in the
@@ -506,15 +527,11 @@ const UncheckedCompiler = struct {
     fn walkCall(self: *UncheckedCompiler, index: ast.Index, call: ast.Call) parser.Error!types.TypeRef {
         const c = &self.checker;
         const builtins = &c.env.types.builtins;
-        const simple = c.nameRefText(call.name);
-        if (!call.name.absolute and simple != null and std.mem.eql(u8, simple.?, "has") and call.args.len == 1) {
+        const name = c.ast.strings.getName(call.name.id);
+        if (!call.name.absolute and std.mem.eql(u8, name, "has") and call.args.len == 1) {
             try self.walkMacro(index, .has, call.args);
             return builtins.bool_type;
         }
-        var storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer storage.deinit(c.allocator);
-        var small: [256]u8 = undefined;
-        const name = try resolve.joinNameRefInto(parser.Error, c, call.name, &storage, small[0..]);
         if (!call.name.absolute and std.mem.startsWith(u8, name, "cel.")) {
             if (try self.walkCelMacro(index, name["cel.".len..], call.args)) |ty| return ty;
         }
@@ -727,7 +744,7 @@ const Checker = struct {
             .literal_bytes => self.env.types.builtins.bytes_type,
             .literal_bool => self.env.types.builtins.bool_type,
             .literal_null => self.env.types.builtins.null_type,
-            .ident => |name_ref| self.checkIdent(index, name_ref),
+            .ident => |name| self.checkIdent(index, name),
             .unary => |u| self.checkUnary(index, u),
             .binary => |b| self.checkBinary(index, b),
             .conditional => |c| self.checkConditional(c),
@@ -768,23 +785,18 @@ const Checker = struct {
         self.name_of.*[@backingInt(index)] = @intCast(self.names.items.len);
     }
 
-    fn checkIdent(self: *Checker, index: ast.Index, name_ref: ast.NameRef) Error!types.TypeRef {
-        if (!name_ref.absolute and name_ref.segments.len == 1) {
-            const id = self.ast.name_segments.items[name_ref.segments.start];
-            if (self.scope.lookupName(.{ .ident = id })) |ty| return ty;
+    fn checkIdent(self: *Checker, index: ast.Index, name: ast.Name) Error!types.TypeRef {
+        if (!name.absolute) {
+            if (self.scope.lookupName(.{ .ident = name.id })) |ty| return ty;
         }
-        const named = try self.lookupIdent(name_ref) orelse return Error.UndefinedIdentifier;
+        const named = try self.lookupIdent(name) orelse return Error.UndefinedIdentifier;
         try self.record(index, named.entry);
         return named.type;
     }
 
     /// The declaration or type that an identifier which no macro binds names.
-    fn lookupIdent(self: *Checker, name_ref: ast.NameRef) Error!?resolve.Named {
-        var storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer storage.deinit(self.allocator);
-        var small: [256]u8 = undefined;
-        const name = try self.joinNameRefInto(name_ref, &storage, small[0..]);
-        return resolve.lookupName(Error, self, name, name_ref.absolute);
+    fn lookupIdent(self: *Checker, name: ast.Name) Error!?resolve.Named {
+        return resolve.lookupName(Error, self, self.ast.strings.getName(name.id), name.absolute);
     }
 
     /// What the value of the node denotes, when it is a type value and the
@@ -793,10 +805,9 @@ const Checker = struct {
     /// in the scope that is open now.
     pub fn denotes(self: *Checker, index: ast.Index) Error!?types.Denoted {
         switch (self.ast.node(index).data) {
-            .ident => |name_ref| {
-                if (!name_ref.absolute and name_ref.segments.len == 1 and
-                    self.scope.binds(self.ast.name_segments.items[name_ref.segments.start])) return null;
-                const named = try self.lookupIdent(name_ref) orelse return null;
+            .ident => |name| {
+                if (!name.absolute and self.scope.binds(name.id)) return null;
+                const named = try self.lookupIdent(name) orelse return null;
                 return named.denotes;
             },
             .select => |select| {
@@ -1143,28 +1154,24 @@ const Checker = struct {
     }
 
     fn checkCall(self: *Checker, index: ast.Index, call: ast.Call) Error!types.TypeRef {
-        const simple_name = self.nameRefText(call.name);
-        if (!call.name.absolute and simple_name != null and std.mem.eql(u8, simple_name.?, "has")) {
-            return self.checkHasMacro(index, call);
+        const name = self.ast.strings.getName(call.name.id);
+        if (!call.name.absolute and std.mem.eql(u8, name, "has")) {
+            return self.checkHasMacro(index, call.args);
         }
-        var joined_storage: std.ArrayListUnmanaged(u8) = .empty;
-        defer joined_storage.deinit(self.allocator);
-        var joined_small: [256]u8 = undefined;
-        const joined_name = try self.joinNameRefInto(call.name, &joined_storage, joined_small[0..]);
-        if (!call.name.absolute and std.mem.eql(u8, joined_name, "cel.bind")) {
-            return self.checkBindMacro(index, call);
+        if (!call.name.absolute and std.mem.eql(u8, name, "cel.bind")) {
+            return self.checkBindMacro(index, call.args);
         }
-        if (!call.name.absolute and std.mem.eql(u8, joined_name, "cel.block")) {
-            return self.checkBlockMacro(index, call);
+        if (!call.name.absolute and std.mem.eql(u8, name, "cel.block")) {
+            return self.checkBlockMacro(index, call.args);
         }
-        if (!call.name.absolute and std.mem.eql(u8, joined_name, "cel.index")) {
-            return self.checkBlockIndexCall(index, call);
+        if (!call.name.absolute and std.mem.eql(u8, name, "cel.index")) {
+            return self.checkBlockIndexCall(index, call.args);
         }
-        if (!call.name.absolute and std.mem.eql(u8, joined_name, "cel.iterVar")) {
-            return self.checkIterVarCall(index, call);
+        if (!call.name.absolute and std.mem.eql(u8, name, "cel.iterVar")) {
+            return self.checkIterVarCall(index, call.args);
         }
         if (self.env.enum_mode == .strong) {
-            if (try self.env.findEnumScoped(self.allocator, joined_name, call.name.absolute)) |found| {
+            if (try self.env.findEnumScoped(self.allocator, name, call.name.absolute)) |found| {
                 return self.checkEnumCtor(index, call.args, try self.env.types.compiledType(found.types, found.decl.ty));
             }
         }
@@ -1172,7 +1179,7 @@ const Checker = struct {
         var args = InlineList(types.TypeRef, 8).init(self.allocator);
         defer args.deinit();
         try self.checkArgs(call.args, &args);
-        return try self.resolveFunction(index, joined_name, call.name.absolute, false, args.items(), .{ .rest = call.args }) orelse Error.InvalidCall;
+        return try self.resolveFunction(index, name, call.name.absolute, false, args.items(), .{ .rest = call.args }) orelse Error.InvalidCall;
     }
 
     /// A call of a strong enum's name converts its argument to the enum.
@@ -1275,43 +1282,36 @@ const Checker = struct {
         return result;
     }
 
-    fn checkBindMacro(self: *Checker, index: ast.Index, call: ast.Call) Error!types.TypeRef {
-        return check_macro.checkBindMacro(Error, self, index, call);
+    fn checkBindMacro(self: *Checker, index: ast.Index, args: ast.Range) Error!types.TypeRef {
+        return check_macro.checkBindMacro(Error, self, index, args);
     }
 
-    fn checkBlockMacro(self: *Checker, index: ast.Index, call: ast.Call) Error!types.TypeRef {
-        return check_macro.checkBlockMacro(Error, self, index, call);
+    fn checkBlockMacro(self: *Checker, index: ast.Index, args: ast.Range) Error!types.TypeRef {
+        return check_macro.checkBlockMacro(Error, self, index, args);
     }
 
-    fn checkBlockIndexCall(self: *Checker, index: ast.Index, call: ast.Call) Error!types.TypeRef {
-        return check_macro.checkBlockIndexCall(Error, self, index, call);
+    fn checkBlockIndexCall(self: *Checker, index: ast.Index, args: ast.Range) Error!types.TypeRef {
+        return check_macro.checkBlockIndexCall(Error, self, index, args);
     }
 
-    fn checkIterVarCall(self: *Checker, index: ast.Index, call: ast.Call) Error!types.TypeRef {
-        return check_macro.checkIterVarCall(Error, self, index, call);
+    fn checkIterVarCall(self: *Checker, index: ast.Index, args: ast.Range) Error!types.TypeRef {
+        return check_macro.checkIterVarCall(Error, self, index, args);
     }
 
     fn checkReceiverCall(self: *Checker, index: ast.Index, call: ast.ReceiverCall) Error!types.TypeRef {
         if (self.receiverTargetIsNamespace(call.target, "cel")) {
-            const synthetic = ast.Call{
-                .name = .{
-                    .absolute = false,
-                    .segments = .{ .start = 0, .len = 0 },
-                },
-                .args = call.args,
-            };
             const field_name = self.ast.strings.getName(call.name);
             if (std.mem.eql(u8, field_name, "bind")) {
-                return self.checkBindMacro(index, synthetic);
+                return self.checkBindMacro(index, call.args);
             }
             if (std.mem.eql(u8, field_name, "block")) {
-                return self.checkBlockMacro(index, synthetic);
+                return self.checkBlockMacro(index, call.args);
             }
             if (std.mem.eql(u8, field_name, "index")) {
-                return self.checkBlockIndexCall(index, synthetic);
+                return self.checkBlockIndexCall(index, call.args);
             }
             if (std.mem.eql(u8, field_name, "iterVar")) {
-                return self.checkIterVarCall(index, synthetic);
+                return self.checkIterVarCall(index, call.args);
             }
         }
         if (try self.checkReceiverMacro(index, call)) |macro_ty| {
@@ -1349,8 +1349,8 @@ const Checker = struct {
         return try self.resolveFunction(index, field_name, false, true, args.items(), .{ .target = call.target, .rest = call.args }) orelse Error.InvalidCall;
     }
 
-    fn checkHasMacro(self: *Checker, index: ast.Index, call: ast.Call) Error!types.TypeRef {
-        return check_macro.checkHasMacro(Error, self, index, call);
+    fn checkHasMacro(self: *Checker, index: ast.Index, args: ast.Range) Error!types.TypeRef {
+        return check_macro.checkHasMacro(Error, self, index, args);
     }
 
     fn checkReceiverMacro(self: *Checker, index: ast.Index, call: ast.ReceiverCall) Error!?types.TypeRef {
@@ -1392,7 +1392,7 @@ const Checker = struct {
         var name_storage: std.ArrayListUnmanaged(u8) = .empty;
         defer name_storage.deinit(self.allocator);
         var name_small: [256]u8 = undefined;
-        const name = try self.joinNameRefInto(msg.name, &name_storage, name_small[0..]);
+        const name = try resolve.joinMessageNameInto(Error, self, msg.name, &name_storage, name_small[0..]);
         const found = try self.env.findMessageScoped(self.allocator, name, msg.name.absolute) orelse return Error.UnknownMessageType;
         const desc = found.decl;
         try self.record(index, .{ .found = .{ .type_name = desc.name } });
@@ -1472,24 +1472,8 @@ const Checker = struct {
         return scope_mod.u32Literal(self.ast, index) orelse Error.InvalidMacro;
     }
 
-    fn nameRefText(self: *Checker, name_ref: ast.NameRef) ?[]const u8 {
-        _ = name_ref.absolute;
-        if (name_ref.segments.len != 1) return null;
-        const id = self.ast.name_segments.items[name_ref.segments.start];
-        return self.ast.strings.getName(id);
-    }
-
     fn joinQualifiedCallName(self: *Checker, target: ast.Index, field: strings.StringTable.NameId) Error!?QualifiedName {
         return resolve.joinQualifiedCallName(Error, self, target, field);
-    }
-
-    fn joinNameRefInto(
-        self: *Checker,
-        name_ref: ast.NameRef,
-        dynamic: *std.ArrayListUnmanaged(u8),
-        fixed: []u8,
-    ) Error![]const u8 {
-        return resolve.joinNameRefInto(Error, self, name_ref, dynamic, fixed);
     }
 
     fn qualifiedExprShadowedByLocal(self: *Checker, index: ast.Index) bool {

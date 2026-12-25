@@ -266,8 +266,7 @@ fn walkLiterals(
             if (std.mem.eql(u8, tree.strings.getName(call.name), "format")) return walkLiterals(allocator, program, result, call.target);
         },
         .call => |call| {
-            if (call.name.segments.len == 1 and
-                std.mem.eql(u8, tree.strings.getName(tree.name_segments.items[call.name.segments.start]), "format")) return;
+            if (std.mem.eql(u8, tree.strings.getName(call.name.id), "format")) return;
         },
         else => {},
     }
@@ -417,7 +416,7 @@ fn walkTimeLiterals(
     const resolution = program.call_resolution.items[@backingInt(index)];
     if (node.data != .call or node.data.call.args.len < 1 or resolution != .dynamic) return;
     const literal = switch (program.ast.node(program.ast.expr_ranges.items[node.data.call.args.start]).data) {
-        .literal_string => |id| program.ast.strings.get(id),
+        .literal_string => |id| program.ast.strings.getText(id),
         else => return,
     };
     const implementation = program.env.dynamicFunctionAt(resolution.dynamic.ref).implementation;

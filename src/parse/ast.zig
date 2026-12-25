@@ -31,9 +31,21 @@ pub const Range = struct {
     len: u32,
 };
 
-pub const NameRef = struct {
+/// The name of an identifier or of a function. A dotted name of either is a
+/// select or a receiver call.
+pub const Name = struct {
+    /// Whether a leading dot names it from the root.
     absolute: bool,
-    segments: Range,
+    id: strings.StringTable.NameId,
+};
+
+/// The name of a message, whose segments are joined by dots.
+pub const MessageName = struct {
+    /// Whether a leading dot names it from the root.
+    absolute: bool,
+    first: strings.StringTable.NameId,
+    /// The other segments, in `Ast.name_segments`.
+    rest: Range,
 };
 
 pub const Unary = struct {
@@ -54,7 +66,7 @@ pub const Conditional = struct {
 };
 
 pub const Call = struct {
-    name: NameRef,
+    name: Name,
     args: Range,
 };
 
@@ -94,16 +106,30 @@ pub const FieldInit = struct {
 };
 
 pub const MessageInit = struct {
-    name: NameRef,
+    name: MessageName,
     fields: Range,
 };
 
+/// Each double but NaN, which no literal spells. An infinity is `1e999`.
+pub const Double = enum(u64) {
+    _,
+
+    /// Null for NaN.
+    pub fn of(number: f64) ?Double {
+        return if (std.math.isNan(number)) null else @fromBackingInt(@as(u64, @bitCast(number)));
+    }
+
+    pub fn value(self: Double) f64 {
+        return @bitCast(@backingInt(self));
+    }
+};
+
 pub const Data = union(enum) {
-    ident: NameRef,
+    ident: Name,
     literal_int: i64,
     literal_uint: u64,
-    literal_double: f64,
-    literal_string: strings.StringTable.Id,
+    literal_double: Double,
+    literal_string: strings.StringTable.TextId,
     literal_bytes: strings.StringTable.Id,
     literal_bool: bool,
     literal_null: void,
@@ -253,15 +279,36 @@ pub const Ast = struct {
         };
     }
 
-    pub fn appendName(self: *Ast, absolute: bool, values: []const strings.StringTable.NameId) !NameRef {
+    pub fn appendMessageName(
+        self: *Ast,
+        absolute: bool,
+        first: strings.StringTable.NameId,
+        rest: []const strings.StringTable.NameId,
+    ) !MessageName {
         const start: u32 = @intCast(self.name_segments.items.len);
-        try self.name_segments.appendSlice(self.allocator, values);
+        try self.name_segments.appendSlice(self.allocator, rest);
         return .{
             .absolute = absolute,
-            .segments = .{
+            .first = first,
+            .rest = .{
                 .start = start,
-                .len = @intCast(values.len),
+                .len = @intCast(rest.len),
             },
         };
     }
+
+    /// The segments of `name` after the first.
+    pub fn restOf(self: *const Ast, name: MessageName) []const strings.StringTable.NameId {
+        return self.name_segments.items[name.rest.start..][0..name.rest.len];
+    }
 };
+
+test "a Double is each double but NaN" {
+    for ([_]f64{ std.math.nan(f64), -std.math.nan(f64), std.math.snan(f64) }) |nan| {
+        try std.testing.expectEqual(null, Double.of(nan));
+    }
+    for ([_]f64{ 0.0, -0.0, 1.5, std.math.floatTrueMin(f64), std.math.inf(f64), -std.math.inf(f64) }) |number| {
+        const same: u64 = @bitCast(Double.of(number).?.value());
+        try std.testing.expectEqual(@as(u64, @bitCast(number)), same);
+    }
+}

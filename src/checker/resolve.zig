@@ -3,6 +3,7 @@ const ast = @import("../parse/ast.zig");
 const env = @import("../env/env.zig");
 const schema = @import("../env/schema.zig");
 const program = @import("../compiler/program.zig");
+const static_bool = @import("../compiler/static_bool.zig");
 const strings = @import("../parse/string_table.zig");
 const types = @import("../env/types.zig");
 
@@ -111,39 +112,11 @@ pub fn joinQualifiedExpr(comptime ErrorType: type, self: anytype, index: ast.Ind
     var buffer: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buffer.deinit(self.allocator);
     var absolute = false;
-    if (!try appendQualifiedExpr(ErrorType, self, index, &buffer, &absolute)) return null;
+    if (!try static_bool.appendQualifiedName(self.allocator, self.ast, index, &buffer, &absolute)) return null;
     return .{
         .absolute = absolute,
         .text = try buffer.toOwnedSlice(self.allocator),
     };
-}
-
-fn appendQualifiedExpr(
-    comptime ErrorType: type,
-    self: anytype,
-    index: ast.Index,
-    buffer: *std.ArrayListUnmanaged(u8),
-    absolute: *bool,
-) ErrorType!bool {
-    switch (self.ast.node(index).data) {
-        .ident => |name_ref| {
-            absolute.* = name_ref.absolute;
-            for (0..name_ref.segments.len) |i| {
-                if (buffer.items.len > 0) try buffer.append(self.allocator, '.');
-                const id = self.ast.name_segments.items[name_ref.segments.start + i];
-                try buffer.appendSlice(self.allocator, self.ast.strings.getName(id));
-            }
-            return true;
-        },
-        .select => |select| {
-            if (select.optional) return false;
-            if (!try appendQualifiedExpr(ErrorType, self, select.target, buffer, absolute)) return false;
-            try buffer.append(self.allocator, '.');
-            try buffer.appendSlice(self.allocator, self.ast.strings.getName(select.field));
-            return true;
-        },
-        else => return false,
-    }
 }
 
 pub fn joinQualifiedCallName(comptime ErrorType: type, self: anytype, target: ast.Index, field: strings.StringTable.NameId) ErrorType!?QualifiedName {
@@ -155,56 +128,47 @@ pub fn joinQualifiedCallName(comptime ErrorType: type, self: anytype, target: as
     };
 }
 
-pub fn joinNameRefInto(
+pub fn joinMessageNameInto(
     comptime ErrorType: type,
     self: anytype,
-    name_ref: ast.NameRef,
+    name: ast.MessageName,
     dynamic: *std.ArrayListUnmanaged(u8),
     fixed: []u8,
 ) ErrorType![]const u8 {
-    const needed = joinedNameRefLen(self.ast, name_ref);
+    const needed = joinedMessageNameLen(self.ast, name);
     const out = if (needed <= fixed.len)
         fixed[0..needed]
     else blk: {
         try dynamic.resize(self.allocator, needed);
         break :blk dynamic.items[0..needed];
     };
-    writeJoinedNameRef(self.ast, name_ref, out);
+    writeJoinedMessageName(self.ast, name, out);
     return out;
 }
 
 pub fn qualifiedExprShadowedByLocal(self: anytype, index: ast.Index) bool {
     return switch (self.ast.node(index).data) {
-        .ident => |name_ref| blk: {
-            if (name_ref.absolute or name_ref.segments.len != 1) break :blk false;
-            break :blk self.scope.binds(self.ast.name_segments.items[name_ref.segments.start]);
-        },
+        .ident => |name| !name.absolute and self.scope.binds(name.id),
         .select => |select| qualifiedExprShadowedByLocal(self, select.target),
         else => false,
     };
 }
 
-pub fn joinedNameRefLen(tree: *const ast.Ast, name_ref: ast.NameRef) usize {
-    var total: usize = 0;
-    for (0..name_ref.segments.len) |i| {
-        if (i > 0) total += 1;
-        const id = tree.name_segments.items[name_ref.segments.start + i];
-        total += tree.strings.getName(id).len;
-    }
+fn joinedMessageNameLen(tree: *const ast.Ast, name: ast.MessageName) usize {
+    var total = tree.strings.getName(name.first).len;
+    for (tree.restOf(name)) |id| total += 1 + tree.strings.getName(id).len;
     return total;
 }
 
-pub fn writeJoinedNameRef(tree: *const ast.Ast, name_ref: ast.NameRef, out: []u8) void {
-    var cursor: usize = 0;
-    for (0..name_ref.segments.len) |i| {
-        if (i > 0) {
-            out[cursor] = '.';
-            cursor += 1;
-        }
-        const id = tree.name_segments.items[name_ref.segments.start + i];
+fn writeJoinedMessageName(tree: *const ast.Ast, name: ast.MessageName, out: []u8) void {
+    const first = tree.strings.getName(name.first);
+    @memcpy(out[0..first.len], first);
+    var cursor = first.len;
+    for (tree.restOf(name)) |id| {
         const segment = tree.strings.getName(id);
-        @memcpy(out[cursor .. cursor + segment.len], segment);
-        cursor += segment.len;
+        out[cursor] = '.';
+        @memcpy(out[cursor + 1 ..][0..segment.len], segment);
+        cursor += 1 + segment.len;
     }
     std.debug.assert(cursor == out.len);
 }
@@ -213,17 +177,18 @@ pub fn writeJoinedNameRef(tree: *const ast.Ast, name_ref: ast.NameRef, out: []u8
 // Tests
 // ---------------------------------------------------------------------------
 
-test "the segments of a name are joined by dots" {
+test "the segments of a message name are joined by dots" {
     var tree = ast.Ast.init(std.testing.allocator);
     defer tree.deinit();
-    for ([_][]const u8{ "foo", "b", "c" }) |segment| {
-        try tree.name_segments.append(std.testing.allocator, (try tree.strings.internName(std.testing.allocator, segment)).?);
+    var ids: [3]strings.StringTable.NameId = undefined;
+    for (&ids, [_][]const u8{ "foo", "b", "c" }) |*id, segment| {
+        id.* = (try tree.strings.internName(std.testing.allocator, segment)).?;
     }
     for ([_][]const u8{ "foo", "foo.b", "foo.b.c" }, 1..) |joined, len| {
-        const name_ref = ast.NameRef{ .absolute = false, .segments = .{ .start = 0, .len = @intCast(len) } };
-        try std.testing.expectEqual(joined.len, joinedNameRefLen(&tree, name_ref));
+        const name = try tree.appendMessageName(false, ids[0], ids[1..len]);
+        try std.testing.expectEqual(joined.len, joinedMessageNameLen(&tree, name));
         var buf: [7]u8 = undefined;
-        writeJoinedNameRef(&tree, name_ref, buf[0..joined.len]);
+        writeJoinedMessageName(&tree, name, buf[0..joined.len]);
         try std.testing.expectEqualStrings(joined, buf[0..joined.len]);
     }
 }
