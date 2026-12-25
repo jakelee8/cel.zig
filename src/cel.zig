@@ -210,19 +210,33 @@ pub fn compileOptimized(
     return program;
 }
 
-/// Compiles text that cel.zig wrote from a program: a residual, or an unparsed
-/// program. Its macros are expanded, so the host macros of `environment` are
-/// not applied, which could expand a call of the text once more. The rest is
-/// as `compile`.
+/// Compiles text that cel.zig wrote from a checked program: a residual, or an
+/// unparsed program. Its macros are expanded, so the host macros of
+/// `environment` are not applied, which could expand a call of the text once
+/// more. The rest is as `compile`.
 pub fn compileExpanded(
     allocator: std.mem.Allocator,
     environment: *Env,
     text: []const u8,
 ) checker.Error!Program {
+    return compiler.compile.compileParsed(allocator, environment, try parseExpanded(allocator, environment, text));
+}
+
+/// `compileExpanded` for the text of an unchecked program, which it compiles
+/// as `compileUnchecked`: a checked compile could run another function.
+pub fn compileExpandedUnchecked(
+    allocator: std.mem.Allocator,
+    environment: *Env,
+    text: []const u8,
+) parse.parser.Error!Program {
+    return compiler.compile.compileParsedUnchecked(allocator, environment, try parseExpanded(allocator, environment, text));
+}
+
+/// The tree of written text, which the caller owns.
+fn parseExpanded(allocator: std.mem.Allocator, environment: *const Env, text: []const u8) parse.parser.Error!parse.ast.Ast {
     var options = environment.parserOptions();
     options.macros = &.{};
-    const tree = try parse.parser.parseWithOptions(allocator, text, options);
-    return compiler.compile.compileParsed(allocator, environment, tree);
+    return parse.parser.parseWithOptions(allocator, text, options);
 }
 
 pub fn unparseProgram(allocator: std.mem.Allocator, program: *const Program) std.mem.Allocator.Error![]u8 {

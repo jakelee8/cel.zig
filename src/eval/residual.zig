@@ -31,11 +31,12 @@ pub const PartialEvaluation = struct {
 
 /// The program as text, with what the state holds of it written as values.
 ///
-/// `cel.compileExpanded` reads the text in the environment of the program. A
-/// value stands in it only as text that means it there: a name is written from
-/// the root, and only when the root gives that name the meaning, and no value
-/// is taller than the nesting and the stack weight that the parser accepts.
-/// Else the expression that gave the value stays.
+/// `cel.compileExpanded` reads the text of a checked program in the
+/// environment of the program, and `cel.compileExpandedUnchecked` that of an
+/// unchecked one. A value stands in it only as text that means it there: a
+/// name is written from the root, and only when the root gives that name the
+/// meaning, and no value is taller than the nesting and the stack weight that
+/// the parser accepts. Else the expression that gave the value stays.
 pub fn residualize(
     allocator: std.mem.Allocator,
     program: *const compiler_program.Program,

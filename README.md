@@ -244,7 +244,7 @@ defer program.deinit();
 - `.arg = i` and `.target` take the parsed expression, and copy it on each further use. A call in a template is not expanded again: write a loop or a binding as the receiver call of `all`, `map`, `cel.bind` and the like.
 - `.fresh = k` is a name that no name of the source can meet.
 - `.args = null` takes any count. The nearest environment's macro wins, and within one environment an exact count before any count. `error.MacroExists` rejects a second one for the same name, style and count, and the name of a macro of the language. Calls on `cel` are never given to a host macro.
-- Text that cel.zig wrote, a residual or an unparsed program, holds the expansion. `cel.compileExpanded` reads it without the host macros, which could expand one of its calls once more, so `cel.compile` reads such text only for an `Env` without host macros. The expansion can nest deeper than its source and then needs a higher `nesting_depth`.
+- Text that cel.zig wrote, a residual or an unparsed program, holds the expansion. `cel.compileExpanded`, or `cel.compileExpandedUnchecked` for the text of an unchecked program, reads it without the host macros, which could expand one of its calls once more, so `cel.compile` reads such text only for an `Env` without host macros. The expansion can nest deeper than its source and then needs a higher `nesting_depth`.
 - A template with a double that is not finite, or with a string that is not UTF-8, is `error.InvalidMacro`: it has no text.
 
 ### Type parameters in type values
@@ -381,7 +381,7 @@ defer partial.deinit();
 try std.testing.expectEqualStrings("x > 0 && x < 100", partial.residual);
 ```
 
-`cel.compileExpanded` reads a residual, in the `Env` of its program, under its [parse limits](#parse-limits): a residual that holds known values can be longer than its source, so it can be `ExpressionTooLarge` where `source_bytes` or `nodes` is set. A residual can name a known variable, such as one that holds an empty list, so evaluate it with the known variables too.
+`cel.compileExpanded` reads the residual of a checked program, and `cel.compileExpandedUnchecked` that of an unchecked one, which a checked compile could give another function. Both read it in the `Env` of its program, under its [parse limits](#parse-limits): a residual that holds known values can be longer than its source, so it can be `ExpressionTooLarge` where `source_bytes` or `nodes` is set. A residual can name a known variable, such as one that holds an empty list, so evaluate it with the known variables too.
 
 A value stands in a residual only as text that means it there. The writer adds names from the root (`.int`, `.timestamp(...)`, `.dyn(...)`), and only when the root of the `Env` gives that name the type, message, enum or standard function; `dyn(...)` keeps the static type of a part. The text of a value is no taller than `nesting_depth` and `stack_bytes` allow. Else the expression that gave the value stays.
 
