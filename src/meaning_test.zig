@@ -622,6 +622,234 @@ test "the first of two overloads that a value fits runs" {
         defer program.deinit();
         try std.testing.expectEqual(case.result, program.result_type);
     }
+
+    // A wrapper argument fits its scalar too: its value and its null run
+    // different functions.
+    _ = try environment.addFunction("w", false, &.{b.int_type}, b.string_type, says("int"));
+    _ = try environment.addFunction("w", false, &.{try t.wrapperOf(b.int_type)}, b.string_type, says("null"));
+    try environment.addVarTyped("none", int64);
+    try activation.put("none", .null);
+    try expectBool(&environment, &activation, "w(i) == 'int' && w(none) == 'null'", true);
+}
+
+test "a wrapper is read as its scalar wherever one is wanted" {
+    var environment = try cel.Env.init(gpa, &.{
+        cel.withLibrary(cel.strings),
+        cel.withLibrary(cel.lists),
+        cel.withLibrary(cel.math),
+        cel.withLibrary(cel.sets),
+        cel.withLibrary(cel.maps),
+    });
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    environment.setEnumMode(.strong);
+    _ = try environment.addEnum("acme.E");
+    try environment.addEnumValue("acme.E", "ONE", 1);
+
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    var one: [1]cel.Value = .{int(1)};
+    var two: [2]cel.Value = .{ int(0), int(5) };
+    var text = "1".*;
+    var long = "1970-01-01T00:00:00Z".*;
+    var second = "1s".*;
+    var zone = "UTC".*;
+    var letter = "a".*;
+    var keys: [2]cel.value.MapEntry = .{ .{ .key = .{ .string = &text }, .value = int(1) }, .{ .key = .{ .string = &letter }, .value = int(1) } };
+    for ([_]struct { []const u8, []const u8, cel.Value }{
+        .{ "sv", "StringValue", .{ .string = &text } },
+        .{ "tv", "StringValue", .{ .string = &long } },
+        .{ "du", "StringValue", .{ .string = &second } },
+        .{ "zv", "StringValue", .{ .string = &zone } },
+        .{ "yv", "BytesValue", .{ .bytes = &letter } },
+        .{ "iv", "Int64Value", int(1) },
+        .{ "bv", "BoolValue", boolean(true) },
+        .{ "dv", "DoubleValue", .{ .double = 1.5 } },
+        .{ "uv", "UInt64Value", .{ .uint = 1 } },
+        .{ "nv", "Int64Value", .null },
+        .{ "lv", "ListValue", .{ .list = .fromOwnedSlice(&two) } },
+        .{ "st", "Struct", .{ .map = .fromOwnedSlice(keys[1..]) } },
+    }) |variable| {
+        const full = try std.fmt.allocPrint(gpa, "google.protobuf.{s}", .{variable[1]});
+        defer gpa.free(full);
+        try environment.addVarTyped(variable[0], try environment.types.messageOf(full));
+        try activation.put(variable[0], variable[2]);
+    }
+    const wrapped_int = try environment.types.messageOf("google.protobuf.Int64Value");
+    try environment.addVarTyped("ms", try environment.types.mapOf(b.string_type, wrapped_int));
+    try activation.put("ms", .{ .map = .fromOwnedSlice(&keys) });
+    try environment.addVarTyped("wk", try environment.types.mapOf(try environment.types.messageOf("google.protobuf.StringValue"), b.int_type));
+    try activation.put("wk", .{ .map = .fromOwnedSlice(&keys) });
+    try environment.addVarTyped("ws", try environment.types.listOf(wrapped_int));
+    try activation.put("ws", .{ .list = .fromOwnedSlice(&one) });
+
+    for ([_][]const u8{
+        "sv + 'a' == '1a'",
+        "sv + sv == '11'",
+        "yv + b'a' == b'aa'",
+        "yv + yv == b'aa'",
+        "iv + 1 == 2",
+        "-iv == -1",
+        "-dv == -1.5",
+        "iv < 2",
+        "sv < '2'",
+        "bv && true",
+        "!bv == false",
+        "(bv ? 1 : 2) == 1",
+        "[1, 2][iv] == 2",
+        "lv[iv] == 5",
+        "{'1': 1}[sv] == 1",
+        "{1: 1}[iv] == 1",
+        "st[zv == '' ? sv : 'a'] == 1",
+        "sv in ['1']",
+        "iv in [1]",
+        "'1' in [sv]",
+        "sv in {'1': 1}",
+        "size(sv) == 1",
+        "sv.size() == 1",
+        "sv.startsWith('1')",
+        "sv.matches('1')",
+        "size(yv) == 1",
+        "string(iv) == '1'",
+        "int(sv) == 1",
+        "double(iv) == 1.0",
+        "uint(iv) == 1u",
+        "bytes(sv) == b'1'",
+        "bool(sv)",
+        "timestamp(tv) == timestamp(0)",
+        "duration(du) == duration('1s')",
+        "timestamp(iv) == timestamp(1)",
+        "int(uv) == 1",
+        "string(yv) == 'a'",
+        "{sv: 1}['1'] == 1",
+        "{iv: 1}[1] == 1",
+        "timestamp(0).getHours(zv) == 0",
+        "dyn(iv) == 1",
+        "type(iv) == int",
+        "lv + [1] == [0, 5, 1]",
+        "lv + lv == [0, 5, 0, 5]",
+        "iv != null",
+        "[sv, 'a'][0] == '1'",
+        "[iv, 1].sort() == [1, 1]",
+        "[iv].sort() == [1]",
+        "[1, iv].sort() == [1, 1]",
+        "[sv, 'a'].sort() == ['1', 'a']",
+        "math.greatest([iv, 1]) == 1",
+        "math.greatest(iv, 1) == 1",
+        "math.least([dv, 1.0]) == 1.0",
+        "math.least(ws) == 1 && math.greatest(ws) + 1 == 2",
+        "ws.sum() + 1 == 2 && ws.min() + 1 == 2 && ws.isSorted()",
+        "ws.indexOf(1) == 0 && ws.lastIndexOf(iv) == 0 && [1].indexOf(iv) == 0",
+        "[iv, 2].sortBy(x, x) == [1, 2]",
+        "[1, 2].sortBy(x, iv) == [1, 2]",
+        "[1, 2].sortBy(x, x + iv) == [1, 2]",
+        "[iv, 1].distinct() == [1]",
+        "[sv, 'a'].join(',') == '1,a'",
+        "['a', 'b'].join(sv) == 'a1b'",
+        "'a%s'.format([sv]) == 'a1'",
+        "sv.format(['a']) == '1'",
+        "[iv, 1].slice(iv, iv) == []",
+        "sets.contains([iv], [1])",
+        "[iv, 1].map(x, x + 1) == [2, 2]",
+        "[sv].map(x, {x: 1}) == [{'1': 1}]",
+        "[bv].all(x, x)",
+        "[bv].filter(x, x) == [true]",
+        "[1].map(x, bv, x) == [1]",
+        "ms[sv] == 1",
+        "ms.a == 1",
+        "sv in ms",
+        "wk[sv] == 1",
+        "wk.a == 1",
+        "wk['a'] == 1",
+        "{'a': iv}['a'] + 1 == 2",
+        "{'a': iv}.a + 1 == 2",
+        "{'a': 1}.merge({'a': iv}).a + 1 == 2",
+        "{'a': iv}.merge({'a': 1}).a + 1 == 2",
+        "(bv ? iv : 1) + 1 == 2",
+        "(bv ? sv : 'a') + 'b' == '1b'",
+        "optional.of(iv).orValue(1) + 1 == 2",
+        "optional.of(1).orValue(iv) + 1 == 2",
+        "[1, 2][?iv] == optional.of(2)",
+        "!{'a': 1}[?sv].hasValue()",
+        "has({'a': 1}.a)",
+        "timestamp(0) + duration(du) == timestamp(1)",
+        "[iv] + [1] == [1, 1]",
+        "[[iv], [1]] == [[1], [1]]",
+        "[iv] == [1]",
+        "[iv] in [[1]]",
+        "uv + 1u == 2u",
+        "iv == 1.0",
+        "iv < 1.5",
+        "lists.range(iv) == [0]",
+        "sv.charAt(iv) == ''",
+        "sv.substring(iv, iv) == ''",
+        "sv.replace(sv, sv, iv) == '1'",
+        "sv.split(sv) == ['', '']",
+        "math.abs(iv) == 1",
+        "math.bitAnd(iv, 1) == 1",
+        "!math.isNaN(dv)",
+        "[iv, 1].flatten() == [1, 1]",
+        "ws.first() == optional.of(1)",
+        "lv.sort() == [0, 5]",
+        "base64.encode(yv) == 'YQ=='",
+        "optional.ofNonZeroValue(iv).hasValue()",
+        "optional.of(iv).optMap(x, x + 1) == optional.of(2)",
+        "[iv, 1][0] + 1 == 2",
+        "acme.E(iv) == acme.E.ONE",
+        // A wrapper holds null too.
+        "nv == null && [nv, 1][0] == null && {'a': nv}.a == null",
+    }) |source| try expectEitherWay(&environment, &activation, source, true);
+
+    // Null is refused at run time, where the scalar is wanted.
+    for ([_]struct { anyerror, []const u8 }{
+        .{ error.TypeMismatch, "nv + 1 == 2" },
+        .{ error.InvalidIndex, "[1, 2][nv] == 1" },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case[1]});
+        var program = try cel.compile(gpa, &environment, case[1]);
+        defer program.deinit();
+        try std.testing.expectError(case[0], cel.evaluate(gpa, &program, &activation, .{}));
+    }
+    for ([_]struct { anyerror, []const u8 }{
+        .{ error.InvalidBinaryOperand, "iv in [1.0]" },
+        .{ error.InvalidBinaryOperand, "iv + dv" },
+        .{ error.InvalidCall, "[iv].contains(1)" },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case[1]});
+        try std.testing.expectError(case[0], cel.compile(gpa, &environment, case[1]));
+    }
+
+    // A value is passed on with its type, and the wrapper is the common type
+    // of the two.
+    for ([_][2][]const u8{
+        .{ "[1, iv]", "list(wrapper(int))" },
+        .{ "true ? 1 : iv", "wrapper(int)" },
+        .{ "ws.first()", "optional_type" },
+        .{ "{sv: 1}", "map(string, int)" },
+    }) |case| {
+        var program = try cel.compile(gpa, &environment, case[0]);
+        defer program.deinit();
+        const output = try program.outputType(gpa);
+        defer gpa.free(output);
+        try std.testing.expectEqualStrings(case[1], output);
+    }
+}
+
+test "an operator of a host for wrappers of text comes before the built-in one" {
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    const wrapped = try environment.types.wrapperOf(b.string_type);
+    try environment.addVarTyped("sv", wrapped);
+    _ = try environment.addBinaryOperator(.add, wrapped, wrapped, b.string_type, says("host"));
+    _ = try environment.addBinaryOperator(.add, wrapped, b.string_type, b.string_type, says("host"));
+    _ = try environment.addBinaryOperator(.add, b.string_type, b.string_type, b.string_type, says("host"));
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try activation.putString("sv", "a");
+    for ([_][]const u8{ "sv + sv == 'host'", "sv + 'a' == 'host'", "'a' + 'a' == 'aa'" }) |source| {
+        try expectBool(&environment, &activation, source, true);
+    }
 }
 
 test "the types that the static rules of cel-go accept compile" {

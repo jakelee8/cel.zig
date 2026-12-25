@@ -133,6 +133,8 @@ The values of the arguments pick the function that a call runs, as in cel-go. A 
 
 - The type of a call is the one that its candidates agree on, else `dyn`.
 - A parameter of a well-known type takes what cel-go declares it as: `Struct` a map, `ListValue` a list, `Value` and `Any` every value, a wrapper its value or `null`. Without strong enums an enum parameter also takes an int.
+- A call finds each overload whose parameters accept the types of the [values](#protobuf), and the first declared one that accepts the values runs, so a host declares the specific overload first: with `f(Any)` before `f(int)`, `f(1)` runs `f(Any)`. A wrapper argument fits a parameter of its scalar too: with `f(int)` before `f(wrapper(int))`, a wrapper runs the one for a value and the other for `null`. A matcher of a dynamic function gets the scalar of a wrapper argument.
+- An operator of a host is declared on the types of the values, so a parameter that holds a well-known message other than `Timestamp` and `Duration` is `error.InvalidOperator`. `==` and `!=` of a host run before the built-in rule, and every other operator only where the built-in rule does not accept the operands, except a `+` of strings or bytes with a wrapper, where the host's runs first.
 - An unchecked compile does the same with the types that the tree shows.
 - `or` and `orValue` of an optional evaluate their argument only when the optional is empty.
 - `cel.bind` and the slots of `cel.block` are evaluated where they are defined, but an unknown or an error counts only where the binding is read.
@@ -178,7 +180,7 @@ A checked compile runs the validators of the parent environments and then its ow
 
 | Validator | Reports |
 |-----------|---------|
-| `homogeneousLiterals` | a list, or map keys or values, of more than one static type, also `dyn` beside `int`; not in the arguments of `format` |
+| `homogeneousLiterals` | a list, or map keys or values, of more than one static type, also `dyn` beside `int`, a wrapper counting as its scalar; not in the arguments of `format` |
 | `nodeLimit(n)`, `nodeLimitValidator` | more than `n` or 10,000 nodes |
 | `comprehensionDepth(n)`, `comprehensionDepthValidator` | macros nested more than `n` or 4 deep |
 | `regexValidator`, `timeLiteralValidator` | a pattern, duration or timestamp literal that does not parse |
@@ -552,7 +554,7 @@ These are the differences that are left. cel.zig follows cel-spec where the two 
 
 ### Compile
 
-`2 == li`, `true != [0.1][0]` and `(b ? 1 : 'a')` are accepted. `{1.5: 2}`, which cel-spec forbids, `--s1` for a string, `null['a']`, and `optional.of(2)` below a macro variable `optional` are rejected. `optional.of(1).orValue(dyn('s'))` has the type `int`, and `dyn` in cel-go. `--(-9223372036854775808)` is an overflow, where cel-go drops the two signs.
+`2 == li`, `true != [0.1][0]` and `(b ? 1 : 'a')` are accepted. `{1.5: 2}`, which cel-spec forbids, `--s1` for a string, `null['a']`, and `optional.of(2)` below a macro variable `optional` are rejected. `optional.of(1).orValue(dyn('s'))` has the type `int`, and `dyn` in cel-go. With `iv` a wrapper of an int, `[1, iv]` and `b ? 1 : iv` have the type of the wrapper, where cel-go has `int`. `--(-9223372036854775808)` is an overflow, where cel-go drops the two signs.
 
 ```zig
 var env = try cel.Env.init(allocator, &.{
@@ -576,6 +578,7 @@ try std.testing.expectError(error.InvalidCall, env.compile("[1].map(optional, op
 - An overload is searched under every prefix of the container, not only under the nearest one that has the name.
 - Two dynamic functions of a host cannot be told apart by values, and the first runs.
 - An operator that a host declares is found by the exact static types.
+- Two overloads whose parameters have one type of values, such as `Int32Value` and `Int64Value`, or `Struct` and `map(string, dyn)`, are accepted, and the first runs. cel-go refuses such a pair at the declaration.
 - An argument whose type nothing has fixed, such as `o.value()` of a `dyn` that holds an optional, leaves every overload of the function a candidate. cel-go keeps the first declared one that accepts the argument: with a host's `f(int)` before `f(string)`, a string finds none.
 - Without strong enums, an enum parameter accepts every `int`.
 
@@ -733,7 +736,7 @@ program.deinit();
 
 ### Limits that differ
 
-[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). Some values drop the [unknown fields](#protobuf) of the wire, where cel-spec compares them. The checker refuses a map, list or scalar in a field of the message type `Struct`, `ListValue` or a wrapper, see [Protobuf](#protobuf). To it a variable of the type `Any` or `Value` is a message, so `x + 1` does not compile, and a parameter of one of them takes only an argument that is `dyn`, a message of that type or `null`.
+[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). Some values drop the [unknown fields](#protobuf) of the wire, where cel-spec compares them.
 
 ## Changes that a caller has to expect
 
@@ -748,7 +751,10 @@ Code that used an earlier version of the library has to expect these:
 - `optional.ofNonZeroValue` keeps `timestamp(0)` and `optional.of(false)`.
 - `==`, `!=`, `in`, `distinct`, the set functions and `optional.ofNonZeroValue` see the [unknown fields](#protobuf) of a message from the wire. A host that declares only a part of its schema meets this. `DynamicMessage.fields` of such a message has an entry with the empty name.
 - A declaration of a field with an empty name is the error `EmptyFieldName`.
-- A field declared with the type `google.protobuf.Any` or `google.protobuf.Value`, also in a list or a map, has the type `dyn`, which changes `FieldDecl.ty` and `Program.result_type`.
+- A field, variable, constant, parameter or result that is declared with a well-known message has in a compile the type of its [values](#protobuf), which changes `Program.result_type`, `Program.resultDenotes()`, the types of nodes and what a matcher of a dynamic function gets.
+- A static call finds an overload with a parameter `Any`, `Value`, `Struct`, `ListValue` or a wrapper, and the first declared one that accepts the arguments runs: with `f(Any)` before `f(int)`, `f(1)` runs `f(Any)`, and with `f(Any)` before `f(t.M)`, so does `f(t.M{})`. A wrapper argument also finds an overload of its scalar.
+- An operator of a host on a well-known message other than `Timestamp` and `Duration` is `InvalidOperator`.
+- `null` for a field or a parameter of `Struct` or `ListValue` is a compile error, and so is a select on a value of a wrapper message or on a `ListValue`. `proto.hasExt` and `proto.getExt` refuse a `Struct`, a `ListValue` or a wrapper.
 - The parser groups an `&&` or `||` chain so that its tree is as low as the operands allow. Unparsed text writes the chain without parentheses, and a number before a call, select or index in them: `(5).f()`. The parentheses of a number count no nesting.
 - A minus and a number are one literal, as in cel-go: `-5.f()` is `(-5).f()`, where it was `-(5.f())`, and `-5` is one `literal_int` node.
 - `proto.hasExt` is false for a declared field without presence that holds its default, and `proto.getExt` of a declared field that is not set gives its default.
@@ -805,7 +811,7 @@ Two results differ from Go. `getEscapedPath` keeps each `%XX` of the text, so th
 Descriptor-driven protobuf support:
 
 - Message types and field selection with proto2/proto3 presence semantics
-- Well-known types: `Any`, `Struct`, `Value`, `ListValue`, `Timestamp`, `Duration`. A field of the message type `Any` or `Value` takes every value. The checker refuses a map in a field that is declared with the message type `Struct`, a list for `ListValue` and a scalar for a wrapper, so declare such a field with `addProtobufField`, the encoding of the message and the type `mapOf(string, dyn)`, `listOf(dyn)` or `wrapperOf(...)`
+- Well-known types: `Any`, `Struct`, `Value`, `ListValue`, `Timestamp`, `Duration`. A declaration of a field, variable, constant, parameter or result keeps the message that the host names, which says how a field is encoded, and a compile has the type of its values: `dyn` for `Any` and `Value`, `null_type` for `NullValue`, `map(string, dyn)` for `Struct`, `list(dyn)` for `ListValue` and `wrapper` of the scalar for a wrapper, also inside a list, map or optional. `Timestamp` and `Duration` stay. A wrapper is read as its scalar wherever one is wanted. Where a list, map or conditional holds both a wrapper and its scalar, the type that they share is the wrapper, which holds `null` too
 - Wrapper types: `BoolValue`, `Int32Value`, `Int64Value`, `UInt32Value`, `UInt64Value`, `FloatValue`, `DoubleValue`, `StringValue`, `BytesValue`
 - Proto2 extensions via `proto.hasExt` and `proto.getExt`
 

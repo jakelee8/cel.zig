@@ -95,17 +95,9 @@ pub fn optionalInnerType(self: anytype, ty: types.TypeRef) ?types.TypeRef {
 }
 
 pub fn isBoolish(self: anytype, ref: types.TypeRef) bool {
-    return switch (self.env.types.spec(ref)) {
+    return switch (self.env.types.spec(self.env.types.readType(ref))) {
         .bool, .dyn, .type_param => true,
-        .wrapper => |inner| isBoolish(self, inner),
         else => false,
-    };
-}
-
-pub fn unwrapWrapperType(self: anytype, ref: types.TypeRef) ?types.TypeRef {
-    return switch (self.env.types.spec(ref)) {
-        .wrapper => |inner| inner,
-        else => null,
     };
 }
 
@@ -325,6 +317,10 @@ fn isAssignableSubstituted(comptime ErrorType: type, self: anytype, resolved_exp
     if (expected_spec == .dyn or actual_spec == .dyn) return true;
     if (actual_spec == .null_type) return isNullableType(self, resolved_expected);
     if (expected_spec == .null_type) return isNullableType(self, resolved_actual);
+    // A wrapper and its scalar fit in both directions, as in cel-go.
+    if (expected_spec == .wrapper or actual_spec == .wrapper) {
+        return isAssignablePart(ErrorType, self, self.env.types.readType(resolved_expected), self.env.types.readType(resolved_actual), mark);
+    }
 
     return switch (expected_spec) {
         .list => |expected_elem| switch (actual_spec) {
@@ -346,10 +342,6 @@ fn isAssignableSubstituted(comptime ErrorType: type, self: anytype, resolved_exp
                 break :blk true;
             },
             else => false,
-        },
-        .wrapper => |expected_inner| switch (actual_spec) {
-            .wrapper => |actual_inner| try isAssignablePart(ErrorType, self, expected_inner, actual_inner, mark),
-            else => try isAssignablePart(ErrorType, self, expected_inner, resolved_actual, mark),
         },
         else => false,
     };
@@ -441,9 +433,6 @@ test "the predicates of single types" {
         try std.testing.expect(!isNullableType(&ctx, ty));
     }
 
-    try std.testing.expectEqual(b.int_type, unwrapWrapperType(&ctx, wrapped_int).?);
-    try std.testing.expectEqual(null, unwrapWrapperType(&ctx, b.int_type));
-    try std.testing.expectEqual(null, unwrapWrapperType(&ctx, b.string_type));
     try std.testing.expectEqual(b.string_type, optionalInnerType(&ctx, try te.types.optionalOf(b.string_type)).?);
     try std.testing.expectEqual(null, optionalInnerType(&ctx, b.int_type));
     try std.testing.expectEqual(null, optionalInnerType(&ctx, b.string_type));
@@ -490,6 +479,8 @@ test "isAssignableType" {
         .{ .expected = map_si, .actual = map_si }, // structural map
         .{ .expected = b.dyn_type, .actual = b.null_type }, // null to nullable
         .{ .expected = wrapped, .actual = b.int_type }, // wrapper unwraps
+        .{ .expected = b.int_type, .actual = wrapped }, // and in the other direction
+        .{ .expected = list_int, .actual = try te.types.listOf(wrapped) }, // at each depth
     };
     for (true_cases) |case| {
         ctx.type_mappings.rollback(0);

@@ -425,6 +425,15 @@ pub const TypeProvider = struct {
         };
     }
 
+    /// What a rule that asks what `ref` is reads: a wrapper is its scalar, and
+    /// each other type is itself. The rule passes on `ref` as it was.
+    pub fn readType(self: *const TypeProvider, ref: TypeRef) TypeRef {
+        return switch (self.spec(ref)) {
+            .wrapper => |inner| inner,
+            else => ref,
+        };
+    }
+
     pub fn dynType(self: *const TypeProvider) TypeRef {
         return self.builtins.dyn_type;
     }

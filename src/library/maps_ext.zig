@@ -24,8 +24,16 @@ fn matchMapMerge(environment: *const cel_env.Env, params: []const types.TypeRef)
     const spec_a = environment.types.spec(params[0]);
     const spec_b = environment.types.spec(params[1]);
     if (spec_a == .dyn or spec_b == .dyn) return environment.types.builtins.dyn_type;
-    if (params[0] != params[1]) return null;
-    return params[0];
+    const key = commonType(environment, spec_a.map.key, spec_b.map.key) orelse return null;
+    const item = commonType(environment, spec_a.map.value, spec_b.map.value) orelse return null;
+    return environment.types.mapOf(key, item) catch null;
+}
+
+/// The type of both `a` and `b` when they are one once a wrapper is read as its
+/// scalar: the wrapper of the two, which holds null too.
+fn commonType(environment: *const cel_env.Env, a: types.TypeRef, b: types.TypeRef) ?types.TypeRef {
+    if (environment.types.readType(a) != environment.types.readType(b)) return null;
+    return if (environment.types.spec(a) == .wrapper) a else b;
 }
 
 fn isMapLike(environment: *const cel_env.Env, actual: types.TypeRef) bool {

@@ -162,7 +162,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
         try self.bindName(iter_name, element_ty);
         defer _ = self.scope.popName();
 
-        const key_ty = try self.type_mappings.resolve(self.allocator, try self.check(self.ast.expr_ranges.items[call.args.start + 1]));
+        const key_ty = self.env.types.readType(try self.type_mappings.resolve(self.allocator, try self.check(self.ast.expr_ranges.items[call.args.start + 1])));
         switch (self.env.types.spec(key_ty)) {
             .dyn, .type_param => {},
             else => if (!self.env.types.isSimpleComparable(key_ty)) return ErrorType.InvalidMacro,

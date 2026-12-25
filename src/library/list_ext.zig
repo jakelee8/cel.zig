@@ -91,7 +91,8 @@ fn matchSort(environment: *const cel_env.Env, params: []const types.TypeRef) ?ty
 
 /// A type parameter is the element type of `[]`.
 fn elementsHaveOrder(environment: *const cel_env.Env, elem_ty: types.TypeRef) bool {
-    return environment.types.isSimpleComparable(elem_ty) or switch (environment.types.spec(elem_ty)) {
+    const read = environment.types.readType(elem_ty);
+    return environment.types.isSimpleComparable(read) or switch (environment.types.spec(read)) {
         .dyn, .type_param => true,
         else => false,
     };
@@ -147,7 +148,7 @@ fn matchListSumUnary(environment: *const cel_env.Env, params: []const types.Type
     if (params.len != 1) return null;
     const t = environment.types.builtins;
     return switch (environment.types.spec(params[0])) {
-        .list => |elem_ty| switch (environment.types.spec(elem_ty)) {
+        .list => |elem_ty| switch (environment.types.spec(environment.types.readType(elem_ty))) {
             .int, .uint, .double, .dyn, .type_param => elementResult(environment, elem_ty),
             else => if (environment.types.isDurationType(elem_ty)) elem_ty else null,
         },
@@ -160,7 +161,7 @@ fn matchListIndexOf(environment: *const cel_env.Env, params: []const types.TypeR
     if (params.len != 2) return null;
     const t = environment.types.builtins;
     return switch (environment.types.spec(params[0])) {
-        .list => |elem_ty| if (elem_ty == params[1] or environment.types.spec(elem_ty) == .dyn or
+        .list => |elem_ty| if (environment.types.readType(elem_ty) == params[1] or environment.types.spec(elem_ty) == .dyn or
             environment.types.spec(elem_ty) == .type_param or environment.types.spec(params[1]) == .dyn)
             t.int_type
         else

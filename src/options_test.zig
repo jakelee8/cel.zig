@@ -271,6 +271,7 @@ test "homogeneous literals, the cases of cel-go" {
         cel.validators(&.{validate.homogeneousLiterals}),
     });
     defer environment.deinit();
+    try environment.addVarTyped("iv", try environment.types.messageOf("google.protobuf.Int64Value"));
 
     const passes = [_][]const u8{
         "name in ['hello', 'world']",
@@ -289,6 +290,11 @@ test "homogeneous literals, the cases of cel-go" {
         "'%s %s'.format([1, 'a'])",
         "'%s'.format([[{1: 2, 'a': 'b'}]])",
         "cel.block([1, 'a'], cel.index(0))",
+        // A wrapper is read as its scalar, at each depth.
+        "[iv, 1]",
+        "[1, iv]",
+        "[[iv], [1]]",
+        "{'a': iv, 'b': 1}",
     };
     for (passes) |source| {
         var program = cel.compile(gpa, &environment, source) catch |err| {

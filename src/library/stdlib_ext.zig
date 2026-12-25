@@ -105,7 +105,7 @@ fn matchMathGreatestLeast(environment: *const cel_env.Env, params: []const types
     if (params.len == 1) {
         switch (environment.types.spec(params[0])) {
             .list => |elem_ty| {
-                if (environment.types.isNumeric(elem_ty)) return elem_ty;
+                if (environment.types.isNumeric(environment.types.readType(elem_ty))) return elem_ty;
                 if (environment.types.spec(elem_ty) == .dyn) return environment.types.builtins.dyn_type;
                 return null;
             },
