@@ -73,10 +73,10 @@ pub const Writer = struct {
         switch (node.data) {
             .literal_int => |v| try appendFormat(&self.buffer, self.allocator, "{d}", .{v}),
             .literal_uint => |v| try appendFormat(&self.buffer, self.allocator, "{d}u", .{v}),
-            .literal_double => |v| try self.appendDouble(v),
+            .literal_double => |v| try self.appendDouble(v.value()),
             .literal_bool => |v| try self.buffer.appendSlice(self.allocator, if (v) "true" else "false"),
             .literal_null => try self.buffer.appendSlice(self.allocator, "null"),
-            .literal_string => |id| try self.appendQuoted(self.tree.strings.get(id), false),
+            .literal_string => |id| try self.appendQuoted(self.tree.strings.getText(id), false),
             .literal_bytes => |id| try self.appendQuoted(self.tree.strings.get(id), true),
             .ident => |name_ref| try self.writeNameRef(name_ref),
             .unary => |unary| {
@@ -442,6 +442,7 @@ test "unparse writes a text that parses to the tree it came from" {
         .{ "labels.`x || true`", "labels.`x || true`" },
         .{ "a.`in` + a.`true` + a.`if` + a.`b-c` + a.`_d1`", "a.`in` + a.`true` + a.`if` + a.`b-c` + a._d1" },
         .{ "a.`x y`(1)", "a.`x y`(1)" },
+        .{ "`if` + .`if` + `for`(1) + .`for`(1) + `as`.b", "`if` + .`if` + `for`(1) + .`for`(1) + `as`.b" },
         .{ "M{`a b`: 1}", "M{`a b`: 1}" },
         .{ "[1e999, -1e999]", "[1e999, -1e999]" },
     }) |case| {

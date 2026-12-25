@@ -602,7 +602,7 @@ const Parser = struct {
                 // More than the largest int: only the smallest one is that far
                 // below zero.
                 .uint_value => |v| .{ .literal_int = std.math.negateCast(v) catch return Error.IntegerOverflow },
-                .float_value => |v| .{ .literal_double = -v },
+                .float_value => |v| .{ .literal_double = ast.Double.of(-v).? },
                 else => unreachable,
             },
         });
@@ -690,21 +690,21 @@ const Parser = struct {
                 _ = self.advance();
                 return self.addNode(.{
                     .where = tok.where,
-                    .data = .{ .literal_double = tok.data.float_value },
+                    .data = .{ .literal_double = ast.Double.of(tok.data.float_value).? },
                 });
             },
             .string_lit => {
                 _ = self.advance();
                 return self.addNode(.{
                     .where = tok.where,
-                    .data = .{ .literal_string = tok.data.string_id },
+                    .data = .{ .literal_string = tok.data.text },
                 });
             },
             .bytes_lit => {
                 _ = self.advance();
                 return self.addNode(.{
                     .where = tok.where,
-                    .data = .{ .literal_bytes = tok.data.string_id },
+                    .data = .{ .literal_bytes = tok.data.bytes },
                 });
             },
             .bool_true => {
@@ -956,9 +956,9 @@ const Parser = struct {
             .arg, .target => unreachable,
             .int => |v| .{ .literal_int = v },
             .uint => |v| .{ .literal_uint = v },
-            .double => |v| if (std.math.isFinite(v)) .{ .literal_double = v } else return Error.InvalidMacro,
-            .string => |text| .{ .literal_string = if (std.unicode.utf8ValidateSlice(text)) try self.intern(text) else return Error.InvalidMacro },
-            .bytes => |text| .{ .literal_bytes = try self.intern(text) },
+            .double => |v| if (std.math.isFinite(v)) .{ .literal_double = ast.Double.of(v).? } else return Error.InvalidMacro,
+            .string => |text| .{ .literal_string = try self.ast.strings.internText(self.allocator, text) orelse return Error.InvalidMacro },
+            .bytes => |text| .{ .literal_bytes = try self.ast.strings.intern(self.allocator, text) },
             .boolean => |v| .{ .literal_bool = v },
             .null_value => .literal_null,
             .ident => |name| .{ .ident = try self.templateName(name) },
@@ -1096,10 +1096,6 @@ const Parser = struct {
         return self.addNode(node);
     }
 
-    fn intern(self: *Parser, text: []const u8) Error!strings.StringTable.Id {
-        return self.ast.strings.intern(self.allocator, text);
-    }
-
     fn templateName(self: *Parser, name: []const u8) Error!ast.NameRef {
         const absolute = std.mem.startsWith(u8, name, ".");
         return self.ast.appendName(absolute, &.{try self.templateNameId(name[@intFromBool(absolute)..])});
@@ -1155,13 +1151,15 @@ const Parser = struct {
         return i < self.tokens.items.len and self.tokens.items[i].tag == .l_brace;
     }
 
+    /// A name in backticks can be a reserved word everywhere.
     fn expectIdentifier(self: *Parser, allow_reserved: bool) Error!strings.StringTable.NameId {
         const tok = self.current();
         if (tok.tag != .identifier) {
             return if (tok.tag == .eof) Error.UnexpectedEof else Error.ExpectedIdentifier;
         }
         const id = tok.data.name;
-        if (!allow_reserved and token.isReservedWord(self.ast.strings.getName(id))) {
+        const quoted = self.source[tok.where.start] == '`';
+        if (!allow_reserved and !quoted and token.isReservedWord(self.ast.strings.getName(id))) {
             return Error.ReservedIdentifier;
         }
         _ = self.advance();

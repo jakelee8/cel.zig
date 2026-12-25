@@ -417,7 +417,7 @@ fn walkTimeLiterals(
     const resolution = program.call_resolution.items[@backingInt(index)];
     if (node.data != .call or node.data.call.args.len < 1 or resolution != .dynamic) return;
     const literal = switch (program.ast.node(program.ast.expr_ranges.items[node.data.call.args.start]).data) {
-        .literal_string => |id| program.ast.strings.get(id),
+        .literal_string => |id| program.ast.strings.getText(id),
         else => return,
     };
     const implementation = program.env.dynamicFunctionAt(resolution.dynamic.ref).implementation;

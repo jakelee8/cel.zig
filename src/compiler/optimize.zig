@@ -59,12 +59,15 @@ fn valueToData(
     return switch (val) {
         .int => |v| .{ .literal_int = v },
         .uint => |v| .{ .literal_uint = v },
-        // An infinite or NaN double and a string that is not UTF-8 have no
-        // literal form, so the unparsed program could not hold them.
-        .double => |v| if (std.math.isFinite(v)) .{ .literal_double = v } else null,
+        // CEL has no literal for an infinite or NaN double or for a string
+        // that is not UTF-8.
+        .double => |v| if (std.math.isFinite(v)) .{ .literal_double = ast.Double.of(v).? } else null,
         .bool => |v| .{ .literal_bool = v },
         .null => .literal_null,
-        .string => |s| if (s.len <= max_folded_len and std.unicode.utf8ValidateSlice(s)) .{ .literal_string = try tree.strings.intern(tree.allocator, s) } else null,
+        .string => |s| if (s.len <= max_folded_len)
+            .{ .literal_string = try tree.strings.internText(tree.allocator, s) orelse return null }
+        else
+            null,
         .bytes => |b| if (b.len <= max_folded_len) .{ .literal_bytes = try tree.strings.intern(tree.allocator, b) } else null,
         else => null,
     };
@@ -468,10 +471,10 @@ fn literalNodeToValue(program: *const Program, index: ast.Index) ?value_mod.Valu
     return switch (program.ast.node(index).data) {
         .literal_int => |v| .{ .int = v },
         .literal_uint => |v| .{ .uint = v },
-        .literal_double => |v| .{ .double = v },
+        .literal_double => |v| .{ .double = v.value() },
         .literal_bool => |v| .{ .bool = v },
         .literal_null => .null,
-        .literal_string => |id| .{ .string = @constCast(program.ast.strings.get(id)) },
+        .literal_string => |id| .{ .string = @constCast(program.ast.strings.getText(id)) },
         .literal_bytes => |id| .{ .bytes = @constCast(program.ast.strings.get(id)) },
         else => null,
     };

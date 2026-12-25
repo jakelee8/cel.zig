@@ -359,10 +359,10 @@ const Evaluator = struct {
         out = try switch (node.data) {
             .literal_int => |v| value.Value{ .int = v },
             .literal_uint => |v| value.Value{ .uint = v },
-            .literal_double => |v| value.Value{ .double = v },
+            .literal_double => |v| value.Value{ .double = v.value() },
             .literal_bool => |v| value.Value{ .bool = v },
             .literal_null => value.Value{ .null = {} },
-            .literal_string => |id| try value.string(self.allocator, self.program.ast.strings.get(id)),
+            .literal_string => |id| try value.string(self.allocator, self.program.ast.strings.getText(id)),
             .literal_bytes => |id| try value.bytesValue(self.allocator, self.program.ast.strings.get(id)),
             .ident => |name_ref| self.evalIdent(index, name_ref),
             .unary => |u| self.evalUnary(index, u),

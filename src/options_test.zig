@@ -201,7 +201,7 @@ test "validators of the parent run first, and a warning keeps the program" {
 /// own.
 fn quotes(allocator: std.mem.Allocator, program: *const cel.Program, result: *cel.ValidationResult) anyerror!void {
     const root = program.ast.node(program.ast.root.?);
-    try result.issues.append(allocator, .{ .message = program.ast.strings.get(root.data.literal_string), .offset = 0, .severity = .err });
+    try result.issues.append(allocator, .{ .message = program.ast.strings.getText(root.data.literal_string), .offset = 0, .severity = .err });
 }
 
 test "an issue keeps its message when the program is rejected" {
@@ -888,6 +888,34 @@ test "a template name that holds a backtick has no text" {
     }
 }
 
+test "a template can name a declaration with a reserved word" {
+    const names: Template = .{ .binary = .{
+        .op = .add,
+        .left = &.{ .ident = "if" },
+        .right = &.{ .call = .{ .name = ".for", .args = &.{&arg0} } },
+    } };
+    var environment = try cel.Env.init(gpa, &.{
+        cel.variable("if", cel.IntType),
+        cel.macro(.{ .name = "m", .args = 1, .expand = gives(&names) }),
+    });
+    defer environment.deinit();
+    const int = environment.types.builtins.int_type;
+    _ = try environment.addFunction("for", false, &.{int}, int, firstArgument);
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try activation.put("if", .{ .int = 2 });
+
+    var program = try cel.compile(gpa, &environment, "m(3)");
+    defer program.deinit();
+    try expectUnparsed("`if` + .`for`(3)", &program);
+    try expectInt(5, &environment, "`if` + .`for`(3)", &activation);
+    try expectCompileError(error.ReservedIdentifier, &environment, "if + 1");
+}
+
+fn firstArgument(allocator: std.mem.Allocator, args: []const cel.Value) cel.env.EvalError!cel.Value {
+    return args[0].clone(allocator);
+}
+
 /// Compiles `source` with each index of a literal string made a select, where
 /// the string can be a name.
 fn compileWithSelects(environment: *cel.Env, source: []const u8) !cel.Program {
@@ -897,7 +925,7 @@ fn compileWithSelects(environment: *cel.Env, source: []const u8) !cel.Program {
         const access = node.data.index;
         const key = tree.node(access.index).data;
         if (key != .literal_string) continue;
-        const name = tree.strings.internName(gpa, tree.strings.get(key.literal_string)) catch |err| {
+        const name = tree.strings.internName(gpa, tree.strings.getText(key.literal_string)) catch |err| {
             tree.deinit();
             return err;
         } orelse continue;

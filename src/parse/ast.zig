@@ -98,12 +98,26 @@ pub const MessageInit = struct {
     fields: Range,
 };
 
+/// Each double but NaN, which no literal spells. An infinity is `1e999`.
+pub const Double = enum(u64) {
+    _,
+
+    /// Null for NaN.
+    pub fn of(number: f64) ?Double {
+        return if (std.math.isNan(number)) null else @fromBackingInt(@as(u64, @bitCast(number)));
+    }
+
+    pub fn value(self: Double) f64 {
+        return @bitCast(@backingInt(self));
+    }
+};
+
 pub const Data = union(enum) {
     ident: NameRef,
     literal_int: i64,
     literal_uint: u64,
-    literal_double: f64,
-    literal_string: strings.StringTable.Id,
+    literal_double: Double,
+    literal_string: strings.StringTable.TextId,
     literal_bytes: strings.StringTable.Id,
     literal_bool: bool,
     literal_null: void,

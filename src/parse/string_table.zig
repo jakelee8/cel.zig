@@ -2,7 +2,12 @@ const std = @import("std");
 const prefix_index = @import("../util/prefix_index.zig");
 
 pub const StringTable = struct {
+    /// The id of any bytes.
     pub const Id = enum(u32) { _ };
+
+    /// The id of a text that is UTF-8, which is what a string literal can
+    /// hold. Only `internText` gives one.
+    pub const TextId = enum(u32) { _ };
 
     /// The id of a text that holds no backtick, so that backticks can quote it
     /// as a name. Only `internName` gives one.
@@ -43,6 +48,12 @@ pub const StringTable = struct {
         return @fromBackingInt(@intCast(next_index));
     }
 
+    /// Null for bytes that are not UTF-8.
+    pub fn internText(self: *StringTable, allocator: std.mem.Allocator, text: []const u8) !?TextId {
+        if (!std.unicode.utf8ValidateSlice(text)) return null;
+        return @fromBackingInt(@backingInt(try self.intern(allocator, text)));
+    }
+
     /// Null for a text that holds a backtick: CEL quotes a name in backticks,
     /// and nothing escapes one inside them.
     pub fn internName(self: *StringTable, allocator: std.mem.Allocator, text: []const u8) !?NameId {
@@ -59,6 +70,10 @@ pub const StringTable = struct {
     };
 
     pub fn get(self: *const StringTable, id: Id) []const u8 {
+        return self.items.items[@backingInt(id)];
+    }
+
+    pub fn getText(self: *const StringTable, id: TextId) []const u8 {
         return self.items.items[@backingInt(id)];
     }
 
@@ -80,6 +95,19 @@ test "a text that holds a backtick is no name" {
     for ([_][]const u8{ "", "a", "first name", "in" }) |text| {
         const name = (try table.internName(allocator, text)).?;
         try std.testing.expectEqualStrings(text, table.getName(name));
+    }
+}
+
+test "bytes that are not UTF-8 are no text" {
+    const allocator = std.testing.allocator;
+    var table = StringTable{};
+    defer table.deinit(allocator);
+
+    _ = try table.intern(allocator, "a\xff");
+    try std.testing.expectEqual(null, try table.internText(allocator, "a\xff"));
+    for ([_][]const u8{ "", "a`b", "é✓" }) |text| {
+        const id = (try table.internText(allocator, text)).?;
+        try std.testing.expectEqualStrings(text, table.getText(id));
     }
 }
 

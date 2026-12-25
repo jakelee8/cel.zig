@@ -327,15 +327,13 @@ const Lexer = struct {
             self.offset += 1;
         }
 
-        if (!is_bytes and !std.unicode.utf8ValidateSlice(buffer.items)) {
-            return Error.InvalidUtf8InString;
-        }
-
-        const id = try self.strings.intern(self.allocator, buffer.items);
         return .{
             .tag = if (is_bytes) .bytes_lit else .string_lit,
             .where = span.Span.init(start, self.offset),
-            .data = .{ .string_id = id },
+            .data = if (is_bytes)
+                .{ .bytes = try self.strings.intern(self.allocator, buffer.items) }
+            else
+                .{ .text = try self.strings.internText(self.allocator, buffer.items) orelse return Error.InvalidUtf8InString },
         };
     }
 
@@ -675,7 +673,8 @@ test "lex string, bytes and quoted identifier literals" {
         defer toks.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.expected_tag, toks.items[0].tag);
         const text = switch (toks.items[0].data) {
-            .string_id => |id| table.get(id),
+            .text => |id| table.getText(id),
+            .bytes => |id| table.get(id),
             .name => |name| table.getName(name),
             else => unreachable,
         };

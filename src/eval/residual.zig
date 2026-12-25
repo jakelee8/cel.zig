@@ -282,9 +282,10 @@ fn appendOperand(
     parent_prec: u8,
     pos: unparse_mod.Position,
 ) std.mem.Allocator.Error!bool {
+    // The parentheses depend on the kind alone, and a double takes those of
+    // an int.
     const data: ast.Data = switch (known) {
-        .int => |v| .{ .literal_int = v },
-        .double => |v| .{ .literal_double = v },
+        .int, .double => .{ .literal_int = 0 },
         else => .literal_null,
     };
     if (!unparse_mod.needsParens(data, parent_prec, pos)) return appendValue(ctx, writer, known);
