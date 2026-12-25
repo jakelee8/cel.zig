@@ -1439,6 +1439,11 @@ test "a message is written only when its literal builds the same message" {
     fields[0].implicit = true;
     message.fields = .fromOwnedSlice(&fields);
     try expectWritten(&environment, &.{.{ "m", .{ .message = message } }}, "[m, q]", "[.t.M{n: 0}, q]");
+    // No literal holds unknown fields.
+    var unknown_name = "".*;
+    var bytes = "\x78\x01".*;
+    fields[0] = .{ .name = &unknown_name, .value = .{ .bytes = &bytes } };
+    try expectWritten(&environment, &.{.{ "m", .{ .message = message } }}, "[m, q]", "[m, q]");
 }
 
 test "a written enum is written from the root" {

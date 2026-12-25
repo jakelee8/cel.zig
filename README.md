@@ -462,7 +462,7 @@ A `wasm32-freestanding` build has no clock and no deadline. The budget, the cost
 | What | Limit | Above it |
 |------|-------|----------|
 | Nesting of an expression | 250 levels ([`nesting_depth`](#parse-limits)) | `ExpressionNestingExceeded` |
-| Height of an expression tree | 6 MiB of Debug stack ([`stack_bytes`](#parse-limits)): about 680 terms of an arithmetic or comparison chain, or 250 chained macros. `&&` and `||` chains have no such limit. A value of up to 256 levels recurses below the deepest node, so a thread of a Debug build needs `stack_bytes` plus 2 MiB, which is 8 MiB with the default. In ReleaseSafe 6 MiB are enough with the default. A host with smaller threads lowers `stack_bytes` | `ExpressionNestingExceeded` |
+| Height of an expression tree | 6 MiB of Debug stack ([`stack_bytes`](#parse-limits)): about 680 terms of an arithmetic or comparison chain, or 250 chained macros. `&&` and `||` chains have no such limit. A value of up to 256 levels recurses below the deepest node, so a thread of a Debug build needs `stack_bytes` plus 1 MiB, which is 7 MiB with the default. In ReleaseSafe 6 MiB are enough with the default. A host with smaller threads lowers `stack_bytes` | `ExpressionNestingExceeded` |
 | Source bytes and nodes of an expression | none ([parse limits](#parse-limits)) | `ExpressionTooLarge` |
 | Nodes that host macros make | 100,000 | `ExpressionTooLarge` |
 | A type that the checker derives | 256 levels or 1024 types | it is `dyn` |
@@ -733,7 +733,7 @@ program.deinit();
 
 ### Limits that differ
 
-[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). A message drops the unknown fields of the wire, so `==` does not see them, where cel-spec compares them. `proto.getExt`, `proto.hasExt` and `google.protobuf.Any` fields have the limits that [Protobuf](#protobuf) names.
+[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). Some values drop the [unknown fields](#protobuf) of the wire, where cel-spec compares them. `google.protobuf.Any` fields have the limits that [Protobuf](#protobuf) names.
 
 ## Changes that a caller has to expect
 
@@ -746,6 +746,9 @@ Code that used an earlier version of the library has to expect these:
 - An error or unknown of a binding that nothing reads does not count. `orValue` and `or` do not fail for an argument that they do not need.
 - `has(x.a)` on a value without fields is `NoSuchField`, and `has` of a proto3 `double` field that holds -0.0 is `true`.
 - `optional.ofNonZeroValue` keeps `timestamp(0)` and `optional.of(false)`.
+- `==`, `!=`, `in`, `distinct`, the set functions and `optional.ofNonZeroValue` see the [unknown fields](#protobuf) of a message from the wire. A host that declares only a part of its schema meets this. `DynamicMessage.fields` of such a message has an entry with the empty name.
+- A declaration of a field with an empty name is the error `EmptyFieldName`.
+- `proto.hasExt` is false for a declared field without presence that holds its default, and `proto.getExt` of a declared field that is not set gives its default.
 - Messages are equal by proto3: a field without presence that holds its default equals an absent one, so `t.User{nums: []} == t.User{}`.
 - `string(1e6)` is `'1e+06'`, and the infinities are `'+Inf'` and `'-Inf'`.
 - The time zone `Z` and a precision above 100 are errors.
@@ -805,11 +808,13 @@ Descriptor-driven protobuf support:
 
 A message on the wire, from an `Any`, is read as protobuf reads it. The last value of a scalar field wins, a message field that occurs again is merged, and a map entry replaces the one of its key. A field with another wire type than its declaration is an unknown field. Repeated numbers are read packed or not. An enum keeps 32 bits, and a string must be UTF-8. An `Any` of a type that the `Env` does not have stays as its `type_url` and `value`, and one of a known type whose payload does not decode is an error. The seconds and nanos of a `Timestamp` or `Duration` must be in their range, as protobuf requires, where cel-go carries the nanos over.
 
+A message keeps the fields of the wire that its declaration does not read, and `==` compares them as bytes: each tag in its shortest form, each payload as it stands, the fields in the order of their numbers and those of one number as they came. They are one entry of `DynamicMessage.fields`, with the empty name `cel.value.unknown_fields_name`, which `has` and a select cannot name and JSON leaves out. No literal holds them, so a residual keeps the expression of such a message. A `Struct`, `Value`, `ListValue`, wrapper, `Timestamp` or `Duration` becomes a value of CEL, which has no place for them, and an `Any` and a map entry drop their own.
+
 A declared message has no `oneof`, so two members of one can both be present.
 
 Messages are equal as in proto3: a field without presence that holds its default equals an absent one. A host that builds a message value by hand sets `MessageField.implicit` on such a field for this; without it, the field equals only one that holds the same value. `has` of a proto3 `double` field that holds -0.0 is true.
 
-`proto.getExt` of an extension that is declared and not set is `NoSuchField`, and `proto.hasExt` does not look at presence. The checker refuses a message value in a field of the type `google.protobuf.Any`, and a field that is declared as `dyn` takes it.
+`proto.hasExt` and `proto.getExt` of a field that the message's declaration has are `has` and a select of it, so an unset one gives its default. Of any other name they read what the message holds, such as an extension that a host set and nothing declares, and `proto.getExt` of one that it does not hold is `NoSuchField`. The checker refuses a message value in a field of the type `google.protobuf.Any`, and a field that is declared as `dyn` takes it.
 
 ## Benchmarks
 

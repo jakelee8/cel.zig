@@ -2,6 +2,7 @@ const std = @import("std");
 const cel_time = @import("cel_time.zig");
 const env = @import("../env/env.zig");
 const limits = @import("../eval/limits.zig");
+const mergeSort = @import("../util/sort.zig").mergeSort;
 const schema = @import("../env/schema.zig");
 const types = @import("../env/types.zig");
 const value = @import("../env/value.zig");
@@ -164,7 +165,7 @@ const WireFields = struct {
     chunks: []const []const u8,
     cursor: usize = 0,
 
-    fn next(self: *WireFields) DecodeError!?struct { number: u29, value: Wire } {
+    fn next(self: *WireFields) DecodeError!?WireField {
         while (self.chunks.len != 0 and self.cursor == self.chunks[0].len) {
             self.chunks = self.chunks[1..];
             self.cursor = 0;
@@ -172,9 +173,67 @@ const WireFields = struct {
         if (self.chunks.len == 0) return null;
         const data = self.chunks[0];
         const tag = try decodeTag(data, &self.cursor);
-        return .{ .number = tag.field_number, .value = try readWire(data, &self.cursor, tag, 0) };
+        const start = self.cursor;
+        const read = try readWire(data, &self.cursor, tag, 0);
+        return .{ .number = tag.field_number, .wire_type = tag.wire_type, .value = read, .payload = data[start..self.cursor] };
     }
 };
+
+const WireField = struct {
+    number: u29,
+    wire_type: u3,
+    value: Wire,
+    /// What follows the tag, as it stands.
+    payload: []const u8,
+};
+
+/// A field that a message keeps without reading it.
+const UnknownField = struct {
+    /// The number and the wire type, as a tag holds them.
+    key: u32,
+    payload: []const u8,
+
+    fn lessThan(allocator: std.mem.Allocator, a: UnknownField, b: UnknownField) limits.Error!bool {
+        try limits.charge(allocator, 1);
+        return a.key >> 3 < b.key >> 3;
+    }
+};
+
+// These two are not inline, and do not recurse, so that they add nothing to the
+// frame of each level of the decoder.
+noinline fn keepUnknown(
+    allocator: std.mem.Allocator,
+    unknown: *std.ArrayListUnmanaged(UnknownField),
+    field: WireField,
+) std.mem.Allocator.Error!void {
+    try unknown.append(allocator, .{ .key = @as(u32, field.number) << 3 | field.wire_type, .payload = field.payload });
+}
+
+/// Appends the entry `value.unknown_fields_name` in the one form in which
+/// equality compares it: each tag in its shortest form, each payload as it
+/// stands, and the fields in the order of their numbers, those of one number as
+/// they came.
+noinline fn appendUnknownFields(
+    allocator: std.mem.Allocator,
+    msg: *value.DynamicMessage,
+    unknown: []UnknownField,
+) (std.mem.Allocator.Error || limits.Error)!void {
+    try mergeSort(UnknownField, limits.Error, allocator, unknown, allocator, UnknownField.lessThan);
+    var data: std.ArrayListUnmanaged(u8) = .empty;
+    defer data.deinit(allocator);
+    // A shortest tag has at most five bytes.
+    var bound: usize = 0;
+    for (unknown) |field| bound += 5 + field.payload.len;
+    try data.ensureTotalCapacity(allocator, bound);
+    for (unknown) |field| {
+        var rest = field.key;
+        while (rest >= 0x80) : (rest >>= 7) data.appendAssumeCapacity(@as(u8, @truncate(rest)) | 0x80);
+        data.appendAssumeCapacity(@intCast(rest));
+        data.appendSliceAssumeCapacity(field.payload);
+    }
+    const bytes = try data.toOwnedSlice(allocator);
+    try appendField(allocator, msg, value.unknown_fields_name, false, .{ .bytes = bytes });
+}
 
 fn readWire(data: []const u8, cursor: *usize, tag: Tag, groups: u32) DecodeError!Wire {
     return switch (tag.wire_type) {
@@ -594,12 +653,12 @@ fn coerceMessageValue(
         .list_value => if (input == .null)
             value.RuntimeError.TypeMismatch
         else
-            try coerceJsonList(allocator, environment, input),
+            try coerceJsonList(allocator, input),
         .struct_value => if (input == .null)
             value.RuntimeError.TypeMismatch
         else
-            try coerceJsonMap(allocator, environment, input),
-        .value => try coerceJsonValue(allocator, environment, input),
+            try coerceJsonMap(allocator, input),
+        .value => try coerceJsonValue(allocator, input),
         .any => if (input == .null and unset_on_null)
             .null
         else
@@ -617,11 +676,18 @@ fn coerceMessageValue(
     };
 }
 
-fn coerceJsonValue(
-    allocator: std.mem.Allocator,
-    environment: *const env.Env,
-    input: value.Value,
-) env.EvalError!value.Value {
+/// What a value is as a `google.protobuf.Value`. It recurses as deep as the
+/// value nests, so what does not recurse is a function of its own, for the
+/// frame.
+fn coerceJsonValue(allocator: std.mem.Allocator, input: value.Value) env.EvalError!value.Value {
+    return switch (input) {
+        .list => coerceJsonList(allocator, input),
+        .map => coerceJsonMap(allocator, input),
+        else => coerceJsonLeaf(allocator, input),
+    };
+}
+
+fn coerceJsonLeaf(allocator: std.mem.Allocator, input: value.Value) env.EvalError!value.Value {
     return switch (input) {
         .null => .null,
         .bool => |v| .{ .bool = v },
@@ -658,8 +724,6 @@ fn coerceJsonValue(
             const text = std.fmt.bufPrint(buf[0..], "{d}", .{v}) catch unreachable;
             break :blk try value.string(allocator, text);
         },
-        .list => try coerceJsonList(allocator, environment, input),
-        .map => try coerceJsonMap(allocator, environment, input),
         .message => |msg| {
             if (std.mem.eql(u8, msg.name, "google.protobuf.Empty")) return .{ .map = .empty };
             if (std.mem.eql(u8, msg.name, "google.protobuf.FieldMask")) return coerceFieldMaskJson(allocator, input);
@@ -696,11 +760,7 @@ fn coerceFieldMaskJson(
     return value.string(allocator, builder.items);
 }
 
-fn coerceJsonList(
-    allocator: std.mem.Allocator,
-    environment: *const env.Env,
-    input: value.Value,
-) env.EvalError!value.Value {
+fn coerceJsonList(allocator: std.mem.Allocator, input: value.Value) env.EvalError!value.Value {
     const items = switch (input) {
         .list => |list| list.items,
         else => return value.RuntimeError.TypeMismatch,
@@ -708,15 +768,11 @@ fn coerceJsonList(
     var out: value.Value = .{ .list = .empty };
     errdefer out.deinit(allocator);
     try out.list.ensureTotalCapacity(allocator, items.len);
-    for (items) |item| out.list.appendAssumeCapacity(try coerceJsonValue(allocator, environment, item));
+    for (items) |item| out.list.appendAssumeCapacity(try coerceJsonValue(allocator, item));
     return out;
 }
 
-fn coerceJsonMap(
-    allocator: std.mem.Allocator,
-    environment: *const env.Env,
-    input: value.Value,
-) env.EvalError!value.Value {
+fn coerceJsonMap(allocator: std.mem.Allocator, input: value.Value) env.EvalError!value.Value {
     const entries = switch (input) {
         .map => |map| map.items,
         else => return value.RuntimeError.TypeMismatch,
@@ -732,7 +788,7 @@ fn coerceJsonMap(
         errdefer key.deinit(allocator);
         out.map.appendAssumeCapacity(.{
             .key = key,
-            .value = try coerceJsonValue(allocator, environment, entry.value),
+            .value = try coerceJsonValue(allocator, entry.value),
         });
     }
     return out;
@@ -835,6 +891,76 @@ const Pending = struct {
     chunks: std.ArrayListUnmanaged([]const u8) = .empty,
 };
 
+// The decoder recurses through `decodePlainMessage`, `decodeMapEntry` and
+// `decodeMessageAt` below the deepest node of an expression, so what they do
+// that does not recurse is in functions of its own, for the frames.
+
+/// One value of a singular scalar field. False when the wire type is another.
+fn decodeScalarField(
+    allocator: std.mem.Allocator,
+    out: *value.DynamicMessage,
+    field: *const schema.FieldDecl,
+    ty: FieldType,
+    scalar: schema.ProtoScalarKind,
+    wire: Wire,
+) DecodeError!bool {
+    const decoded = try decodeScalar(allocator, scalar, wire) orelse return false;
+    const typed = try adaptDecodedValueToType(allocator, ty, decoded);
+    if (findFieldIndex(out.fields.items, field.name)) |i| {
+        replaceValue(allocator, &out.fields.items[i].value, typed);
+    } else {
+        try appendField(allocator, out, field.name, isImplicit(field), typed);
+    }
+    return true;
+}
+
+/// Notes an occurrence of the singular message field `name`.
+fn addChunk(
+    allocator: std.mem.Allocator,
+    out: *value.DynamicMessage,
+    pending: *std.ArrayListUnmanaged(Pending),
+    name: []const u8,
+    message_name: []const u8,
+    ty: FieldType,
+    chunk: []const u8,
+) std.mem.Allocator.Error!void {
+    const at = findFieldIndex(out.fields.items, name) orelse blk: {
+        try pending.ensureUnusedCapacity(allocator, 1);
+        try appendField(allocator, out, name, false, .null);
+        const at = out.fields.items.len - 1;
+        pending.appendAssumeCapacity(.{ .at = at, .message = message_name, .ty = ty });
+        break :blk at;
+    };
+    for (pending.items) |*message| {
+        if (message.at == at) try message.chunks.append(allocator, chunk);
+    }
+}
+
+/// The elements that one field of a repeated scalar holds: numbers may stand
+/// packed in one field or one by one, whatever the field declares. False when
+/// the wire type is another.
+fn decodeRepeatedScalar(
+    allocator: std.mem.Allocator,
+    out: *value.DynamicMessage,
+    name: []const u8,
+    ty: FieldType,
+    scalar: schema.ProtoScalarKind,
+    wire: WireField,
+) DecodeError!bool {
+    if (wire.value == .bytes and scalar != .string and scalar != .bytes) {
+        var cursor: usize = 0;
+        while (cursor < wire.value.bytes.len) {
+            const element = try readWire(wire.value.bytes, &cursor, .{ .field_number = wire.number, .wire_type = wireType(scalar) }, 0);
+            const decoded = (try decodeScalar(allocator, scalar, element)).?;
+            try appendElement(allocator, out, name, ty, decoded);
+        }
+    } else {
+        const decoded = try decodeScalar(allocator, scalar, wire.value) orelse return false;
+        try appendElement(allocator, out, name, ty, decoded);
+    }
+    return true;
+}
+
 fn decodePlainMessage(
     allocator: std.mem.Allocator,
     environment: *const env.Env,
@@ -851,72 +977,56 @@ fn decodePlainMessage(
         pending.deinit(allocator);
     }
 
+    var unknown: std.ArrayListUnmanaged(UnknownField) = .empty;
+    defer unknown.deinit(allocator);
+
     while (try fields.next()) |wire| {
-        const field = desc.lookupFieldNumber(wire.number) orelse continue;
-        const field_ty: FieldType = .{ .types = found.types, .decl = field.ty };
-        switch (field.encoding) {
-            .singular => |raw| switch (raw) {
-                .scalar => |scalar| {
-                    const decoded = try decodeScalar(allocator, scalar, wire.value) orelse continue;
-                    const typed = try adaptDecodedValueToType(allocator, field_ty, decoded);
-                    if (findFieldIndex(out.message.fields.items, field.name)) |i| {
-                        replaceValue(allocator, &out.message.fields.items[i].value, typed);
-                    } else {
-                        try appendField(allocator, &out.message, field.name, isImplicit(field), typed);
-                    }
-                },
-                .message => |name| {
-                    if (wire.value != .bytes) continue;
-                    const at = findFieldIndex(out.message.fields.items, field.name) orelse blk: {
-                        try pending.ensureUnusedCapacity(allocator, 1);
-                        try appendField(allocator, &out.message, field.name, false, .null);
-                        const at = out.message.fields.items.len - 1;
-                        pending.appendAssumeCapacity(.{ .at = at, .message = name, .ty = field_ty });
-                        break :blk at;
-                    };
-                    for (pending.items) |*message| {
-                        if (message.at == at) try message.chunks.append(allocator, wire.value.bytes);
-                    }
-                },
-            },
-            .repeated => |repeated| {
-                const elem_ty: FieldType = .{ .types = field_ty.types, .decl = switch (field_ty.types.spec(field_ty.decl)) {
-                    .list => |inner| inner,
-                    else => environment.types.builtins.dyn_type,
-                } };
-                switch (repeated.element) {
+        // A `break` leaves a field that the declaration does not read: one of
+        // a number that it does not have, or of another wire type.
+        skipped: {
+            const field = desc.lookupFieldNumber(wire.number) orelse break :skipped;
+            const field_ty: FieldType = .{ .types = found.types, .decl = field.ty };
+            switch (field.encoding) {
+                .singular => |raw| switch (raw) {
+                    .scalar => |scalar| {
+                        if (!try decodeScalarField(allocator, &out.message, field, field_ty, scalar, wire.value)) break :skipped;
+                    },
                     .message => |name| {
-                        if (wire.value != .bytes) continue;
-                        const decoded = try decodeMessageAt(allocator, environment, name, &.{wire.value.bytes}, depth + 1);
-                        try appendElement(allocator, &out.message, field.name, elem_ty, decoded);
+                        if (wire.value != .bytes) break :skipped;
+                        try addChunk(allocator, &out.message, &pending, field.name, name, field_ty, wire.value.bytes);
                     },
-                    // Numbers may stand packed in one field or one by one,
-                    // whatever the field declares.
-                    .scalar => |scalar| if (wire.value == .bytes and scalar != .string and scalar != .bytes) {
-                        var cursor: usize = 0;
-                        while (cursor < wire.value.bytes.len) {
-                            const element = try readWire(wire.value.bytes, &cursor, .{ .field_number = wire.number, .wire_type = wireType(scalar) }, 0);
-                            const decoded = (try decodeScalar(allocator, scalar, element)).?;
+                },
+                .repeated => |repeated| {
+                    const elem_ty: FieldType = .{ .types = field_ty.types, .decl = switch (field_ty.types.spec(field_ty.decl)) {
+                        .list => |inner| inner,
+                        else => environment.types.builtins.dyn_type,
+                    } };
+                    switch (repeated.element) {
+                        .message => |name| {
+                            if (wire.value != .bytes) break :skipped;
+                            const decoded = try decodeMessageAt(allocator, environment, name, &.{wire.value.bytes}, depth + 1);
                             try appendElement(allocator, &out.message, field.name, elem_ty, decoded);
-                        }
-                    } else {
-                        const decoded = try decodeScalar(allocator, scalar, wire.value) orelse continue;
-                        try appendElement(allocator, &out.message, field.name, elem_ty, decoded);
-                    },
-                }
-            },
-            .map => |map_decl| {
-                if (wire.value != .bytes) continue;
-                const value_ty: FieldType = .{ .types = field_ty.types, .decl = switch (field_ty.types.spec(field_ty.decl)) {
-                    .map => |pair| pair.value,
-                    else => environment.types.builtins.dyn_type,
-                } };
-                const idx = try ensureAggregateField(allocator, &out.message, field.name, .{ .map = .empty });
-                const target = &out.message.fields.items[idx].value.map;
-                try target.ensureUnusedCapacity(allocator, 1);
-                target.appendAssumeCapacity(try decodeMapEntry(allocator, environment, value_ty, map_decl, wire.value.bytes, depth));
-            },
+                        },
+                        .scalar => |scalar| {
+                            if (!try decodeRepeatedScalar(allocator, &out.message, field.name, elem_ty, scalar, wire)) break :skipped;
+                        },
+                    }
+                },
+                .map => |map_decl| {
+                    if (wire.value != .bytes) break :skipped;
+                    const value_ty: FieldType = .{ .types = field_ty.types, .decl = switch (field_ty.types.spec(field_ty.decl)) {
+                        .map => |pair| pair.value,
+                        else => environment.types.builtins.dyn_type,
+                    } };
+                    const idx = try ensureAggregateField(allocator, &out.message, field.name, .{ .map = .empty });
+                    const target = &out.message.fields.items[idx].value.map;
+                    try target.ensureUnusedCapacity(allocator, 1);
+                    target.appendAssumeCapacity(try decodeMapEntry(allocator, environment, value_ty, map_decl, wire.value.bytes, depth));
+                },
+            }
+            continue;
         }
+        try keepUnknown(allocator, &unknown, wire);
     }
 
     for (pending.items) |message| {
@@ -926,6 +1036,7 @@ fn decodePlainMessage(
     for (out.message.fields.items) |*field| {
         if (field.value == .map) try keepLastOfEachKey(allocator, &field.value.map);
     }
+    if (unknown.items.len != 0) try appendUnknownFields(allocator, &out.message, unknown.items);
     return out;
 }
 
@@ -956,6 +1067,31 @@ fn appendElement(
     try out.fields.items[at].value.list.append(allocator, typed);
 }
 
+/// The key and the value of a map entry as the wire holds them, the value of a
+/// message as its chunks.
+fn readMapEntry(
+    allocator: std.mem.Allocator,
+    map_decl: schema.MapDecl,
+    data: []const u8,
+    key: *value.Value,
+    scalar_value: *value.Value,
+    chunks: *std.ArrayListUnmanaged([]const u8),
+) DecodeError!void {
+    var fields: WireFields = .{ .chunks = &.{data} };
+    while (try fields.next()) |wire| {
+        switch (wire.number) {
+            1 => if (try decodeScalar(allocator, map_decl.key, wire.value)) |decoded| replaceValue(allocator, key, decoded),
+            2 => switch (map_decl.value) {
+                .scalar => |scalar| if (try decodeScalar(allocator, scalar, wire.value)) |decoded| {
+                    replaceValue(allocator, scalar_value, decoded);
+                },
+                .message => if (wire.value == .bytes) try chunks.append(allocator, wire.value.bytes),
+            },
+            else => {},
+        }
+    }
+}
+
 /// One entry of a map field, a message of a key and a value.
 fn decodeMapEntry(
     allocator: std.mem.Allocator,
@@ -972,19 +1108,7 @@ fn decodeMapEntry(
     var chunks: std.ArrayListUnmanaged([]const u8) = .empty;
     defer chunks.deinit(allocator);
 
-    var fields: WireFields = .{ .chunks = &.{data} };
-    while (try fields.next()) |wire| {
-        switch (wire.number) {
-            1 => if (try decodeScalar(allocator, map_decl.key, wire.value)) |decoded| replaceValue(allocator, &key, decoded),
-            2 => switch (map_decl.value) {
-                .scalar => |scalar| if (try decodeScalar(allocator, scalar, wire.value)) |decoded| {
-                    replaceValue(allocator, &scalar_value, decoded);
-                },
-                .message => if (wire.value == .bytes) try chunks.append(allocator, wire.value.bytes),
-            },
-            else => {},
-        }
-    }
+    try readMapEntry(allocator, map_decl, data, &key, &scalar_value, &chunks);
 
     if (key == .null) key = try defaultScalarValue(allocator, null, map_decl.key);
     if (chunks.items.len != 0) {
@@ -1680,11 +1804,11 @@ fn installCorpusTypes(environment: *env.Env) !void {
 test "messages on the wire are read as protobuf reads them" {
     const corpus: env.Library = .{ .name = "test.corpus", .install = installCorpusTypes };
     try @import("../util/eval_check.zig").expectAllTrue(corpus, &go_protobuf.trues);
-    // A repeated field without an element is absent: an empty packed field,
-    // and a fixed64 on a list of numbers.
+    // A repeated field without an element is absent. A fixed64 on a list of
+    // numbers is no element of it but an unknown field.
     try @import("../util/eval_check.zig").expectAllTrue(corpus, &.{
         "dyn(google.protobuf.Any{type_url: 'type.googleapis.com/t.User', value: b'\\x22\\x00'}) == t.User{}",
-        "dyn(google.protobuf.Any{type_url: 'type.googleapis.com/t.User', value: b'\\x21\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00'}) == t.User{}",
+        "dyn(google.protobuf.Any{type_url: 'type.googleapis.com/t.User', value: b'\\x21\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00'}) != t.User{}",
     });
     try @import("../util/eval_check.zig").expectAllFail(corpus, &go_protobuf.errors);
 }
@@ -1709,6 +1833,8 @@ fn installEqualityTypes(environment: *env.Env) !void {
     try environment.addProtobufFieldWithOptions("t.M", "z", 10, t.int_type, .{ .singular = .{ .scalar = .int64 } }, .implicit, .{ .int = 0 });
     try environment.addVarTyped("m", t.dyn_type);
     try environment.addLibrary(@import("set_ext.zig").set_library);
+    try environment.addLibrary(@import("json_ext.zig").json_library);
+    try environment.addLibrary(@import("stdlib_ext.zig").proto_library);
 }
 
 test "messages are equal by the fields that are present" {
@@ -1740,6 +1866,93 @@ test "messages are equal by the fields that are present" {
         "dyn(" ++ packed_m ++ "b'\\x08\\x05\\x08\\x00'}) == t.M{}",
         "dyn(" ++ packed_m ++ "b'\\x10\\x00'}) == t.M{e: 0}",
     });
+    // An unknown field, here of number 15, is compared by its bytes. Each row
+    // is two payloads and whether they are equal, beside the rows of
+    // `go_protobuf`.
+    const Row = struct { []const u8, []const u8, bool };
+    inline for ([_]Row{
+        .{ "\\x78\\x01", "\\x78\\x01", true },
+        .{ "\\x78\\x01", "\\x78\\x02", false },
+        // A field that occurs twice counts twice.
+        .{ "\\x78\\x01\\x78\\x01", "\\x78\\x01", false },
+        // A tag counts in its shortest form, a payload as it stands.
+        .{ "\\xf8\\x00\\x01", "\\x78\\x01", true },
+        .{ "\\x78\\x81\\x00", "\\x78\\x01", false },
+        // A message field that occurs again holds the unknown fields of both.
+        .{ "\\x2a\\x02\\x78\\x01\\x2a\\x02\\x70\\x02", "\\x2a\\x04\\x70\\x02\\x78\\x01", true },
+        // Another wire type than declared: `n` as bytes.
+        .{ "\\x0a\\x00", "\\x0a\\x00", true },
+    }) |row| {
+        const source = "dyn(" ++ packed_m ++ "b'" ++ row[0] ++ "'}) " ++ (if (row[2]) "==" else "!=") ++
+            " dyn(" ++ packed_m ++ "b'" ++ row[1] ++ "'})";
+        try @import("../util/eval_check.zig").expectAllTrue(corpus, &.{source});
+    }
+    try @import("../util/eval_check.zig").expectAllTrue(corpus, &.{
+        "optional.ofNonZeroValue(dyn(" ++ packed_m ++ "b'\\x78\\x01'})).hasValue()",
+        // JSON has no place for them.
+        "json.marshal(dyn(" ++ packed_m ++ "b'\\x08\\x01\\x78\\x01'})) == '{\"n\":1}'",
+        "json.encode(dyn(" ++ packed_m ++ "b'\\x08\\x01\\x78\\x01'})) == '{\"n\":1}'",
+        "json.encode(dyn(" ++ packed_m ++ "b'\\x78\\x01'})) == '{}'",
+    });
+}
+
+test "proto.hasExt and proto.getExt read a declared field as has and a select do" {
+    const gpa = std.testing.allocator;
+    var environment = try env.Env.initDefault(gpa);
+    defer environment.deinit();
+    try installEqualityTypes(&environment);
+    const t = environment.types.builtins;
+    // A host overload beside them, which makes a call one of several.
+    const Host = struct {
+        fn hasExt(_: std.mem.Allocator, _: []const value.Value) env.EvalError!value.Value {
+            return .{ .bool = true };
+        }
+    };
+    _ = try environment.addFunction("proto.hasExt", false, &.{ t.int_type, t.string_type }, t.bool_type, Host.hasExt);
+
+    const compiler = @import("../compiler/compile.zig");
+    var activation = @import("../eval/activation.zig").Activation.init(gpa);
+    defer activation.deinit();
+    const check = struct {
+        fn all(in: *env.Env, with: *const @TypeOf(activation), source: []const u8) !void {
+            errdefer std.debug.print("expression: {s}\n", .{source});
+            for ([_]bool{ false, true }) |unchecked| {
+                var program = if (unchecked) try compiler.compileUnchecked(gpa, in, source) else try compiler.compile(gpa, in, source);
+                defer program.deinit();
+                var result = try program.evaluate(gpa, with, .{});
+                defer result.deinit(gpa);
+                try std.testing.expect(result.bool);
+            }
+        }
+    };
+    // Each field kind, left out, set to its default and set to another value.
+    inline for (.{ "n", "e", "xs", "m", "inner", "w", "d", "s", "any", "z" }) |name| {
+        inline for (.{
+            "t.M{}",
+            "t.M{n: 0, e: 0, xs: [], m: {}, inner: t.M{}, w: 0, d: 0.0, s: '', z: 0}",
+            "t.M{n: 1, e: 1, xs: [1], m: {'a': 1}, inner: t.M{n: 1}, w: 1, d: -0.0, s: 'a', any: t.M{}, z: 1}",
+        }) |message| {
+            try check.all(&environment, &activation, "proto.hasExt(" ++ message ++ ", '" ++ name ++ "') == has(" ++ message ++ "." ++ name ++ ")");
+            try check.all(&environment, &activation, "proto.getExt(" ++ message ++ ", '" ++ name ++ "') == " ++ message ++ "." ++ name);
+        }
+    }
+    for ([_][]const u8{
+        "!proto.hasExt(t.M{n: 0}, 'n') && proto.getExt(t.M{}, 'n') == 0 && proto.hasExt(t.M{e: 0}, 'e')",
+        // A field that no declaration has.
+        "!proto.hasExt(t.M{}, 'nope') && !proto.hasExt(t.M{}, '')",
+        "proto.hasExt(1, 'n') && !proto.hasExt(dyn(t.M{n: 0}), 'n')",
+    }) |source| try check.all(&environment, &activation, source);
+
+    // An extension that nothing declares, on a message that a host built.
+    var held = [_]value.MessageField{.{ .name = @constCast("x.ext"), .value = .{ .int = 0 } }};
+    try activation.put("m", .{ .message = .{ .name = @constCast("t.M"), .fields = .fromOwnedSlice(&held) } });
+    try check.all(&environment, &activation, "proto.hasExt(m, 'x.ext') && proto.getExt(m, 'x.ext') == 0 && !proto.hasExt(m, 'n')");
+
+    for ([_][]const u8{ "proto.getExt(t.M{}, '')", "proto.getExt(t.M{}, 'nope')" }) |source| {
+        var program = try compiler.compile(gpa, &environment, source);
+        defer program.deinit();
+        try std.testing.expectError(value.RuntimeError.NoSuchField, program.evaluate(gpa, &activation, .{}));
+    }
 }
 
 test "a message that a host builds is compared by the fields that it holds" {

@@ -118,12 +118,25 @@ const shapes = [_]Shape{
     .{ .kind = .transform_map_entry_filter, .open = "{1: i}.transformMapEntry(k, v, true, {k: ", .core = "i", .close = "})", .others = &.{.map} },
 };
 
-/// A value of up to `value.max_value_depth` levels recurses below the deepest
-/// node, so this nest may take more than the others: `stack_bytes` and 2 MiB.
-/// The activation gives `z` as such a value.
-const deep_value: Shape = .{ .kind = .arithmetic, .core = "size([z])", .close = " - 1" };
+/// A value of up to `eval.max_value_depth` levels recurses below the deepest
+/// node. Each chain here ends in a leaf that walks such a value in one way. The
+/// activation gives `z` as such a value and `p` as the bytes of a message that
+/// nests as deep as the decoder accepts.
+const deep_shapes = [_]Shape{
+    // A copy and the release of it.
+    .{ .kind = .arithmetic, .core = "size([z])", .close = " - 1" },
+    .{ .kind = .comparison, .core = "[z] == [z]", .close = " == true" },
+    // The conversion to a `google.protobuf.Value`.
+    .{ .kind = .arithmetic, .core = "size(M{f: z}.f)", .close = " - 1" },
+    .{ .kind = .arithmetic, .core = "size(json.marshal(z))", .close = " - 1" },
+    .{ .kind = .arithmetic, .core = "size('%s'.format([z]))", .close = " - 1" },
+    // A residual writes `z`, as `u` is unknown.
+    .{ .kind = .comparison, .core = "u == z", .close = " == true" },
+    // The decoder.
+    .{ .kind = .arithmetic, .core = "size([google.protobuf.Any{type_url: 'type.googleapis.com/M', value: p}])", .close = " - 1" },
+};
 const deep_levels = 248;
-const most_stack_over_deep_value = parser.max_stack_weight + 2 * 1024 * 1024;
+const message_levels = 99;
 
 /// Both sizes stay below `max_left_deep_operands`, so that a chain keeps one
 /// level per operand.
@@ -133,8 +146,9 @@ const large_levels = 40;
 /// A `&&` chain has no limit of its own. This is the length that it must take.
 const most_levels = 10_000;
 
-/// The weights cover the recursion. The frames around it and at its leaf come
-/// on top, and must leave half of the margin below 8 MiB to the caller.
+/// The weights cover the recursion. The frames around it and at its leaf, a
+/// walk of a deep value among them, come on top, and must leave half of the
+/// margin below 8 MiB to the caller.
 const most_stack = parser.max_stack_weight + 1024 * 1024;
 
 const stack_size = 16 * 1024 * 1024;
@@ -151,6 +165,13 @@ pub fn main() !void {
     defer environment.deinit();
     var activation = try makeActivation(&environment);
     defer activation.deinit();
+    // Made here: a copy of `z` on the measured stack would cover what is
+    // measured.
+    var unknowns = cel.Activation.init(gpa);
+    defer unknowns.deinit();
+    for ([_][]const u8{ "b", "i", "d", "s", "x", "l", "m", "u" }) |name| try unknowns.addUnknownVariable(name);
+    try unknowns.put("z", activation.get("z").?);
+    const activations: Activations = .{ .known = &activation, .unknowns = &unknowns };
 
     const stack = try gpa.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_max), stack_size);
     defer gpa.free(stack);
@@ -162,8 +183,8 @@ pub fn main() !void {
 
     _ = printf("shape | bytes per level | levels accepted | stack at that size\n");
     for (shapes) |shape| {
-        const small = try measure(&environment, &activation, stack, shape, small_levels);
-        const large = try measure(&environment, &activation, stack, shape, large_levels);
+        const small = try measure(&environment, activations, stack, shape, small_levels);
+        const large = try measure(&environment, activations, stack, shape, large_levels);
         const per_level = (large -| small) / (large_levels - small_levels);
 
         var others: usize = 0;
@@ -172,7 +193,7 @@ pub fn main() !void {
         measured.set(shape.kind, @max(measured.get(shape.kind), own));
 
         const levels = try acceptedLevels(&environment, shape);
-        const used = try measure(&environment, &activation, stack, shape, levels);
+        const used = try measure(&environment, activations, stack, shape, levels);
         deepest = @max(deepest, used);
         _ = printf(
             "%.*s%.*s%.*s | %zu | %zu | %zu\n",
@@ -188,11 +209,11 @@ pub fn main() !void {
         );
     }
 
-    const deep = try measure(&environment, &activation, stack, deep_value, try acceptedLevels(&environment, deep_value));
-    _ = printf("\nstack of the tallest chain over a deep value: %zu bytes\n", deep);
-    if (deep > most_stack_over_deep_value) {
-        _ = printf("it is above max_stack_weight plus 2 MiB\n");
-        failed = true;
+    _ = printf("\ndeep leaf | stack of the tallest chain over it\n");
+    for (deep_shapes) |shape| {
+        const used = try measure(&environment, activations, stack, shape, try acceptedLevels(&environment, shape));
+        deepest = @max(deepest, used);
+        _ = printf("%.*s | %zu\n", len(shape.core), shape.core.ptr, used);
     }
 
     _ = printf("\nkind | measured | committed\n");
@@ -226,7 +247,10 @@ fn makeEnv() !cel.Env {
         cel.variable("x", cel.DynType),
         cel.variable("l", cel.DynType),
         cel.variable("z", cel.DynType),
+        cel.variable("u", cel.DynType),
+        cel.variable("p", cel.BytesType),
         cel.withLibrary(cel.strings),
+        cel.withLibrary(cel.json),
         cel.withLibrary(cel.math),
         cel.withLibrary(cel.lists),
         cel.withLibrary(cel.comprehensions),
@@ -237,6 +261,7 @@ fn makeEnv() !cel.Env {
     const message = try environment.addMessage("M");
     try environment.addProtobufField("M", "f", 1, dyn, .{ .singular = .{ .message = "google.protobuf.Value" } });
     try environment.addMessageField("M", "g", message);
+    try environment.addProtobufField("M", "n", 9, try environment.types.mapOf(environment.types.builtins.string_type, message), .{ .map = .{ .key = .string, .value = .{ .message = "M" } } });
     try environment.addVarTyped("m", message);
     _ = try environment.addFunction("f", false, &.{dyn}, dyn, identity);
     _ = try environment.addFunction("g", true, &.{dyn}, dyn, identity);
@@ -281,7 +306,32 @@ fn makeActivation(environment: *cel.Env) !cel.Activation {
     var result = try cel.evaluate(gpa, &program, &activation, .{});
     defer result.deinit(gpa);
     try activation.put("z", result);
+    const payload = try nestedMessage(message_levels);
+    defer gpa.free(payload);
+    try activation.put("p", .{ .bytes = payload });
     return activation;
+}
+
+/// The bytes of a message `M` that nests `levels` deep through its map `M.n`,
+/// which takes more of the decoder than a message field does.
+fn nestedMessage(levels: usize) ![]u8 {
+    var inner: std.ArrayListUnmanaged(u8) = .empty;
+    defer inner.deinit(gpa);
+    for (0..levels) |_| {
+        // The value of the entry, field 2, and then the entry, field 9.
+        for ([_]u8{ 0x12, 0x4a }) |tag| {
+            var header: [11]u8 = @splat(tag);
+            var at: usize = 1;
+            var rest = inner.items.len;
+            while (rest >= 0x80) : (rest >>= 7) {
+                header[at] = @as(u8, @truncate(rest)) | 0x80;
+                at += 1;
+            }
+            header[at] = @intCast(rest);
+            try inner.insertSlice(gpa, 0, header[0 .. at + 1]);
+        }
+    }
+    return inner.toOwnedSlice(gpa);
 }
 
 fn repeat(open: []const u8, core: []const u8, close: []const u8, levels: usize) ![]u8 {
@@ -331,9 +381,13 @@ fn accepts(environment: *const cel.Env, shape: Shape, levels: usize) !bool {
     return true;
 }
 
+/// The values of the variables, and one that leaves all of them but `z`
+/// unknown.
+const Activations = struct { known: *cel.Activation, unknowns: *cel.Activation };
+
 const Job = struct {
     environment: *cel.Env,
-    activation: *cel.Activation,
+    activations: Activations,
     trees: [3]cel.parse.ast.Ast,
     /// Parsed on the measured stack too.
     parsed: ?[]const u8,
@@ -343,13 +397,13 @@ const Job = struct {
 /// Returns the stack that the functions over a `levels` deep `shape` use. Of
 /// the parser only the copy of a macro's argument is among them: the nesting
 /// limit bounds its other recursion.
-fn measure(environment: *cel.Env, activation: *cel.Activation, stack: []align(std.heap.page_size_max) u8, shape: Shape, levels: usize) !usize {
+fn measure(environment: *cel.Env, activations: Activations, stack: []align(std.heap.page_size_max) u8, shape: Shape, levels: usize) !usize {
     const source = try sourceOf(shape, levels);
     defer gpa.free(source);
 
     var job: Job = .{
         .environment = environment,
-        .activation = activation,
+        .activations = activations,
         .trees = undefined,
         .parsed = if (shape.copied) source else null,
     };
@@ -387,7 +441,7 @@ fn run(context: ?*anyopaque) callconv(.c) ?*anyopaque {
 /// fail: it has recursed to the failing node by then.
 fn exercise(job: *Job) !void {
     const environment = job.environment;
-    const activation = job.activation;
+    const activations = job.activations;
 
     if (job.parsed) |source| {
         var tree = try cel.parse.parseWithOptions(gpa, source, environment.parserOptions());
@@ -396,7 +450,7 @@ fn exercise(job: *Job) !void {
 
     var checked = try cel.compileParsed(gpa, environment, job.trees[0]);
     defer checked.deinit();
-    try useProgram(&checked, activation);
+    try useProgram(&checked, activations);
 
     var optimized = try cel.compileParsed(gpa, environment, job.trees[1]);
     defer optimized.deinit();
@@ -404,14 +458,15 @@ fn exercise(job: *Job) !void {
         cel.compiler.optimize.constantFolding,
         cel.compiler.optimize.precompileArguments,
     });
-    try useProgram(&optimized, activation);
+    try useProgram(&optimized, activations);
 
     var unchecked = try cel.compileParsedUnchecked(gpa, environment, job.trees[2]);
     defer unchecked.deinit();
-    try useProgram(&unchecked, activation);
+    try useProgram(&unchecked, activations);
 }
 
-fn useProgram(program: *const cel.Program, activation: *cel.Activation) !void {
+fn useProgram(program: *const cel.Program, activations: Activations) !void {
+    const activation = activations.known;
     for ([_]bool{ false, true }) |exhaustive| {
         if (program.evaluate(gpa, activation, .{ .exhaustive = exhaustive })) |result| {
             var owned = result;
@@ -421,10 +476,7 @@ fn useProgram(program: *const cel.Program, activation: *cel.Activation) !void {
         }
     }
 
-    var unknowns = cel.Activation.init(gpa);
-    defer unknowns.deinit();
-    for ([_][]const u8{ "b", "i", "d", "s", "x", "l", "m" }) |name| try unknowns.addUnknownVariable(name);
-    for ([_]*cel.Activation{ activation, &unknowns }) |input| {
+    for ([_]*cel.Activation{ activation, activations.unknowns }) |input| {
         if (cel.eval.residual.partialEvaluate(gpa, program, input)) |result| {
             var owned = result;
             owned.deinit();

@@ -521,8 +521,11 @@ fn encode(
         },
         .message => |msg| {
             try out.writeByte('{');
-            for (msg.fields.items, 0..) |field, i| {
-                if (i != 0) try out.writeByte(',');
+            var separator: []const u8 = "";
+            for (msg.fields.items) |field| {
+                if (field.isUnknownFields()) continue;
+                try out.writeAll(separator);
+                separator = ",";
                 try encodeString(out, field.name);
                 try out.writeByte(':');
                 try encode(allocator, out, field.value, depth + 1);
@@ -687,6 +690,7 @@ fn stringifyValueAsJson(
         .message => |msg| {
             try jws.beginObject();
             for (msg.fields.items) |field| {
+                if (field.isUnknownFields()) continue;
                 try jws.objectField(field.name);
                 try stringifyValueAsJson(allocator, field.value, jws, depth + 1);
             }

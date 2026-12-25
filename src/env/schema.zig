@@ -159,6 +159,8 @@ pub const MessageDecl = struct {
         presence: FieldPresence,
         default_value: ?FieldDefault,
     ) !void {
+        // The empty name is that of `value.unknown_fields_name`.
+        if (name.len == 0) return error.EmptyFieldName;
         const owned_name = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(owned_name);
         var owned_encoding = try cloneFieldEncoding(self.allocator, encoding);
@@ -276,6 +278,7 @@ test "a message descriptor finds each field by name and by number" {
         try std.testing.expectEqualStrings(name, desc.lookupField(name).?.name);
         try std.testing.expectEqualStrings(name, desc.lookupFieldNumber(@intCast(number)).?.name);
     }
+    try std.testing.expectError(error.EmptyFieldName, desc.addField("", 6, b.int_type, .{ .singular = .{ .scalar = .int64 } }, .explicit));
     try std.testing.expect(desc.lookupField("nonexistent") == null);
     try std.testing.expect(desc.lookupFieldNumber(99) == null);
 
