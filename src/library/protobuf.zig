@@ -1867,23 +1867,20 @@ test "messages are equal by the fields that are present" {
         "dyn(" ++ packed_m ++ "b'\\x10\\x00'}) == t.M{e: 0}",
     });
     // An unknown field, here of number 15, is compared by its bytes. Each row
-    // is two payloads and whether they are equal.
+    // is two payloads and whether they are equal, beside the rows of
+    // `go_protobuf`.
     const Row = struct { []const u8, []const u8, bool };
     inline for ([_]Row{
-        .{ "\\x78\\x01", "", false },
         .{ "\\x78\\x01", "\\x78\\x01", true },
         .{ "\\x78\\x01", "\\x78\\x02", false },
-        // The order of different numbers says nothing, that of one number does.
-        .{ "\\x78\\x01\\x70\\x02", "\\x70\\x02\\x78\\x01", true },
+        // A field that occurs twice counts twice.
         .{ "\\x78\\x01\\x78\\x01", "\\x78\\x01", false },
-        .{ "\\x78\\x01\\x78\\x02", "\\x78\\x02\\x78\\x01", false },
         // A tag counts in its shortest form, a payload as it stands.
         .{ "\\xf8\\x00\\x01", "\\x78\\x01", true },
         .{ "\\x78\\x81\\x00", "\\x78\\x01", false },
         // A message field that occurs again holds the unknown fields of both.
         .{ "\\x2a\\x02\\x78\\x01\\x2a\\x02\\x70\\x02", "\\x2a\\x04\\x70\\x02\\x78\\x01", true },
         // Another wire type than declared: `n` as bytes.
-        .{ "\\x0a\\x00", "", false },
         .{ "\\x0a\\x00", "\\x0a\\x00", true },
     }) |row| {
         const source = "dyn(" ++ packed_m ++ "b'" ++ row[0] ++ "'}) " ++ (if (row[2]) "==" else "!=") ++

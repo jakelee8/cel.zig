@@ -118,7 +118,7 @@ const shapes = [_]Shape{
     .{ .kind = .transform_map_entry_filter, .open = "{1: i}.transformMapEntry(k, v, true, {k: ", .core = "i", .close = "})", .others = &.{.map} },
 };
 
-/// A value of up to `value.max_value_depth` levels recurses below the deepest
+/// A value of up to `eval.max_value_depth` levels recurses below the deepest
 /// node. Each chain here ends in a leaf that walks such a value in one way. The
 /// activation gives `z` as such a value and `p` as the bytes of a message that
 /// nests as deep as the decoder accepts.
