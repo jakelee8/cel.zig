@@ -1832,6 +1832,9 @@ fn installEqualityTypes(environment: *env.Env) !void {
     try add(environment, "t.M", "any", 9, any, .{ .singular = .{ .message = "google.protobuf.Any" } });
     try add(environment, "t.M", "anys", 11, try environment.types.mapOf(t.string_type, any), .{ .map = .{ .key = .string, .value = .{ .message = "google.protobuf.Any" } } });
     try add(environment, "t.M", "v", 12, try environment.types.messageOf("google.protobuf.Value"), .{ .singular = .{ .message = "google.protobuf.Value" } });
+    for ([_][]const u8{ "st", "lv", "iv" }, [_][]const u8{ "google.protobuf.Struct", "google.protobuf.ListValue", "google.protobuf.Int64Value" }, 13..) |name, message, number| {
+        try add(environment, "t.M", name, @intCast(number), try environment.types.messageOf(message), .{ .singular = .{ .message = message } });
+    }
     // A declared default, so the field is compared as it is held.
     try environment.addProtobufFieldWithOptions("t.M", "z", 10, t.int_type, .{ .singular = .{ .scalar = .int64 } }, .implicit, .{ .int = 0 });
     try environment.addVarTyped("m", t.dyn_type);
@@ -1866,6 +1869,7 @@ test "messages are equal by the fields that are present" {
         // In an Any, from a literal and from the wire, where the last value wins.
         "t.M{any: t.M{n: 0}} == t.M{any: t.M{}}",
         "t.M{any: t.M{n: 1}}.any.n == 1 && t.M{any: 1}.any == 1 && t.M{anys: {'k': t.M{n: 1}}}.anys.k.n == 1",
+        "t.M{st: {'a': 1}}.st.a == 1 && t.M{lv: [1]}.lv == [1] && t.M{iv: 1}.iv == 1 && t.M{iv: null} == t.M{}",
         "t.M{v: [1]}.v[0] == 1 && t.M{?v: optional.of('a')}.v == 'a'",
         "dyn(" ++ packed_m ++ "b'\\x08\\x00'}) == t.M{}",
         "dyn(" ++ packed_m ++ "b'\\x08\\x05\\x08\\x00'}) == t.M{}",

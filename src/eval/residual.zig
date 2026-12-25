@@ -34,8 +34,8 @@ pub const PartialEvaluation = struct {
 /// `cel.compileExpanded` reads the text in the environment of the program. A
 /// value stands in it only as text that means it there: a name is written from
 /// the root, and only when the root gives that name the meaning, and no value
-/// is taller than the nesting and the stack weight that the parser accepts. Else the expression that gave the value
-/// stays.
+/// is taller than the nesting and the stack weight that the parser accepts.
+/// Else the expression that gave the value stays.
 pub fn residualize(
     allocator: std.mem.Allocator,
     program: *const compiler_program.Program,
@@ -269,8 +269,8 @@ fn literalBuilds(declared: *const schema.MessageDecl, message: value.DynamicMess
     return true;
 }
 
-/// `appendValue` for an operand: a negative number binds like a unary minus,
-/// so the target of a select, index or call needs parentheses.
+/// `appendValue` for an operand: a number binds like a unary minus, so the
+/// target of a select, index or call needs parentheses.
 fn appendOperand(
     ctx: *const ResidualCtx,
     writer: *unparse_mod.Writer,
@@ -1539,7 +1539,7 @@ test "no written value or wrapper is taller than the stack limit" {
         // A wrapper around a branch, which holds no value.
         .{ "v", .null, ".dyn(size(q))" },
     }) |case| {
-        const source = try std.fmt.allocPrint(allocator, "[{s}, q]", .{if (case[1] == .null) "true ? size(q) : 's'" else case[0]});
+        const source = try std.fmt.allocPrint(allocator, "[{s}, q]", .{if (case[1] == .null) "true ? size(q) : \"s\"" else case[0]});
         defer allocator.free(source);
         const written = try std.fmt.allocPrint(allocator, "[{s}, q]", .{case[2]});
         defer allocator.free(written);
@@ -1555,8 +1555,7 @@ test "no written value or wrapper is taller than the stack limit" {
         try std.testing.expectError(error.ExpressionNestingExceeded, expectParses(written, weight - 1));
         for ([_]struct { u32, []const u8 }{ .{ weight, written }, .{ weight - 1, source } }) |limit| {
             environment.setParseLimits(.{ .stack_bytes = limit[0] });
-            const kept = if (std.mem.eql(u8, limit[1], "[true ? size(q) : 's', q]")) "[true ? size(q) : \"s\", q]" else limit[1];
-            try expectWritten(&environment, &.{.{ case[0], case[1] }}, source, kept);
+            try expectWritten(&environment, &.{.{ case[0], case[1] }}, source, limit[1]);
         }
         environment.setParseLimits(.{});
     }

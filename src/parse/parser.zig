@@ -155,8 +155,16 @@ pub fn stackWeight(kind: StackKind) u32 {
     };
 }
 
-/// The kind of a node with `data`. A call with the name and argument count of a macro counts as the macro,
-/// also when the environment holds a function of that name instead.
+/// What each weight is a multiple of.
+const weight_unit: u32 = blk: {
+    var unit = stackWeight(.logical);
+    for (std.enums.values(StackKind)) |kind| unit = std.math.gcd(unit, stackWeight(kind));
+    break :blk unit;
+};
+
+/// The kind of a node with `data`. A call with the name and argument count of a
+/// macro counts as the macro, also when the environment holds a function of that
+/// name instead.
 pub fn stackKind(tree: *const ast.Ast, data: ast.Data) StackKind {
     return switch (data) {
         .ident, .literal_int, .literal_uint, .literal_double, .literal_string, .literal_bytes, .literal_bool, .literal_null => .leaf,
@@ -223,10 +231,6 @@ fn isCelNamespace(tree: *const ast.Ast, index: ast.Index) bool {
     return data == .ident and data.ident.segments.len == 1 and
         std.mem.eql(u8, tree.strings.get(tree.name_segments.items[data.ident.segments.start]), "cel");
 }
-
-/// A `&&` or `||` chain with more operands than this is built as a balanced
-/// tree, so that its height and weight grow with the logarithm of its length.
-const max_left_deep_operands = 64;
 
 /// One expansion of a host macro.
 const Expansion = struct {
@@ -313,10 +317,12 @@ const Parser = struct {
     }
 
     fn maxWeight(self: *const Parser, range: ast.Range) u32 {
+        return self.maxWeightOf(self.ast.expr_ranges.items[range.start..][0..range.len]);
+    }
+
+    fn maxWeightOf(self: *const Parser, nodes: []const ast.Index) u32 {
         var max: u32 = 0;
-        for (self.ast.expr_ranges.items[range.start..][0..range.len]) |index| {
-            max = @max(max, self.weightOf(index));
-        }
+        for (nodes) |index| max = @max(max, self.weightOf(index));
         return max;
     }
 
@@ -420,18 +426,49 @@ const Parser = struct {
         while (self.matchTag(tag_)) try operands.append(try subexpr_fn(self));
 
         const all = operands.items();
-        if (all.len > max_left_deep_operands) return self.balance(op, all);
-        var left = all[0];
-        for (all[1..]) |right| left = try self.addBinary(op, left, right);
-        return left;
+        // The smallest weight of a tree over the operands. Each one has an
+        // operator above it, and the halves of a chain, and their halves, take
+        // the heaviest one to `high`.
+        const heaviest: u64 = self.maxWeightOf(all);
+        var low = heaviest + stackWeight(.logical);
+        var high = heaviest + @as(u64, std.math.log2_int_ceil(usize, all.len)) * stackWeight(.logical);
+        while (low < high) {
+            const middle = low + (high - low) / weight_unit / 2 * weight_unit;
+            var used: usize = 0;
+            _ = try self.group(false, op, all, &used, middle);
+            if (used == all.len) high = middle else low = middle + weight_unit;
+        }
+        var used: usize = 0;
+        return (try self.group(true, op, all, &used, high)).?;
     }
 
-    /// Joins `operands` in source order. `&&` and `||` are associative and
-    /// their errors are commutative, so the result is that of a left-deep tree.
-    fn balance(self: *Parser, op: ast.BinaryOp, operands: []const ast.Index) Error!ast.Index {
-        if (operands.len == 1) return operands[0];
-        const mid = (operands.len + 1) / 2;
-        return self.addBinary(op, try self.balance(op, operands[0..mid]), try self.balance(op, operands[mid..]));
+    /// Joins as many of `operands` from `used` on as a tree of the weight `most`
+    /// holds, in source order. Null when the first one is heavier. `&&` and `||`
+    /// are associative and their errors are commutative, so each grouping gives
+    /// the same result. The lightest one is never taller than the one of the
+    /// source, so a text needs no parentheses to keep a grouping.
+    fn group(
+        self: *Parser,
+        comptime make: bool,
+        op: ast.BinaryOp,
+        operands: []const ast.Index,
+        used: *usize,
+        most: u64,
+    ) Error!?ast.Index {
+        const link: u64 = stackWeight(.logical);
+        if (self.weightOf(operands[used.*]) > most) return null;
+        var node = operands[used.*];
+        // The operators that still fit above `node`.
+        var above = (most - self.weightOf(node)) / link;
+        used.* += 1;
+        while (above > 0 and used.* < operands.len) : (above -= 1) {
+            const next = self.weightOf(operands[used.*]);
+            if (next > most - link) break;
+            above = @min(above, (most - next) / link);
+            const right = (try self.group(make, op, operands, used, most - above * link)).?;
+            if (make) node = try self.addBinary(op, node, right);
+        }
+        return node;
     }
 
     fn addBinary(self: *Parser, op: ast.BinaryOp, left: ast.Index, right: ast.Index) Error!ast.Index {
@@ -540,6 +577,17 @@ const Parser = struct {
         return switch (self.tokens.items[self.index + 1].tag) {
             .int_lit, .float_lit => true,
             else => false,
+        };
+    }
+
+    /// The number of `(5)` or `(-5)`, which open no level of nesting: a text can
+    /// need these parentheses where the program had another expression.
+    fn parseNumberInParens(self: *Parser) Error!?ast.Index {
+        const rest = self.tokens.items[self.index..];
+        if (self.beginsNegativeNumber()) return if (rest[2].tag == .r_paren) try self.parseNegativeNumber() else null;
+        return switch (rest[0].tag) {
+            .int_lit, .float_lit => if (rest[1].tag == .r_paren) try self.parsePrimary() else null,
+            else => null,
         };
     }
 
@@ -681,12 +729,7 @@ const Parser = struct {
             },
             .l_paren => {
                 _ = self.advance();
-                // `(-5)` opens no level, so a negative number fits wherever a
-                // positive one does.
-                const expr = if (self.beginsNegativeNumber() and self.tokens.items[self.index + 2].tag == .r_paren)
-                    try self.parseNegativeNumber()
-                else
-                    try self.parseExpr();
+                const expr = try self.parseNumberInParens() orelse try self.parseExpr();
                 _ = try self.expectTag(.r_paren);
                 return expr;
             },
@@ -1150,8 +1193,10 @@ test "parse builds the tree of the grammar" {
         .{ "(-1.5)", .literal_double, "-1.5" },
         .{ "-5.f()", .receiver_call, "(-5).f()" },
         .{ "-9223372036854775808.f()", .receiver_call, "(-9223372036854775808).f()" },
-        .{ "--5.f()", .unary, "--5.f()" },
+        .{ "--5.f()", .unary, "--(5).f()" },
         .{ "-(-5)", .unary, "-(-5)" },
+        .{ "-(5.f())", .unary, "-(5).f()" },
+        .{ "-(5[0].a)", .unary, "-(5)[0].a" },
         .{ "1 -5", .binary, "1 - 5" },
         .{ "-x", .unary, "-x" },
         .{ "a - b", .binary, "a - b" },
@@ -1215,13 +1260,18 @@ test "parse error cases" {
 }
 
 test "parse bounds the nesting of an expression" {
+    const chain = "a && b && c && d && e && f && g && h";
     // The expression itself is one level, and each `(` or `!` one more. The
-    // parentheses of a negative number are none.
-    for ([_][3][]const u8{ .{ "(", "1", ")" }, .{ "!", "1", "" }, .{ "[", "(-1)", "]" } }) |level| {
+    // parentheses of a number are none, and the text of each tree fits too.
+    for ([_][3][]const u8{ .{ "(", "x", ")" }, .{ "!", "x", "" }, .{ "[", "(-1)", "]" }, .{ "[", "(1)", "]" }, .{ "[", chain ++ " || " ++ chain, "]" } }) |level| {
         const fits = try repeated(level[0], level[1], level[2], max_nesting_depth - 1);
         defer std.testing.allocator.free(fits);
         var tree = try parse(std.testing.allocator, fits);
-        tree.deinit();
+        defer tree.deinit();
+        const text = try unparse(std.testing.allocator, &tree);
+        defer std.testing.allocator.free(text);
+        var again = try parse(std.testing.allocator, text);
+        again.deinit();
 
         const source = try repeated(level[0], level[1], level[2], max_nesting_depth);
         defer std.testing.allocator.free(source);
@@ -1267,4 +1317,35 @@ test "parse adds the weights of the nodes on the deepest path" {
     const chain = try repeated("", nest, ".f()", (max_stack_weight - 100 * stackWeight(.list)) / stackWeight(.receiver_call));
     defer std.testing.allocator.free(chain);
     try std.testing.expectError(Error.ExpressionNestingExceeded, parse(std.testing.allocator, chain));
+}
+
+test "a logical chain is grouped as light as it can be" {
+    // The weight of a chain in links, over operands that are as heavy as that
+    // many links.
+    for ([_]struct { []const u8, u32 }{
+        .{ "0", 0 },
+        .{ "00", 1 },
+        .{ "000", 2 },
+        .{ "00000000", 3 },
+        .{ "000000000", 4 },
+        .{ "7000", 8 },
+        .{ "0007", 8 },
+        .{ "0070", 9 },
+        .{ "70000000", 8 },
+        .{ "4321012", 6 },
+    }) |case| {
+        errdefer std.debug.print("chain: {s}\n", .{case[0]});
+        var source: std.ArrayListUnmanaged(u8) = .empty;
+        defer source.deinit(std.testing.allocator);
+        for (case[0], 0..) |digit, i| {
+            if (i != 0) try source.appendSlice(std.testing.allocator, " && ");
+            for ('0'..digit) |_| try source.appendSlice(std.testing.allocator, "(a || ");
+            try source.append(std.testing.allocator, 'b');
+            for ('0'..digit) |_| try source.append(std.testing.allocator, ')');
+        }
+        var p = try Parser.init(std.testing.allocator, source.items, .{});
+        defer p.deinit();
+        const root = try p.parseExpr();
+        try std.testing.expectEqual(case[1] * stackWeight(.logical), p.weightOf(root));
+    }
 }

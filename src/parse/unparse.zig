@@ -30,8 +30,8 @@ pub const Writer = struct {
     buffer: std.ArrayListUnmanaged(u8) = .empty,
     /// The nesting of what is written next, as the parser counts it: one for
     /// the expression, and one for each item, argument, index, unary operator,
-    /// pair of parentheses and `else` around it. A negative number and its
-    /// parentheses are none.
+    /// pair of parentheses and `else` around it. The parentheses of a number are
+    /// none.
     depth: u32 = 1,
     /// The stack weight of the nodes around what is written next, as the
     /// parser counts it.
@@ -344,9 +344,9 @@ pub fn precedence(data: ast.Data) u8 {
         },
         .unary => 7,
         .select, .index, .receiver_call => 8,
-        // Written with a leading minus, which binds like the unary operator.
-        .literal_int => |v| if (v < 0) 7 else 9,
-        .literal_double => |v| if (std.math.signbit(v)) 7 else 9,
+        // A number binds like a unary operator: a minus before it is a part of
+        // it, also when a call or a select follows.
+        .literal_int, .literal_double => 7,
         else => 9,
     };
 }
@@ -359,15 +359,15 @@ pub fn needsParens(data: ast.Data, parent_prec: u8, pos: Position) bool {
     return switch (data) {
         // Binary operators are left-associative: a same-precedence child in
         // the right position must be parenthesized to preserve grouping
-        // (e.g. `a + (b + c)` differs from `(a + b) + c` for overflow).
-        .binary => pos == .right,
+        // (e.g. `a + (b + c)` differs from `(a + b) + c` for overflow). The
+        // parser groups a chain of `&&` or `||` itself.
+        .binary => |binary| pos == .right and binary.op != .logical_and and binary.op != .logical_or,
         // Conditionals are right-associative: a nested conditional in the
         // else position re-parses identically without parens, but the
         // CEL grammar forbids a naked conditional in the condition or
         // then position, so those must be parenthesized.
         .conditional => pos == .left,
-        // A minus before a minus and a number negates the number twice, and
-        // `-(-5)` negates a literal.
+        // `-(5)` negates a number, which `-5` is.
         .literal_int, .literal_double => true,
         else => false,
     };

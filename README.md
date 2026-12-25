@@ -381,7 +381,7 @@ try std.testing.expectEqualStrings("x > 0 && x < 100", partial.residual);
 
 `cel.compileExpanded` reads a residual, in the `Env` of its program, under its [parse limits](#parse-limits): a residual that holds known values can be longer than its source, so it can be `ExpressionTooLarge` where `source_bytes` or `nodes` is set. A residual can name a known variable, such as one that holds an empty list, so evaluate it with the known variables too.
 
-A value stands in a residual only as text that means it there. The writer adds names from the root (`.int`, `.timestamp(...)`, `.dyn(...)`), and only when the root of the `Env` gives that name the type, message, enum or standard function; `dyn(...)` keeps the static type of a part. It is no taller than `nesting_depth` and `stack_bytes` allow. Else the expression that gave the value stays. Written text shows the groups of an `&&` or `||` chain of more than 64 operands in parentheses, a few levels deeper than its source: 5 for 65 operands, 8 for 1,000. Such a chain within that distance of `nesting_depth` needs a higher one to be read again.
+A value stands in a residual only as text that means it there. The writer adds names from the root (`.int`, `.timestamp(...)`, `.dyn(...)`), and only when the root of the `Env` gives that name the type, message, enum or standard function; `dyn(...)` keeps the static type of a part. The text of a value is no taller than `nesting_depth` and `stack_bytes` allow. Else the expression that gave the value stays.
 
 A rewrite could take away the part that gives an empty literal its type: `[]` beside `[1]` in a conditional, or a binding such as `cel.bind(x, [], ...)` that a later `x + [1]` types. No rewrite puts such a branch in place of its conditional. A program with such a binding is not rewritten: its residual is its unparsed text, and `compileOptimized` folds nothing in it.
 
@@ -748,7 +748,8 @@ Code that used an earlier version of the library has to expect these:
 - `optional.ofNonZeroValue` keeps `timestamp(0)` and `optional.of(false)`.
 - `==`, `!=`, `in`, `distinct`, the set functions and `optional.ofNonZeroValue` see the [unknown fields](#protobuf) of a message from the wire. A host that declares only a part of its schema meets this. `DynamicMessage.fields` of such a message has an entry with the empty name.
 - A declaration of a field with an empty name is the error `EmptyFieldName`.
-- A field declared with the type `google.protobuf.Any` or `google.protobuf.Value`, also in a list or a map, has the type `dyn`, which changes `Program.result_type`.
+- A field declared with a well-known message type, also in a list or a map, has the type of its values: `Any` and `Value` are `dyn`, `Struct` is a map, `ListValue` a list, and a wrapper takes its value or `null`. This changes `FieldDecl.ty` and `Program.result_type`.
+- The parser groups an `&&` or `||` chain so that its tree is as low as the operands allow. Unparsed text writes the chain without parentheses, and a number before a call, select or index in them: `(5).f()`. The parentheses of a number count no nesting.
 - A minus and a number are one literal, as in cel-go: `-5.f()` is `(-5).f()`, where it was `-(5.f())`, and `-5` is one `literal_int` node.
 - `proto.hasExt` is false for a declared field without presence that holds its default, and `proto.getExt` of a declared field that is not set gives its default.
 - Messages are equal by proto3: a field without presence that holds its default equals an absent one, so `t.User{nums: []} == t.User{}`.
@@ -804,7 +805,7 @@ Two results differ from Go. `getEscapedPath` keeps each `%XX` of the text, so th
 Descriptor-driven protobuf support:
 
 - Message types and field selection with proto2/proto3 presence semantics
-- Well-known types: `Any`, `Struct`, `Value`, `ListValue`, `Timestamp`, `Duration`. A field of the type `Any` or `Value` is `dyn` to the checker, so it takes every value
+- Well-known types: `Any`, `Struct`, `Value`, `ListValue`, `Timestamp`, `Duration`. A field of the type `Any` or `Value` takes every value, one of the type `Struct` a map, and one of the type `ListValue` a list
 - Wrapper types: `BoolValue`, `Int32Value`, `Int64Value`, `UInt32Value`, `UInt64Value`, `FloatValue`, `DoubleValue`, `StringValue`, `BytesValue`
 - Proto2 extensions via `proto.hasExt` and `proto.getExt`
 

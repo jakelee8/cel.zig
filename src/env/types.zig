@@ -751,21 +751,34 @@ pub const TypeProvider = struct {
         try self.messages.items[idx].addFieldWithDefault(field_name, number, try self.fieldType(ty), encoding, presence, default_value);
     }
 
-    /// The type that a field declared with `ty` has: an `Any` or `Value`, also
-    /// in a list or a map, holds every value, so it is `dyn`, as in cel-go.
+    /// The type that a field declared with `ty` has: a well-known message, also
+    /// in a list or a map, is the type of its values, as in cel-go.
     fn fieldType(self: *TypeProvider, ty: TypeRef) !TypeRef {
         return switch (self.spec(ty)) {
-            .message => if (self.holdsEveryValue(ty)) self.builtins.dyn_type else ty,
-            .list => |element| if (self.holdsEveryValue(element)) try self.listOf(self.builtins.dyn_type) else ty,
-            .map => |map| if (self.holdsEveryValue(map.value)) try self.mapOf(map.key, self.builtins.dyn_type) else ty,
+            .message => |name| try self.wellKnownType(name) orelse ty,
+            .list => |element| try self.listOf(try self.fieldType(element)),
+            .map => |map| try self.mapOf(map.key, try self.fieldType(map.value)),
             else => ty,
         };
     }
 
-    fn holdsEveryValue(self: *const TypeProvider, ty: TypeRef) bool {
-        return switch (self.spec(ty)) {
-            .message => |name| std.mem.eql(u8, name, "google.protobuf.Any") or std.mem.eql(u8, name, "google.protobuf.Value"),
-            else => false,
+    /// The type of the values of a well-known message. Null for any other
+    /// message, and for a timestamp and a duration, whose type is the message.
+    fn wellKnownType(self: *TypeProvider, name: []const u8) !?TypeRef {
+        const prefix = "google.protobuf.";
+        if (!std.mem.startsWith(u8, name, prefix)) return null;
+        const b = self.builtins;
+        const WellKnown = enum { Any, Value, Struct, ListValue, BoolValue, BytesValue, DoubleValue, FloatValue, Int32Value, Int64Value, UInt32Value, UInt64Value, StringValue };
+        return switch (std.meta.stringToEnum(WellKnown, name[prefix.len..]) orelse return null) {
+            .Any, .Value => b.dyn_type,
+            .Struct => try self.mapOf(b.string_type, b.dyn_type),
+            .ListValue => try self.listOf(b.dyn_type),
+            .BoolValue => try self.wrapperOf(b.bool_type),
+            .BytesValue => try self.wrapperOf(b.bytes_type),
+            .DoubleValue, .FloatValue => try self.wrapperOf(b.double_type),
+            .Int32Value, .Int64Value => try self.wrapperOf(b.int_type),
+            .UInt32Value, .UInt64Value => try self.wrapperOf(b.uint_type),
+            .StringValue => try self.wrapperOf(b.string_type),
         };
     }
 
