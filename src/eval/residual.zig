@@ -230,6 +230,9 @@ fn isStandardFunction(environment: *const env.Env, name: []const u8, argument: A
             switch (current.types.spec(overload.params[0])) {
                 .dyn, .type_param, .string => return false,
                 .wrapper => |inner| if (inner == current.types.builtins.string_type) return false,
+                .message => |message| if (types.wellKnownValues(message)) |values| {
+                    if (values == .dyn or values == .string) return false;
+                },
                 else => {},
             }
         }
@@ -1440,6 +1443,17 @@ test "a value is written by a name only when the root gives the name that meanin
     _ = try environment.addFunction("duration", false, &.{b.int_type}, b.duration_type, Pick.ofString);
     try environment.addVarTyped("span", b.duration_type);
     try expectWritten(&environment, &.{.{ "span", .{ .duration = .{ .seconds = 1, .nanos = 0 } } }}, "[span, q]", "[.duration(\"1s\"), q]");
+
+    // A host's `timestamp` of a well-known type that takes a string keeps the
+    // writer off it too.
+    for ([_][]const u8{ "google.protobuf.Any", "google.protobuf.Value", "google.protobuf.StringValue" }) |param| {
+        var taking = try env.Env.initDefault(std.testing.allocator);
+        defer taking.deinit();
+        try taking.addVarTyped("q", b.dyn_type);
+        try taking.addVarTyped("t", taking.types.builtins.timestamp_type);
+        _ = try taking.addFunction("timestamp", false, &.{try taking.types.messageOf(param)}, taking.types.builtins.timestamp_type, Pick.ofString);
+        try expectWritten(&taking, &.{.{ "t", epoch }}, "[t, q]", "[t, q]");
+    }
 }
 
 test "a message is written only when its literal builds the same message" {

@@ -76,10 +76,10 @@ pub fn matchOverload(comptime ErrorType: type, self: anytype, ref: env.Resolutio
     defer candidate_params.deinit();
     try candidate_params.ensureTotalCapacity(overload.params.len);
     for (overload.params) |param_ty| {
-        const param = try self.env.types.import(found.types, param_ty);
+        const param = try self.env.types.compiledType(found.types, param_ty);
         try candidate_params.append(try instantiateType(ErrorType, self, param, &instantiations));
     }
-    const result = try self.env.types.import(found.types, overload.result);
+    const result = try self.env.types.compiledType(found.types, overload.result);
     const candidate_result = try instantiateType(ErrorType, self, result, &instantiations);
 
     const mark = self.type_mappings.mark();
@@ -87,13 +87,13 @@ pub fn matchOverload(comptime ErrorType: type, self: anytype, ref: env.Resolutio
         if (!(try self.isAssignableType(expected, actual))) break;
         if (position >= overload.denoted_params.len) continue;
         const declared = overload.denoted_params[position] orelse continue;
-        const wanted = try instantiateType(ErrorType, self, try self.env.types.import(found.types, declared.type), &instantiations);
+        const wanted = try instantiateType(ErrorType, self, try self.env.types.compiledType(found.types, declared.type), &instantiations);
         const given = try denotedAt(ErrorType, self, arguments.at(self.ast, position), declared.depth) orelse break;
         if (!(try self.isAssignableType(wanted, given))) break;
     } else {
         var denotes: ?types.Denoted = null;
         if (overload.result_denoted) |declared| {
-            const ty = try instantiateType(ErrorType, self, try self.env.types.import(found.types, declared.type), &instantiations);
+            const ty = try instantiateType(ErrorType, self, try self.env.types.compiledType(found.types, declared.type), &instantiations);
             denotes = .{ .type = try self.substituteType(ty, false), .depth = declared.depth };
         }
         return .{
@@ -110,11 +110,11 @@ pub fn matchOverload(comptime ErrorType: type, self: anytype, ref: env.Resolutio
 /// argument with no `dyn` and no free type in it.
 fn alwaysFits(comptime ErrorType: type, self: anytype, scope: *const env.Env, overload: *const env.Overload, params: []const types.TypeRef) ErrorType!bool {
     for (overload.params, params) |declared, actual| {
-        switch (scope.types.spec(declared)) {
+        const param = try self.env.types.compiledType(scope.types, declared);
+        switch (self.env.types.spec(param)) {
             .dyn, .type_param => continue,
             else => {},
         }
-        const param = try self.env.types.import(scope.types, declared);
         if (param != try self.substituteType(actual, false) or !self.env.types.isExact(param)) return false;
     }
     return true;
@@ -165,7 +165,7 @@ pub fn instantiateType(comptime ErrorType: type, self: anytype, ty: types.TypeRe
 /// The result type of the overload at `ref`, as a type of the compile.
 pub fn overloadResult(self: anytype, ref: env.ResolutionRef) error{OutOfMemory}!types.TypeRef {
     const found = self.env.declaredOverload(ref);
-    return self.env.types.import(found.types, found.decl.result);
+    return self.env.types.compiledType(found.types, found.decl.result);
 }
 
 pub fn resolveUnaryOperator(self: anytype, index: ast.Index, op: ast.UnaryOp, operand: types.TypeRef) !?types.TypeRef {

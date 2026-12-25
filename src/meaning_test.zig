@@ -470,6 +470,160 @@ fn expectFit(environment: *cel.Env, activation: *const cel.Activation, name: []c
     try std.testing.expectError(error.NoMatchingOverload, cel.evaluate(gpa, &program, activation, .{}));
 }
 
+/// The well-known messages that a field can have, each with a literal.
+const well_known_messages = [_][2][]const u8{
+    .{ "Any", "google.protobuf.Any{type_url: 'type.googleapis.com/google.protobuf.Int64Value', value: b'\\x08\\x01'}" },
+    .{ "Value", "google.protobuf.Value{number_value: 1.0}" },
+    .{ "Struct", "google.protobuf.Struct{fields: {'a': true}}" },
+    .{ "ListValue", "google.protobuf.ListValue{values: [true]}" },
+    .{ "BoolValue", "google.protobuf.BoolValue{value: true}" },
+    .{ "BytesValue", "google.protobuf.BytesValue{value: b'a'}" },
+    .{ "DoubleValue", "google.protobuf.DoubleValue{value: 1.5}" },
+    .{ "FloatValue", "google.protobuf.FloatValue{value: 1.5}" },
+    .{ "Int32Value", "google.protobuf.Int32Value{value: 1}" },
+    .{ "Int64Value", "google.protobuf.Int64Value{value: 1}" },
+    .{ "UInt32Value", "google.protobuf.UInt32Value{value: 1u}" },
+    .{ "UInt64Value", "google.protobuf.UInt64Value{value: 1u}" },
+    .{ "StringValue", "google.protobuf.StringValue{value: 'a'}" },
+    .{ "Timestamp", "google.protobuf.Timestamp{seconds: 1}" },
+    .{ "Duration", "google.protobuf.Duration{seconds: 1}" },
+};
+
+/// Declares for each well-known message `X` of `well_known_messages` the
+/// variable `vX`, the function `pX(X)`, and in the message `M` the fields `fX`
+/// and `lX`, a list, as `cel.message` does, and `gX` as `addProtobufField`
+/// does.
+fn declareWellKnown(environment: *cel.Env) !void {
+    var buffer: [128]u8 = undefined;
+    _ = try environment.addMessage("M");
+    for (well_known_messages, 0..) |known, i| {
+        const full = try std.fmt.allocPrint(gpa, "google.protobuf.{s}", .{known[0]});
+        defer gpa.free(full);
+        const ty = try environment.types.messageOf(full);
+        try environment.addVarTyped(try std.fmt.bufPrint(&buffer, "v{s}", .{known[0]}), ty);
+        _ = try environment.addFunction(try std.fmt.bufPrint(&buffer, "p{s}", .{known[0]}), false, &.{ty}, environment.types.builtins.bool_type, yes);
+        try environment.addMessageField("M", try std.fmt.bufPrint(&buffer, "f{s}", .{known[0]}), ty);
+        try environment.addMessageField("M", try std.fmt.bufPrint(&buffer, "l{s}", .{known[0]}), try environment.types.listOf(ty));
+        try environment.addProtobufField("M", try std.fmt.bufPrint(&buffer, "g{s}", .{known[0]}), @intCast(i + 1), ty, .{ .singular = .{ .message = full } });
+    }
+}
+
+test "a well-known message is the type of its values wherever it is declared" {
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    try declareWellKnown(&environment);
+    const b = environment.types.builtins;
+    const null_value = try environment.types.messageOf("google.protobuf.NullValue");
+    try environment.addVarTyped("vNull", null_value);
+    _ = try environment.addFunction("pNull", false, &.{null_value}, b.bool_type, yes);
+
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try activation.put("vNull", .null);
+    var buffer: [1024]u8 = undefined;
+    for (well_known_messages) |known| {
+        const name, const literal = known;
+        var made = try cel.compile(gpa, &environment, literal);
+        defer made.deinit();
+        var held = try cel.evaluate(gpa, &made, &activation, .{});
+        defer held.deinit(gpa);
+        try activation.put(try std.fmt.bufPrint(&buffer, "v{s}", .{name}), held);
+
+        var sources: [4][]const u8 = undefined;
+        sources[0] = literal;
+        sources[1] = try std.fmt.allocPrint(gpa, "v{s}", .{name});
+        sources[2] = try std.fmt.allocPrint(gpa, "M{{f{s}: v{s}}}.f{s}", .{ name, name, name });
+        sources[3] = try std.fmt.allocPrint(gpa, "M{{l{s}: [v{s}]}}.l{s}[0]", .{ name, name, name });
+        defer for (sources[1..]) |source| gpa.free(source);
+        for (sources) |source| {
+            const expression = try std.fmt.bufPrint(&buffer, "p{0s}({1s}) && M{{f{0s}: {1s}}}.f{0s} == v{0s} && M{{g{0s}: {1s}}}.g{0s} == v{0s} && M{{l{0s}: [{1s}]}}.l{0s}[0] == v{0s} && {1s} == v{0s}", .{ name, source });
+            try expectBool(&environment, &activation, expression, true);
+        }
+    }
+    for ([_][]const u8{
+        "pNull(vNull) && pNull(null) && pNull([vNull][0]) && vNull == null && [vNull, null][0] == null",
+        // The declaration keeps the message, whose name says how a field is
+        // encoded.
+        "type(M{fValue: 1}.fValue) == double",
+        "M{}.fInt64Value == null && M{}.gUInt64Value == null",
+    }) |source| try expectBool(&environment, &activation, source, true);
+
+    var narrow = try cel.compile(gpa, &environment, "M{fInt32Value: 3000000000}");
+    defer narrow.deinit();
+    try std.testing.expectError(error.Overflow, cel.evaluate(gpa, &narrow, &activation, .{}));
+
+    for ([_]struct { anyerror, []const u8 }{
+        .{ error.InvalidMessageField, "M{fStruct: null}" },
+        .{ error.InvalidMessageField, "M{fListValue: null}" },
+        .{ error.InvalidCall, "pStruct(null)" },
+        .{ error.InvalidSelectOperand, "google.protobuf.Int64Value{value: 1}.value" },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case[1]});
+        try std.testing.expectError(case[0], cel.compile(gpa, &environment, case[1]));
+    }
+
+    var from_struct = try cel.compile(gpa, &environment, "vUInt64Value == 5u");
+    defer from_struct.deinit();
+    var result = try from_struct.evaluate(gpa, .{ .vUInt64Value = @as(i64, 5) }, .{});
+    defer result.deinit(gpa);
+    try std.testing.expect(result.bool);
+}
+
+test "an operator of a host takes the type of the values, not a well-known message" {
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    for ([_][]const u8{ "Any", "Value", "Struct", "ListValue", "NullValue", "Int64Value" }) |name| {
+        errdefer std.debug.print("type: {s}\n", .{name});
+        const full = try std.fmt.allocPrint(gpa, "google.protobuf.{s}", .{name});
+        defer gpa.free(full);
+        const ty = try environment.types.messageOf(full);
+        try std.testing.expectError(error.InvalidOperator, environment.addUnaryOperator(.negate, ty, b.string_type, says("host")));
+        try std.testing.expectError(error.InvalidOperator, environment.addBinaryOperator(.add, b.int_type, try environment.types.listOf(ty), b.string_type, says("host")));
+    }
+    _ = try environment.addUnaryOperator(.negate, b.timestamp_type, b.string_type, says("host"));
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try expectBool(&environment, &activation, "-timestamp(0) == 'host'", true);
+}
+
+test "the first of two overloads that a value fits runs" {
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    const t = environment.types;
+    const b = t.builtins;
+    const m = try environment.addMessage("t.M");
+    const any = try t.messageOf("google.protobuf.Any");
+    const map = try t.mapOf(b.string_type, b.dyn_type);
+    const structure = try t.messageOf("google.protobuf.Struct");
+    const int32 = try t.messageOf("google.protobuf.Int32Value");
+    const int64 = try t.messageOf("google.protobuf.Int64Value");
+    try environment.addVarTyped("i", int64);
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try activation.put("i", int(1));
+    const cases = [_]struct { name: []const u8, first: cel.TypeRef, second: cel.TypeRef, argument: []const u8, result: cel.TypeRef }{
+        .{ .name = "a", .first = any, .second = b.int_type, .argument = "1", .result = b.string_type },
+        .{ .name = "b", .first = b.int_type, .second = any, .argument = "1", .result = b.string_type },
+        .{ .name = "c", .first = any, .second = m, .argument = "t.M{}", .result = b.string_type },
+        .{ .name = "d", .first = int32, .second = int64, .argument = "i", .result = b.string_type },
+        .{ .name = "e", .first = int64, .second = int32, .argument = "1", .result = b.dyn_type },
+        .{ .name = "g", .first = structure, .second = map, .argument = "{'a': 1}", .result = b.dyn_type },
+        .{ .name = "h", .first = map, .second = structure, .argument = "{'a': dyn(1)}", .result = b.dyn_type },
+    };
+    var buffer: [64]u8 = undefined;
+    for (cases) |case| {
+        errdefer std.debug.print("function: {s}\n", .{case.name});
+        _ = try environment.addFunction(case.name, false, &.{case.first}, b.string_type, says("first"));
+        _ = try environment.addFunction(case.name, false, &.{case.second}, b.bool_type, says("second"));
+        const source = try std.fmt.bufPrint(&buffer, "{s}({s}) == 'first'", .{ case.name, case.argument });
+        try expectBool(&environment, &activation, source, true);
+        var program = try cel.compile(gpa, &environment, source[0 .. source.len - " == 'first'".len]);
+        defer program.deinit();
+        try std.testing.expectEqual(case.result, program.result_type);
+    }
+}
+
 test "the types that the static rules of cel-go accept compile" {
     var environment = try cel.Env.init(gpa, &.{cel.withLibrary(cel.lists)});
     defer environment.deinit();

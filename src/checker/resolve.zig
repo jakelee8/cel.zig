@@ -61,20 +61,21 @@ pub fn lookupName(comptime ErrorType: type, self: anytype, name: []const u8, abs
         const as_written = full.len == name.len and environment.standsForItself(name, absolute);
         const denoted = switch (findDeclaration(environment, full, as_written) orelse continue) {
             .variable => |found| {
-                const spec = found.types.spec(found.type);
-                const inner = if (spec == .wrapper) found.types.spec(spec.wrapper) else spec;
+                const ty = try provider.compiledType(found.types, found.type);
+                const spec = provider.spec(ty);
+                const inner = if (spec == .wrapper) provider.spec(spec.wrapper) else spec;
                 entry.found = .{ .variable = .{
                     .name = found.name,
                     .bool = spec == .bool,
                     .uint = inner == .uint,
                     .abbreviated = if (environment.standsForItself(name, absolute)) 0 else @intCast(name.len),
                 } };
-                return .{ .type = try provider.import(found.types, found.type), .entry = entry };
+                return .{ .type = ty, .entry = entry };
             },
             .constant => |ref| {
                 const constant = environment.findConst(full).?;
                 entry.found = .{ .constant = ref };
-                return .{ .type = try provider.import(constant.types, constant.decl.ty), .entry = entry };
+                return .{ .type = try provider.compiledType(constant.types, constant.decl.ty), .entry = entry };
             },
             .builtin => |builtin_type| blk: {
                 entry.found = .{ .type_name = @tagName(builtin_type) };
@@ -82,7 +83,7 @@ pub fn lookupName(comptime ErrorType: type, self: anytype, name: []const u8, abs
             },
             .message => |decl| blk: {
                 entry.found = .{ .type_name = decl.name };
-                break :blk try provider.messageOf(decl.name);
+                break :blk try provider.compiledType(provider, try provider.messageOf(decl.name));
             },
         };
         return .{ .type = provider.builtins.type_type, .denotes = .{ .type = denoted }, .entry = entry };

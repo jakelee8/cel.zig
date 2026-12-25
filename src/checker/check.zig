@@ -409,7 +409,7 @@ const UncheckedCompiler = struct {
         const name = try resolve.joinNameRefInto(parser.Error, c, msg.name, &storage, small[0..]);
         const desc = try c.env.lookupMessageScoped(c.allocator, name, msg.name.absolute) orelse return c.env.types.builtins.dyn_type;
         try c.record(index, .{ .found = .{ .type_name = desc.name } });
-        return c.env.types.messageOf(desc.name);
+        return c.env.types.compiledType(c.env.types, try c.env.types.messageOf(desc.name));
     }
 
     fn walkIdent(self: *UncheckedCompiler, index: ast.Index, name_ref: ast.NameRef) parser.Error!types.TypeRef {
@@ -537,7 +537,7 @@ const UncheckedCompiler = struct {
         if (c.env.enum_mode != .strong or args.len != 1) return null;
         const found = try c.env.findEnumScoped(c.allocator, name, absolute) orelse return null;
         c.resolutions[@backingInt(index)] = .{ .enum_ctor = found.decl.name };
-        return try c.env.types.import(found.types, found.decl.ty);
+        return try c.env.types.compiledType(found.types, found.decl.ty);
     }
 
     /// `Checker.resolveFunction` over the types that the tree shows. A match of
@@ -1129,7 +1129,7 @@ const Checker = struct {
     /// The type of a field of the message, as a type of the compile.
     fn fieldType(self: *Checker, found: env.Declared(*const schema.MessageDecl), name: strings.StringTable.Id) Error!types.TypeRef {
         const field = found.decl.lookupField(self.ast.strings.get(name)) orelse return Error.UnknownMessageField;
-        return self.env.types.import(found.types, field.ty);
+        return self.env.types.compiledType(found.types, field.ty);
     }
 
     fn checkCall(self: *Checker, index: ast.Index, call: ast.Call) Error!types.TypeRef {
@@ -1155,7 +1155,7 @@ const Checker = struct {
         }
         if (self.env.enum_mode == .strong) {
             if (try self.env.findEnumScoped(self.allocator, joined_name, call.name.absolute)) |found| {
-                return self.checkEnumCtor(index, call.args, try self.env.types.import(found.types, found.decl.ty));
+                return self.checkEnumCtor(index, call.args, try self.env.types.compiledType(found.types, found.decl.ty));
             }
         }
 
@@ -1217,6 +1217,8 @@ const Checker = struct {
             }
             // A receiver function has no container scope.
             dynamic = try findDynamicFunction(self.env, self.allocator, name, absolute or receiver_style, receiver_style, read);
+            // A matcher can name a declared type as its result.
+            if (dynamic) |*matched| matched.result = try self.env.types.compiledType(self.env.types, matched.result);
             if (found.len != 0) self.type_mappings.rollback(mark);
         }
 
@@ -1318,7 +1320,7 @@ const Checker = struct {
                 defer self.allocator.free(qualified.text);
                 if (self.env.enum_mode == .strong) {
                     if (try self.env.findEnumScoped(self.allocator, qualified.text, qualified.absolute)) |found| {
-                        return self.checkEnumCtor(index, call.args, try self.env.types.import(found.types, found.decl.ty));
+                        return self.checkEnumCtor(index, call.args, try self.env.types.compiledType(found.types, found.decl.ty));
                     }
                 }
                 try self.checkArgs(call.args, &args);
@@ -1397,13 +1399,13 @@ const Checker = struct {
                 try self.checkOptionalLiteralElement(true, field_init.value)
             else
                 try self.check(field_init.value);
-            const field_ty = try self.env.types.import(found.types, field.ty);
+            const field_ty = try self.env.types.compiledType(found.types, field.ty);
             if (!try self.isFieldAssignmentValid(field_ty, field.encoding, expr_ty)) {
                 return Error.InvalidMessageField;
             }
         }
 
-        return self.env.types.messageOf(desc.name);
+        return self.env.types.compiledType(self.env.types, try self.env.types.messageOf(desc.name));
     }
 
     fn checkOptionalLiteralElement(self: *Checker, optional: bool, value_index: ast.Index) Error!types.TypeRef {

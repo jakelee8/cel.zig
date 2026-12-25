@@ -1841,23 +1841,20 @@ fn named(arg: value.Value, name: []const u8) bool {
 /// `accepts` for a message type. A well-known type takes the values that
 /// cel-go declares it as.
 fn acceptsMessage(name: []const u8, arg: value.Value) bool {
-    const prefix = "google.protobuf.";
-    if (!std.mem.startsWith(u8, name, prefix)) return named(arg, name);
-    const WellKnown = enum { Timestamp, Duration, Struct, ListValue, Value, Any, NullValue, BoolValue, BytesValue, DoubleValue, FloatValue, Int32Value, Int64Value, UInt32Value, UInt64Value, StringValue };
-    const known = std.meta.stringToEnum(WellKnown, name[prefix.len..]) orelse return named(arg, name);
-    return switch (known) {
-        .Timestamp => arg == .timestamp,
-        .Duration => arg == .duration,
-        .Struct => arg == .map,
-        .ListValue => arg == .list,
-        .Value, .Any => true,
-        .NullValue => arg == .null,
-        .BoolValue => arg == .null or arg == .bool,
-        .BytesValue => arg == .null or arg == .bytes,
-        .DoubleValue, .FloatValue => arg == .null or arg == .double,
-        .Int32Value, .Int64Value => arg == .null or arg == .int,
-        .UInt32Value, .UInt64Value => arg == .null or arg == .uint,
-        .StringValue => arg == .null or arg == .string,
+    const values = types.wellKnownValues(name) orelse return named(arg, name);
+    return switch (values) {
+        .dyn => true,
+        .null_type => arg == .null,
+        .map => arg == .map,
+        .list => arg == .list,
+        .bool => arg == .null or arg == .bool,
+        .bytes => arg == .null or arg == .bytes,
+        .double => arg == .null or arg == .double,
+        .int => arg == .null or arg == .int,
+        .uint => arg == .null or arg == .uint,
+        .string => arg == .null or arg == .string,
+        .timestamp => arg == .timestamp,
+        .duration => arg == .duration,
     };
 }
 
