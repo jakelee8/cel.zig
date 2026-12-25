@@ -748,7 +748,7 @@ Code that used an earlier version of the library has to expect these:
 - `optional.ofNonZeroValue` keeps `timestamp(0)` and `optional.of(false)`.
 - `==`, `!=`, `in`, `distinct`, the set functions and `optional.ofNonZeroValue` see the [unknown fields](#protobuf) of a message from the wire. A host that declares only a part of its schema meets this. `DynamicMessage.fields` of such a message has an entry with the empty name.
 - A declaration of a field with an empty name is the error `EmptyFieldName`.
-- `TypeProvider.messageOf` of a well-known message is the type of its values, as in cel-go: `Any` and `Value` are `dyn`, `Struct` is a map, `ListValue` a list, and a wrapper takes its value or `null`. So a field, variable or parameter of the type `Any` takes every value, which changes `FieldDecl.ty` and `Program.result_type`. Two overloads that differ only by `Struct` and a map of strings to `dyn`, or by `ListValue` and a list of `dyn`, are the same, and the first one runs.
+- A field declared with the type `google.protobuf.Any` or `google.protobuf.Value`, also in a list or a map, has the type `dyn`, which changes `FieldDecl.ty` and `Program.result_type`.
 - The parser groups an `&&` or `||` chain so that its tree is as low as the operands allow. Unparsed text writes the chain without parentheses, and a number before a call, select or index in them: `(5).f()`. The parentheses of a number count no nesting.
 - A minus and a number are one literal, as in cel-go: `-5.f()` is `(-5).f()`, where it was `-(5.f())`, and `-5` is one `literal_int` node.
 - `proto.hasExt` is false for a declared field without presence that holds its default, and `proto.getExt` of a declared field that is not set gives its default.
@@ -805,7 +805,7 @@ Two results differ from Go. `getEscapedPath` keeps each `%XX` of the text, so th
 Descriptor-driven protobuf support:
 
 - Message types and field selection with proto2/proto3 presence semantics
-- Well-known types: `Any`, `Struct`, `Value`, `ListValue`, `Timestamp`, `Duration`. A field of the type `Any` or `Value` takes every value, one of the type `Struct` a map, and one of the type `ListValue` a list
+- Well-known types: `Any`, `Struct`, `Value`, `ListValue`, `Timestamp`, `Duration`. A field of the message type `Any` or `Value` takes every value. The checker refuses a map in a field that is declared with the message type `Struct`, a list for `ListValue` and a scalar for a wrapper, so declare such a field with `addProtobufField`, the encoding of the message and the type `mapOf(string, dyn)`, `listOf(dyn)` or `wrapperOf(...)`
 - Wrapper types: `BoolValue`, `Int32Value`, `Int64Value`, `UInt32Value`, `UInt64Value`, `FloatValue`, `DoubleValue`, `StringValue`, `BytesValue`
 - Proto2 extensions via `proto.hasExt` and `proto.getExt`
 

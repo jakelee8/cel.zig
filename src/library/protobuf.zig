@@ -1832,15 +1832,28 @@ fn installEqualityTypes(environment: *env.Env) !void {
     try add(environment, "t.M", "any", 9, any, .{ .singular = .{ .message = "google.protobuf.Any" } });
     try add(environment, "t.M", "anys", 11, try environment.types.mapOf(t.string_type, any), .{ .map = .{ .key = .string, .value = .{ .message = "google.protobuf.Any" } } });
     try add(environment, "t.M", "v", 12, try environment.types.messageOf("google.protobuf.Value"), .{ .singular = .{ .message = "google.protobuf.Value" } });
-    for ([_][]const u8{ "st", "lv", "iv" }, [_][]const u8{ "google.protobuf.Struct", "google.protobuf.ListValue", "google.protobuf.Int64Value" }, 13..) |name, message, number| {
-        try add(environment, "t.M", name, @intCast(number), try environment.types.messageOf(message), .{ .singular = .{ .message = message } });
-    }
     // A declared default, so the field is compared as it is held.
     try environment.addProtobufFieldWithOptions("t.M", "z", 10, t.int_type, .{ .singular = .{ .scalar = .int64 } }, .implicit, .{ .int = 0 });
     try environment.addVarTyped("m", t.dyn_type);
     try environment.addLibrary(@import("set_ext.zig").set_library);
     try environment.addLibrary(@import("json_ext.zig").json_library);
     try environment.addLibrary(@import("stdlib_ext.zig").proto_library);
+}
+
+test "a message option with a field of Any or Value takes every value" {
+    const cel = @import("../cel.zig");
+    const any = comptime cel.ObjectType("google.protobuf.Any");
+    var environment = try cel.Env.init(std.testing.allocator, &.{cel.message("t.M", &.{
+        cel.field("a", any),
+        cel.field("l", comptime cel.ListType(any)),
+        cel.field("v", cel.ObjectType("google.protobuf.Value")),
+    })});
+    defer environment.deinit();
+    var program = try environment.compile("t.M{a: t.M{v: 1}}.a.v == 1.0 && t.M{l: [t.M{}, 2]}.l[1] == 2 && !has(t.M{}.a)");
+    defer program.deinit();
+    var result = try program.evaluate(std.testing.allocator, .{}, .{});
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(result.bool);
 }
 
 test "messages are equal by the fields that are present" {
@@ -1869,11 +1882,6 @@ test "messages are equal by the fields that are present" {
         // In an Any, from a literal and from the wire, where the last value wins.
         "t.M{any: t.M{n: 0}} == t.M{any: t.M{}}",
         "t.M{any: t.M{n: 1}}.any.n == 1 && t.M{any: 1}.any == 1 && t.M{anys: {'k': t.M{n: 1}}}.anys.k.n == 1",
-        "t.M{st: {'a': 1}}.st.a == 1 && t.M{lv: [1]}.lv == [1] && t.M{iv: 1}.iv == 1 && t.M{iv: null} == t.M{}",
-        // A field, a literal and a variable of one well-known type fit each other.
-        "t.M{st: google.protobuf.Struct{fields: {'a': 1}}} == t.M{st: {'a': 1}} && t.M{lv: google.protobuf.ListValue{values: [1]}}.lv == [1]",
-        "t.M{iv: google.protobuf.Int64Value{value: 1}} == t.M{iv: 1}",
-        "[t.M{iv: 1}].all(x, t.M{iv: x.iv} == x && x.iv in [google.protobuf.Int64Value{value: 1}])",
         "t.M{v: [1]}.v[0] == 1 && t.M{?v: optional.of('a')}.v == 'a'",
         "dyn(" ++ packed_m ++ "b'\\x08\\x00'}) == t.M{}",
         "dyn(" ++ packed_m ++ "b'\\x08\\x05\\x08\\x00'}) == t.M{}",

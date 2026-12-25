@@ -413,7 +413,7 @@ test "the values of the arguments pick the overload" {
     }
 }
 
-test "a parameter of each well-known type accepts its values" {
+test "a parameter of each well-known type accepts its values at run time" {
     var environment = try cel.Env.initDefault(gpa);
     defer environment.deinit();
     const t = &environment.types.builtins;
@@ -442,10 +442,6 @@ test "a parameter of each well-known type accepts its values" {
         const param = try environment.types.messageOf(case.param);
         _ = try environment.addFunction(case.name, false, &.{param}, t.bool_type, yes);
         try expectFit(&environment, &activation, case.name, case.fits, case.refused);
-        // The checker knows the same type. The enum NullValue is an int to it.
-        if (std.mem.eql(u8, case.name, "nv")) continue;
-        var buffer: [64]u8 = undefined;
-        try expectBool(&environment, &activation, try std.fmt.bufPrint(&buffer, "{s}({s})", .{ case.name, case.fits }), true);
     }
     const others = [_]struct { name: []const u8, param: cel.TypeRef, fits: []const u8, refused: []const u8 }{
         .{ .name = "ty", .param = t.type_type, .fits = "int", .refused = "1" },
