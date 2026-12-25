@@ -881,10 +881,12 @@ const Checker = struct {
     }
 
     /// The type of a binary operator on operands of these types. Records the
-    /// overload that it runs when that is a host's: one for `==` or `!=`, one
-    /// for a `+` of strings or bytes with a wrapper, and else one that the
-    /// built-in rule rejects the operands for. A host's overload is found by
-    /// the types as they are, the built-in rule reads a wrapper as its scalar.
+    /// overload that it runs when that is a host's: one for `==` or `!=`, for
+    /// a `+` of strings or bytes with a wrapper, for an order of numbers of
+    /// two types or for an `in` whose value and element types differ with no
+    /// `dyn`, before the built-in rule, and else one that this rule rejects the
+    /// operands for. A host's overload is found by the types as they are, the
+    /// built-in rule reads a wrapper as its scalar.
     fn binaryType(self: *Checker, index: ast.Index, op: ast.BinaryOp, given_lhs: types.TypeRef, given_rhs: types.TypeRef) Error!types.TypeRef {
         const lhs = self.env.types.readType(given_lhs);
         const rhs = self.env.types.readType(given_rhs);
