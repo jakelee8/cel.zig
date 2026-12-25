@@ -3,8 +3,8 @@ module celzig/parser_corpus
 go 1.26.10
 
 require (
-	cel.dev/cel-go v0.31.0
-	cel.dev/cel-go/ext/semver v0.0.0
+	cel.dev/cel-go v0.33.1-0.20261222010158-6b38501e4ad6
+	cel.dev/cel-go/ext/semver v0.0.0-20261222010158-6b38501e4ad6
 	google.golang.org/protobuf v1.36.10
 )
 
@@ -18,7 +18,3 @@ require (
 	google.golang.org/genproto/googleapis/api v0.0.0-20240826202546-f6391c0de4c7 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20240826202546-f6391c0de4c7 // indirect
 )
-
-replace cel.dev/cel-go => ../../.cache/cel-go
-
-replace cel.dev/cel-go/ext/semver => ../../.cache/cel-go/ext/semver

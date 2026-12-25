@@ -1,14 +1,10 @@
 // Command parser_corpus writes the tables of texts with Go's results that the
 // parsers of data are tested with: src/library/go_NAME.zig for each NAME.
 //
-// The reference is cel-go 6b38501, and for the functions of Kubernetes that
-// cel-go does not have, net/url of this Go. Fetch cel-go once, at the root of
-// the repository:
+// The reference is the version of cel-go in go.mod, and for the functions of
+// Kubernetes that cel-go does not have, net/url of this Go.
 //
-//	sh tools/conformance/fetch.sh .cache/cel-go https://github.com/google/cel-go \
-//		6b38501e4ad6e608a18ddaef3f261ae55ce7905b .cache/cel-go.stamp
-//
-// Then, in this directory: go run . NAME > ../../src/library/go_NAME.zig
+// In this directory: go run . NAME > ../../src/library/go_NAME.zig
 package main
 
 import (
