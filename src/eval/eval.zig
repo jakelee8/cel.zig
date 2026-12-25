@@ -1838,27 +1838,11 @@ fn named(arg: value.Value, name: []const u8) bool {
     return std.mem.eql(u8, arg.typeName(), name);
 }
 
-/// `accepts` for a message type. A well-known type takes the values that
-/// cel-go declares it as.
+/// `accepts` for a message type. `TypeProvider.messageOf` gives each other
+/// well-known message the type of its values.
 fn acceptsMessage(name: []const u8, arg: value.Value) bool {
-    const prefix = "google.protobuf.";
-    if (!std.mem.startsWith(u8, name, prefix)) return named(arg, name);
-    const WellKnown = enum { Timestamp, Duration, Struct, ListValue, Value, Any, NullValue, BoolValue, BytesValue, DoubleValue, FloatValue, Int32Value, Int64Value, UInt32Value, UInt64Value, StringValue };
-    const known = std.meta.stringToEnum(WellKnown, name[prefix.len..]) orelse return named(arg, name);
-    return switch (known) {
-        .Timestamp => arg == .timestamp,
-        .Duration => arg == .duration,
-        .Struct => arg == .map,
-        .ListValue => arg == .list,
-        .Value, .Any => true,
-        .NullValue => arg == .null,
-        .BoolValue => arg == .null or arg == .bool,
-        .BytesValue => arg == .null or arg == .bytes,
-        .DoubleValue, .FloatValue => arg == .null or arg == .double,
-        .Int32Value, .Int64Value => arg == .null or arg == .int,
-        .UInt32Value, .UInt64Value => arg == .null or arg == .uint,
-        .StringValue => arg == .null or arg == .string,
-    };
+    if (std.mem.eql(u8, name, "google.protobuf.NullValue")) return arg == .null;
+    return named(arg, name);
 }
 
 /// How many of `fields` follow `prefix` and `root` to spell `variable`, all

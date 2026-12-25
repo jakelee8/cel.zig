@@ -1870,6 +1870,10 @@ test "messages are equal by the fields that are present" {
         "t.M{any: t.M{n: 0}} == t.M{any: t.M{}}",
         "t.M{any: t.M{n: 1}}.any.n == 1 && t.M{any: 1}.any == 1 && t.M{anys: {'k': t.M{n: 1}}}.anys.k.n == 1",
         "t.M{st: {'a': 1}}.st.a == 1 && t.M{lv: [1]}.lv == [1] && t.M{iv: 1}.iv == 1 && t.M{iv: null} == t.M{}",
+        // A field, a literal and a variable of one well-known type fit each other.
+        "t.M{st: google.protobuf.Struct{fields: {'a': 1}}} == t.M{st: {'a': 1}} && t.M{lv: google.protobuf.ListValue{values: [1]}}.lv == [1]",
+        "t.M{iv: google.protobuf.Int64Value{value: 1}} == t.M{iv: 1}",
+        "[t.M{iv: 1}].all(x, t.M{iv: x.iv} == x && x.iv in [google.protobuf.Int64Value{value: 1}])",
         "t.M{v: [1]}.v[0] == 1 && t.M{?v: optional.of('a')}.v == 'a'",
         "dyn(" ++ packed_m ++ "b'\\x08\\x00'}) == t.M{}",
         "dyn(" ++ packed_m ++ "b'\\x08\\x05\\x08\\x00'}) == t.M{}",

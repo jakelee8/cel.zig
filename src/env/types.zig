@@ -403,8 +403,32 @@ pub const TypeProvider = struct {
         } });
     }
 
+    /// The type of the message `text`. A well-known message is the type of its
+    /// values wherever its name is a type, as in cel-go: a field, a variable, a
+    /// parameter and a literal of it fit each other.
     pub fn messageOf(self: *TypeProvider, text: []const u8) !TypeRef {
-        return self.intern(.{ .message = text });
+        return try self.wellKnownType(text) orelse self.intern(.{ .message = text });
+    }
+
+    /// The type of the values of a well-known message. Null for any other
+    /// message, and for a timestamp and a duration, whose type is the message.
+    fn wellKnownType(self: *TypeProvider, name: []const u8) !?TypeRef {
+        const prefix = "google.protobuf.";
+        if (!std.mem.startsWith(u8, name, prefix)) return null;
+        const WellKnown = enum { Any, Value, Struct, ListValue, BoolValue, BytesValue, DoubleValue, FloatValue, Int32Value, Int64Value, UInt32Value, UInt64Value, StringValue };
+        const known = std.meta.stringToEnum(WellKnown, name[prefix.len..]) orelse return null;
+        const b = self.builtins;
+        return switch (known) {
+            .Any, .Value => b.dyn_type,
+            .Struct => try self.mapOf(b.string_type, b.dyn_type),
+            .ListValue => try self.listOf(b.dyn_type),
+            .BoolValue => try self.wrapperOf(b.bool_type),
+            .BytesValue => try self.wrapperOf(b.bytes_type),
+            .DoubleValue, .FloatValue => try self.wrapperOf(b.double_type),
+            .Int32Value, .Int64Value => try self.wrapperOf(b.int_type),
+            .UInt32Value, .UInt64Value => try self.wrapperOf(b.uint_type),
+            .StringValue => try self.wrapperOf(b.string_type),
+        };
     }
 
     pub fn enumOf(self: *TypeProvider, text: []const u8) !TypeRef {
@@ -748,38 +772,7 @@ pub const TypeProvider = struct {
             _ = try self.addMessage(message_name);
             return self.addProtobufFieldWithOptions(message_name, field_name, number, ty, encoding, presence, default_value);
         };
-        try self.messages.items[idx].addFieldWithDefault(field_name, number, try self.fieldType(ty), encoding, presence, default_value);
-    }
-
-    /// The type that a field declared with `ty` has: a well-known message, also
-    /// in a list or a map, is the type of its values, as in cel-go.
-    fn fieldType(self: *TypeProvider, ty: TypeRef) !TypeRef {
-        return switch (self.spec(ty)) {
-            .message => |name| try self.wellKnownType(name) orelse ty,
-            .list => |element| try self.listOf(try self.fieldType(element)),
-            .map => |map| try self.mapOf(map.key, try self.fieldType(map.value)),
-            else => ty,
-        };
-    }
-
-    /// The type of the values of a well-known message. Null for any other
-    /// message, and for a timestamp and a duration, whose type is the message.
-    fn wellKnownType(self: *TypeProvider, name: []const u8) !?TypeRef {
-        const prefix = "google.protobuf.";
-        if (!std.mem.startsWith(u8, name, prefix)) return null;
-        const b = self.builtins;
-        const WellKnown = enum { Any, Value, Struct, ListValue, BoolValue, BytesValue, DoubleValue, FloatValue, Int32Value, Int64Value, UInt32Value, UInt64Value, StringValue };
-        return switch (std.meta.stringToEnum(WellKnown, name[prefix.len..]) orelse return null) {
-            .Any, .Value => b.dyn_type,
-            .Struct => try self.mapOf(b.string_type, b.dyn_type),
-            .ListValue => try self.listOf(b.dyn_type),
-            .BoolValue => try self.wrapperOf(b.bool_type),
-            .BytesValue => try self.wrapperOf(b.bytes_type),
-            .DoubleValue, .FloatValue => try self.wrapperOf(b.double_type),
-            .Int32Value, .Int64Value => try self.wrapperOf(b.int_type),
-            .UInt32Value, .UInt64Value => try self.wrapperOf(b.uint_type),
-            .StringValue => try self.wrapperOf(b.string_type),
-        };
+        try self.messages.items[idx].addFieldWithDefault(field_name, number, ty, encoding, presence, default_value);
     }
 
     /// The types of the fields are numbers of the provider that holds the
