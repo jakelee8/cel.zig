@@ -409,7 +409,7 @@ const UncheckedCompiler = struct {
         const name = try resolve.joinNameRefInto(parser.Error, c, msg.name, &storage, small[0..]);
         const desc = try c.env.lookupMessageScoped(c.allocator, name, msg.name.absolute) orelse return c.env.types.builtins.dyn_type;
         try c.record(index, .{ .found = .{ .type_name = desc.name } });
-        return c.env.types.messageOf(desc.name);
+        return c.env.types.compiledType(c.env.types, try c.env.types.messageOf(desc.name));
     }
 
     fn walkIdent(self: *UncheckedCompiler, index: ast.Index, name_ref: ast.NameRef) parser.Error!types.TypeRef {
@@ -537,7 +537,7 @@ const UncheckedCompiler = struct {
         if (c.env.enum_mode != .strong or args.len != 1) return null;
         const found = try c.env.findEnumScoped(c.allocator, name, absolute) orelse return null;
         c.resolutions[@backingInt(index)] = .{ .enum_ctor = found.decl.name };
-        return try c.env.types.import(found.types, found.decl.ty);
+        return try c.env.types.compiledType(found.types, found.decl.ty);
     }
 
     /// `Checker.resolveFunction` over the types that the tree shows. A match of
@@ -855,16 +855,16 @@ const Checker = struct {
     /// The type of a unary operator on an operand of `operand_ty`. Records the
     /// overload that it runs when that is a host's.
     fn unaryType(self: *Checker, index: ast.Index, op: ast.UnaryOp, operand_ty: types.TypeRef) Error!types.TypeRef {
-        const operand_base = self.unwrapWrapperType(operand_ty) orelse operand_ty;
+        const operand = self.env.types.readType(operand_ty);
         return switch (op) {
-            .logical_not => if (self.isBoolish(operand_ty))
+            .logical_not => if (self.isBoolish(operand))
                 self.env.types.builtins.bool_type
             else if (try self.resolveUnaryOperator(index, op, operand_ty)) |resolved|
                 resolved
             else
                 Error.InvalidUnaryOperand,
-            .negate => switch (self.env.types.spec(operand_base)) {
-                .int, .double => operand_base,
+            .negate => switch (self.env.types.spec(operand)) {
+                .int, .double => operand,
                 .dyn, .type_param => self.env.types.builtins.dyn_type,
                 else => if (try self.resolveUnaryOperator(index, op, operand_ty)) |resolved|
                     resolved
@@ -881,15 +881,17 @@ const Checker = struct {
     }
 
     /// The type of a binary operator on operands of these types. Records the
-    /// overload that it runs when that is a host's: one for `==` or `!=`, and
-    /// else one that the built-in rule rejects the operands for.
-    fn binaryType(self: *Checker, index: ast.Index, op: ast.BinaryOp, lhs: types.TypeRef, rhs: types.TypeRef) Error!types.TypeRef {
+    /// overload that it runs when that is a host's: one for `==` or `!=`, for
+    /// a `+` of strings or bytes with a wrapper, for an order of numbers of
+    /// two types or for an `in` whose value and element types differ with no
+    /// `dyn`, before the built-in rule, and else one that this rule rejects the
+    /// operands for. A host's overload is found by the types as they are, the
+    /// built-in rule reads a wrapper as its scalar.
+    fn binaryType(self: *Checker, index: ast.Index, op: ast.BinaryOp, given_lhs: types.TypeRef, given_rhs: types.TypeRef) Error!types.TypeRef {
+        const lhs = self.env.types.readType(given_lhs);
+        const rhs = self.env.types.readType(given_rhs);
         const lhs_spec = self.env.types.spec(lhs);
         const rhs_spec = self.env.types.spec(rhs);
-        const lhs_base = self.unwrapWrapperType(lhs) orelse lhs;
-        const rhs_base = self.unwrapWrapperType(rhs) orelse rhs;
-        const lhs_base_spec = self.env.types.spec(lhs_base);
-        const rhs_base_spec = self.env.types.spec(rhs_base);
 
         return switch (op) {
             // CEL's own: no overload replaces them.
@@ -897,29 +899,35 @@ const Checker = struct {
                 self.env.types.builtins.bool_type
             else
                 Error.InvalidBinaryOperand,
-            .equal, .not_equal => if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
+            .equal, .not_equal => if (try self.resolveBinaryOperator(index, op, given_lhs, given_rhs)) |resolved|
                 resolved
             else
                 self.env.types.builtins.bool_type,
             .less, .less_equal, .greater, .greater_equal => blk: {
-                if ((lhs_base == rhs_base and self.env.types.isSimpleComparable(lhs_base)) or lhs_spec == .dyn or rhs_spec == .dyn or lhs_base_spec == .dyn or rhs_base_spec == .dyn) {
+                if ((lhs == rhs and self.env.types.isSimpleComparable(lhs)) or lhs_spec == .dyn or rhs_spec == .dyn) {
                     break :blk self.env.types.builtins.bool_type;
                 }
-                if (try self.joinMatching(lhs_base, rhs_base, types.TypeProvider.isSimpleComparable) != null) {
+                if (try self.joinMatching(lhs, rhs, types.TypeProvider.isSimpleComparable) != null) {
                     break :blk self.env.types.builtins.bool_type;
                 }
-                if (lhs_base_spec == .type_param or rhs_base_spec == .type_param) break :blk self.env.types.builtins.bool_type;
-                if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved| break :blk resolved;
+                if (lhs_spec == .type_param or rhs_spec == .type_param) break :blk self.env.types.builtins.bool_type;
+                if (try self.resolveBinaryOperator(index, op, given_lhs, given_rhs)) |resolved| break :blk resolved;
                 // Numbers of different types compare, after a host's operator
                 // for them was asked.
-                if (self.env.types.isNumeric(lhs_base) and self.env.types.isNumeric(rhs_base)) break :blk self.env.types.builtins.bool_type;
+                if (self.env.types.isNumeric(lhs) and self.env.types.isNumeric(rhs)) break :blk self.env.types.builtins.bool_type;
                 break :blk Error.InvalidBinaryOperand;
             },
             .add => blk: {
-                if (lhs_base == rhs_base and self.env.types.isNumeric(lhs_base)) break :blk lhs_base;
-                if (lhs == rhs and (lhs_spec == .string or lhs_spec == .bytes or lhs_spec == .list)) break :blk lhs;
-                if (try self.joinMatching(lhs_base, rhs_base, types.TypeProvider.isNumeric)) |joined| break :blk joined;
-                if (lhs_base_spec == .type_param or rhs_base_spec == .type_param) break :blk self.env.types.builtins.dyn_type;
+                if (lhs == rhs and self.env.types.isNumeric(lhs)) break :blk lhs;
+                if (lhs == rhs and (lhs_spec == .string or lhs_spec == .bytes or lhs_spec == .list)) {
+                    // A host can have an operator for wrappers of text.
+                    if (lhs_spec != .list and (lhs != given_lhs or rhs != given_rhs)) {
+                        if (try self.resolveBinaryOperator(index, op, given_lhs, given_rhs)) |resolved| break :blk resolved;
+                    }
+                    break :blk lhs;
+                }
+                if (try self.joinMatching(lhs, rhs, types.TypeProvider.isNumeric)) |joined| break :blk joined;
+                if (lhs_spec == .type_param or rhs_spec == .type_param) break :blk self.env.types.builtins.dyn_type;
                 switch (lhs_spec) {
                     .list => |lhs_elem| switch (rhs_spec) {
                         .list => |rhs_elem| {
@@ -930,33 +938,33 @@ const Checker = struct {
                     },
                     else => {},
                 }
-                if (lhs_base == self.env.types.builtins.timestamp_type and rhs_base == self.env.types.builtins.duration_type) break :blk lhs_base;
-                if (lhs_base == self.env.types.builtins.duration_type and rhs_base == self.env.types.builtins.timestamp_type) break :blk rhs_base;
-                if (lhs_base == self.env.types.builtins.duration_type and rhs_base == self.env.types.builtins.duration_type) break :blk lhs_base;
-                if (lhs_spec == .dyn or rhs_spec == .dyn or lhs_base_spec == .dyn or rhs_base_spec == .dyn) break :blk self.env.types.builtins.dyn_type;
-                if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved| break :blk resolved;
+                if (lhs == self.env.types.builtins.timestamp_type and rhs == self.env.types.builtins.duration_type) break :blk lhs;
+                if (lhs == self.env.types.builtins.duration_type and rhs == self.env.types.builtins.timestamp_type) break :blk rhs;
+                if (lhs == self.env.types.builtins.duration_type and rhs == self.env.types.builtins.duration_type) break :blk lhs;
+                if (lhs_spec == .dyn or rhs_spec == .dyn) break :blk self.env.types.builtins.dyn_type;
+                if (try self.resolveBinaryOperator(index, op, given_lhs, given_rhs)) |resolved| break :blk resolved;
                 break :blk Error.InvalidBinaryOperand;
             },
             .subtract, .multiply, .divide, .remainder => blk: {
                 if (op == .subtract) {
-                    if (lhs_base == self.env.types.builtins.timestamp_type and rhs_base == self.env.types.builtins.timestamp_type) break :blk self.env.types.builtins.duration_type;
-                    if (lhs_base == self.env.types.builtins.timestamp_type and rhs_base == self.env.types.builtins.duration_type) break :blk lhs_base;
-                    if (lhs_base == self.env.types.builtins.duration_type and rhs_base == self.env.types.builtins.duration_type) break :blk lhs_base;
+                    if (lhs == self.env.types.builtins.timestamp_type and rhs == self.env.types.builtins.timestamp_type) break :blk self.env.types.builtins.duration_type;
+                    if (lhs == self.env.types.builtins.timestamp_type and rhs == self.env.types.builtins.duration_type) break :blk lhs;
+                    if (lhs == self.env.types.builtins.duration_type and rhs == self.env.types.builtins.duration_type) break :blk lhs;
                 }
-                if (lhs_base == rhs_base and self.env.types.isNumeric(lhs_base)) break :blk lhs_base;
-                if (try self.joinMatching(lhs_base, rhs_base, types.TypeProvider.isNumeric)) |joined| break :blk joined;
-                if (lhs_base_spec == .type_param or rhs_base_spec == .type_param) break :blk self.env.types.builtins.dyn_type;
-                if (lhs_spec == .dyn or rhs_spec == .dyn or lhs_base_spec == .dyn or rhs_base_spec == .dyn) break :blk self.env.types.builtins.dyn_type;
-                if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved| break :blk resolved;
+                if (lhs == rhs and self.env.types.isNumeric(lhs)) break :blk lhs;
+                if (try self.joinMatching(lhs, rhs, types.TypeProvider.isNumeric)) |joined| break :blk joined;
+                if (lhs_spec == .type_param or rhs_spec == .type_param) break :blk self.env.types.builtins.dyn_type;
+                if (lhs_spec == .dyn or rhs_spec == .dyn) break :blk self.env.types.builtins.dyn_type;
+                if (try self.resolveBinaryOperator(index, op, given_lhs, given_rhs)) |resolved| break :blk resolved;
                 break :blk Error.InvalidBinaryOperand;
             },
             .in_set => switch (rhs_spec) {
-                .list => |elem_ty| self.memberType(index, lhs, elem_ty, rhs),
-                .map => |m| self.memberType(index, lhs, m.key, rhs),
+                .list => |elem_ty| self.memberType(index, given_lhs, elem_ty, given_rhs),
+                .map => |m| self.memberType(index, given_lhs, m.key, given_rhs),
                 .dyn => self.env.types.builtins.bool_type,
                 // A value is no member of itself, whatever its type.
                 .type_param => if (lhs != rhs) self.env.types.builtins.bool_type else Error.InvalidBinaryOperand,
-                else => if (try self.resolveBinaryOperator(index, op, lhs, rhs)) |resolved|
+                else => if (try self.resolveBinaryOperator(index, op, given_lhs, given_rhs)) |resolved|
                     resolved
                 else
                     Error.InvalidBinaryOperand,
@@ -968,10 +976,11 @@ const Checker = struct {
     /// elements or keys have the type `member`.
     fn memberType(self: *Checker, index: ast.Index, lhs: types.TypeRef, member: types.TypeRef, rhs: types.TypeRef) Error!types.TypeRef {
         const bool_type = self.env.types.builtins.bool_type;
-        const lhs_spec = self.env.types.spec(lhs);
-        const member_spec = self.env.types.spec(member);
-        if (lhs == member or lhs_spec == .dyn or lhs_spec == .type_param or member_spec == .dyn or member_spec == .type_param or
-            (self.unwrapWrapperType(lhs) orelse lhs) == (self.unwrapWrapperType(member) orelse member)) return bool_type;
+        const read = self.env.types.readType(lhs);
+        const read_member = self.env.types.readType(member);
+        const lhs_spec = self.env.types.spec(read);
+        const member_spec = self.env.types.spec(read_member);
+        if (read == read_member or lhs_spec == .dyn or lhs_spec == .type_param or member_spec == .dyn or member_spec == .type_param) return bool_type;
         if (try self.resolveBinaryOperator(index, .in_set, lhs, rhs)) |resolved| return resolved;
         // Such as `[]` in a list of lists.
         const mark = self.type_mappings.mark();
@@ -1038,14 +1047,14 @@ const Checker = struct {
         );
 
         const first = self.ast.map_entries.items[range.start];
-        var key_ty = try self.check(first.key);
+        var key_ty = self.env.types.readType(try self.check(first.key));
         var val_ty = try self.checkOptionalLiteralElement(first.optional, first.value);
         if (!self.isValidMapKey(key_ty)) return Error.InvalidMapKeyType;
 
         var i: usize = 1;
         while (i < range.len) : (i += 1) {
             const entry = self.ast.map_entries.items[range.start + i];
-            const next_key = try self.check(entry.key);
+            const next_key = self.env.types.readType(try self.check(entry.key));
             const next_value = try self.checkOptionalLiteralElement(entry.optional, entry.value);
             if (!self.isValidMapKey(next_key)) return Error.InvalidMapKeyType;
             key_ty = try self.joinTypes(key_ty, next_key);
@@ -1061,7 +1070,8 @@ const Checker = struct {
         return self.indexType(target_ty, index_ty, access.optional);
     }
 
-    pub fn indexType(self: *Checker, target_ty: types.TypeRef, index_ty: types.TypeRef, optional: bool) Error!types.TypeRef {
+    pub fn indexType(self: *Checker, target_ty: types.TypeRef, given_index: types.TypeRef, optional: bool) Error!types.TypeRef {
+        const index_ty = self.env.types.readType(given_index);
         const optional_inner = self.optionalInnerType(target_ty);
         const base_ty = optional_inner orelse target_ty;
         // An index that nothing has typed, such as an element of `[]`, fits.
@@ -1072,7 +1082,7 @@ const Checker = struct {
             else
                 Error.InvalidIndexOperand,
             .map => |m| if (m.key == self.env.types.builtins.dyn_type or
-                index_ty == m.key or
+                index_ty == self.env.types.readType(m.key) or
                 self.env.types.spec(m.key) == .type_param or
                 self.env.types.spec(index_ty) == .dyn or untyped)
                 m.value
@@ -1105,7 +1115,7 @@ const Checker = struct {
         const optional_inner = self.optionalInnerType(target_ty);
         const base_ty = optional_inner orelse target_ty;
         const result_ty = try switch (self.env.types.spec(base_ty)) {
-            .map => |m| if (m.key == self.env.types.builtins.string_type or self.env.types.spec(m.key) == .dyn or self.env.types.spec(m.key) == .type_param)
+            .map => |m| if (self.env.types.readType(m.key) == self.env.types.builtins.string_type or self.env.types.spec(m.key) == .dyn or self.env.types.spec(m.key) == .type_param)
                 m.value
             else
                 Error.InvalidSelectOperand,
@@ -1129,7 +1139,7 @@ const Checker = struct {
     /// The type of a field of the message, as a type of the compile.
     fn fieldType(self: *Checker, found: env.Declared(*const schema.MessageDecl), name: strings.StringTable.Id) Error!types.TypeRef {
         const field = found.decl.lookupField(self.ast.strings.get(name)) orelse return Error.UnknownMessageField;
-        return self.env.types.import(found.types, field.ty);
+        return self.env.types.compiledType(found.types, field.ty);
     }
 
     fn checkCall(self: *Checker, index: ast.Index, call: ast.Call) Error!types.TypeRef {
@@ -1155,7 +1165,7 @@ const Checker = struct {
         }
         if (self.env.enum_mode == .strong) {
             if (try self.env.findEnumScoped(self.allocator, joined_name, call.name.absolute)) |found| {
-                return self.checkEnumCtor(index, call.args, try self.env.types.import(found.types, found.decl.ty));
+                return self.checkEnumCtor(index, call.args, try self.env.types.compiledType(found.types, found.decl.ty));
             }
         }
 
@@ -1168,7 +1178,7 @@ const Checker = struct {
     /// A call of a strong enum's name converts its argument to the enum.
     fn checkEnumCtor(self: *Checker, index: ast.Index, args: ast.Range, enum_ty: types.TypeRef) Error!types.TypeRef {
         if (args.len != 1) return Error.InvalidCall;
-        const arg_ty = try self.check(self.ast.expr_ranges.items[args.start]);
+        const arg_ty = self.env.types.readType(try self.check(self.ast.expr_ranges.items[args.start]));
         if (arg_ty != self.env.types.builtins.int_type and
             arg_ty != self.env.types.builtins.string_type and
             self.env.types.spec(arg_ty) != .dyn)
@@ -1205,18 +1215,20 @@ const Checker = struct {
         var dynamic: ?env.DynamicResolution = null;
         if (!hidden) {
             const mark = self.type_mappings.mark();
-            // A matcher reads what each type is and binds none.
+            // A matcher reads what each type is, and binds none.
             var bound = InlineList(types.TypeRef, 8).init(self.allocator);
             defer bound.deinit();
             var read = params;
             for (params) |param| {
-                if (!self.env.types.holdsTypeParam(param)) continue;
-                for (params) |each| try bound.append(try self.boundType(each));
+                if (!self.env.types.holdsTypeParam(param) and self.env.types.spec(param) != .wrapper) continue;
+                for (params) |each| try bound.append(self.env.types.readType(try self.boundType(each)));
                 read = bound.items();
                 break;
             }
             // A receiver function has no container scope.
             dynamic = try findDynamicFunction(self.env, self.allocator, name, absolute or receiver_style, receiver_style, read);
+            // A matcher can name a declared type as its result.
+            if (dynamic) |*matched| matched.result = try self.env.types.compiledType(self.env.types, matched.result);
             if (found.len != 0) self.type_mappings.rollback(mark);
         }
 
@@ -1318,7 +1330,7 @@ const Checker = struct {
                 defer self.allocator.free(qualified.text);
                 if (self.env.enum_mode == .strong) {
                     if (try self.env.findEnumScoped(self.allocator, qualified.text, qualified.absolute)) |found| {
-                        return self.checkEnumCtor(index, call.args, try self.env.types.import(found.types, found.decl.ty));
+                        return self.checkEnumCtor(index, call.args, try self.env.types.compiledType(found.types, found.decl.ty));
                     }
                 }
                 try self.checkArgs(call.args, &args);
@@ -1397,13 +1409,13 @@ const Checker = struct {
                 try self.checkOptionalLiteralElement(true, field_init.value)
             else
                 try self.check(field_init.value);
-            const field_ty = try self.env.types.import(found.types, field.ty);
+            const field_ty = try self.env.types.compiledType(found.types, field.ty);
             if (!try self.isFieldAssignmentValid(field_ty, field.encoding, expr_ty)) {
                 return Error.InvalidMessageField;
             }
         }
 
-        return self.env.types.messageOf(desc.name);
+        return self.env.types.compiledType(self.env.types, try self.env.types.messageOf(desc.name));
     }
 
     fn checkOptionalLiteralElement(self: *Checker, optional: bool, value_index: ast.Index) Error!types.TypeRef {
@@ -1422,10 +1434,6 @@ const Checker = struct {
 
     pub fn isBoolish(self: *Checker, ref: types.TypeRef) bool {
         return typing.isBoolish(self, ref);
-    }
-
-    fn unwrapWrapperType(self: *Checker, ref: types.TypeRef) ?types.TypeRef {
-        return typing.unwrapWrapperType(self, ref);
     }
 
     fn joinTypes(self: *Checker, previous: types.TypeRef, current: types.TypeRef) Error!types.TypeRef {

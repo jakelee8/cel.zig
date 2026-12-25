@@ -170,8 +170,13 @@ pub const Program = struct {
         return self.node_types[@backingInt(index)];
     }
 
+    /// The provider of the types that `nodeType` gives.
+    pub fn typeProvider(self: *const Program) *const types.TypeProvider {
+        return if (self.type_overlay) |*overlay| overlay else self.env.types;
+    }
+
     pub fn typeSpec(self: *const Program, ref: types.TypeRef) types.TypeSpec {
-        return if (self.type_overlay) |*overlay| overlay.spec(ref) else self.env.types.spec(ref);
+        return self.typeProvider().spec(ref);
     }
 
     /// What the result denotes, when it is a type value and a checked compile
@@ -190,7 +195,7 @@ pub const Program = struct {
 
     /// The text of a type of a node, which the caller owns.
     pub fn formatType(self: *const Program, allocator: std.mem.Allocator, ref: types.TypeRef) std.mem.Allocator.Error![]u8 {
-        return formatTypeRef(allocator, if (self.type_overlay) |*overlay| overlay else self.env.types, ref);
+        return formatTypeRef(allocator, self.typeProvider(), ref);
     }
 
     /// Drops the prepared argument of the node, when it has one.

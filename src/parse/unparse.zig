@@ -4,8 +4,9 @@ const ast = @import("ast.zig");
 const parser = @import("parser.zig");
 const token = @import("token.zig");
 
-/// The tree as text. Its macros are expanded, so `cel.compileExpanded` reads
-/// the text of a program in an environment with host macros.
+/// The tree as text. Its macros are expanded, so in an environment with host
+/// macros `cel.compileExpanded` reads the text of a checked program, and
+/// `cel.compileExpandedUnchecked` that of an unchecked one.
 pub fn unparse(allocator: std.mem.Allocator, tree: *const ast.Ast) std.mem.Allocator.Error![]u8 {
     var writer = Writer{
         .allocator = allocator,

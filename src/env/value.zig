@@ -420,12 +420,15 @@ pub const Value = union(enum) {
     }
 
     /// A field that one message holds and the other does not makes no
-    /// difference when it has no presence and holds its default.
+    /// difference when it has no presence and holds its default. Such a
+    /// default is not on the wire, so it differs from every other value of the
+    /// field, also from one that equals it, such as -0.0 and 0.0.
     fn messageEql(meter: ?*limits.Meter, a: DynamicMessage, b: DynamicMessage) limits.Error!bool {
         if (!try bytesEql(meter, a.name, b.name)) return false;
         var shared: usize = 0;
         for (a.fields.items) |field| {
             if (try fieldNamed(meter, b.fields.items, field.name)) |other| {
+                if (field.implicit and other.implicit and field.value.isProto3Default() != other.value.isProto3Default()) return false;
                 if (!try field.value.equalMetered(meter, other.value)) return false;
                 shared += 1;
             } else if (!field.standsForAbsent()) return false;

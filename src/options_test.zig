@@ -271,6 +271,7 @@ test "homogeneous literals, the cases of cel-go" {
         cel.validators(&.{validate.homogeneousLiterals}),
     });
     defer environment.deinit();
+    try environment.addVarTyped("iv", try environment.types.messageOf("google.protobuf.Int64Value"));
 
     const passes = [_][]const u8{
         "name in ['hello', 'world']",
@@ -289,6 +290,11 @@ test "homogeneous literals, the cases of cel-go" {
         "'%s %s'.format([1, 'a'])",
         "'%s'.format([[{1: 2, 'a': 'b'}]])",
         "cel.block([1, 'a'], cel.index(0))",
+        // A wrapper is read as its scalar, at each depth.
+        "[iv, 1]",
+        "[1, iv]",
+        "[[iv], [1]]",
+        "{'a': iv, 'b': 1}",
     };
     for (passes) |source| {
         var program = cel.compile(gpa, &environment, source) catch |err| {
@@ -754,6 +760,55 @@ test "compileExpanded reads written text without expanding it once more" {
         defer result.deinit(gpa);
         try std.testing.expect(!result.bool);
     }
+}
+
+fn saysListOfStrings(allocator: std.mem.Allocator, _: []const cel.Value) cel.env.EvalError!cel.Value {
+    return cel.value.string(allocator, "strings");
+}
+
+fn saysListOfInts(allocator: std.mem.Allocator, _: []const cel.Value) cel.env.EvalError!cel.Value {
+    return cel.value.string(allocator, "ints");
+}
+
+test "compileExpandedUnchecked reads the text of an unchecked program with its meaning" {
+    var environment = try cel.Env.init(gpa, &.{cel.variable("u", cel.BoolType)});
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    _ = try environment.addFunction("f", false, &.{try environment.types.listOf(b.string_type)}, b.string_type, saysListOfStrings);
+    _ = try environment.addFunction("f", false, &.{try environment.types.listOf(b.int_type)}, b.string_type, saysListOfInts);
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try activation.addUnknownVariable("u");
+
+    // The tree shows no element type of `filter`, so both functions are
+    // candidates, and the empty list fits the first. A checked compile knows a
+    // list of ints, which leaves the second.
+    var program = try cel.compileUnchecked(gpa, &environment, "f([1].filter(x, u)) == 'strings'");
+    defer program.deinit();
+    var partial = try cel.eval.residual.partialEvaluate(gpa, &program, &activation);
+    defer partial.deinit();
+
+    var full = cel.Activation.init(gpa);
+    defer full.deinit();
+    try full.put("u", .{ .bool = false });
+    for ([_]struct { *const fn (std.mem.Allocator, *cel.Env, []const u8) anyerror!cel.Program, bool }{
+        .{ expandedUnchecked, true },
+        .{ expandedChecked, false },
+    }) |case| {
+        var again = try case[0](gpa, &environment, partial.residual);
+        defer again.deinit();
+        var result = try cel.evaluate(gpa, &again, &full, .{});
+        defer result.deinit(gpa);
+        try std.testing.expectEqual(case[1], result.bool);
+    }
+}
+
+fn expandedUnchecked(allocator: std.mem.Allocator, environment: *cel.Env, text: []const u8) anyerror!cel.Program {
+    return cel.compileExpandedUnchecked(allocator, environment, text);
+}
+
+fn expandedChecked(allocator: std.mem.Allocator, environment: *cel.Env, text: []const u8) anyerror!cel.Program {
+    return cel.compileExpanded(allocator, environment, text);
 }
 
 test "what a template can and cannot say" {

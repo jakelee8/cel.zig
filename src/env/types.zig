@@ -30,6 +30,36 @@ pub const TypeSpec = union(enum) {
     type_param: []const u8,
 };
 
+/// What the values of a well-known message are, as cel-go has them
+/// (common/types/types.go). A wrapper message holds its scalar or null.
+pub const WellKnownValues = enum { dyn, null_type, map, list, bool, bytes, double, int, uint, string, timestamp, duration };
+
+const well_known = std.StaticStringMap(WellKnownValues).initComptime(.{
+    .{ "Any", .dyn },
+    .{ "Value", .dyn },
+    .{ "NullValue", .null_type },
+    .{ "Struct", .map },
+    .{ "ListValue", .list },
+    .{ "BoolValue", .bool },
+    .{ "BytesValue", .bytes },
+    .{ "DoubleValue", .double },
+    .{ "FloatValue", .double },
+    .{ "Int32Value", .int },
+    .{ "Int64Value", .int },
+    .{ "UInt32Value", .uint },
+    .{ "UInt64Value", .uint },
+    .{ "StringValue", .string },
+    .{ "Timestamp", .timestamp },
+    .{ "Duration", .duration },
+});
+
+/// What the values of the message `name` are, when it is a well-known one.
+pub fn wellKnownValues(name: []const u8) ?WellKnownValues {
+    const prefix = "google.protobuf.";
+    if (!std.mem.startsWith(u8, name, prefix)) return null;
+    return well_known.get(name[prefix.len..]);
+}
+
 pub const Builtins = struct {
     dyn_type: TypeRef,
     null_type: TypeRef,
@@ -342,6 +372,13 @@ pub const TypeProvider = struct {
         return self.extentOf(ref).holds_param;
     }
 
+    /// Whether `ref` holds a well-known message whose values have another
+    /// type: each but Timestamp and Duration. Only a declaration names such a
+    /// type, `compiledType` gives the type that a compile has for it.
+    pub fn holdsReplaced(self: *const TypeProvider, ref: TypeRef) bool {
+        return self.extentOf(ref).holds_replaced;
+    }
+
     /// Whether `ref` is a type of a declaration: one of the provider that this
     /// one extends, or an imported one.
     pub fn isDeclared(self: *const TypeProvider, ref: TypeRef) bool {
@@ -385,6 +422,15 @@ pub const TypeProvider = struct {
                     if (!self.sameFrom(shared, param, owner, other)) break false;
                 } else true,
             inline .enum_type, .message, .host_scalar, .type_param => |text, tag| std.mem.eql(u8, text, @field(b, @tagName(tag))),
+        };
+    }
+
+    /// What a rule that asks what `ref` is reads: a wrapper is its scalar, and
+    /// each other type is itself. The rule passes on `ref` as it was.
+    pub fn readType(self: *const TypeProvider, ref: TypeRef) TypeRef {
+        return switch (self.spec(ref)) {
+            .wrapper => |inner| inner,
+            else => ref,
         };
     }
 
@@ -566,6 +612,9 @@ pub const TypeProvider = struct {
             .abstract => |abstract_ty| for (abstract_ty.params) |param| extent.add(self.extentOf(param)),
             .dyn => extent.holds_dyn = true,
             .type_param => extent.holds_param = true,
+            .message => |name| if (wellKnownValues(name)) |values| {
+                extent.holds_replaced = values != .timestamp and values != .duration;
+            },
             else => {},
         }
         return extent;
@@ -609,6 +658,45 @@ pub const TypeProvider = struct {
     pub fn import(self: *TypeProvider, owner: *const TypeProvider, ref: TypeRef) error{OutOfMemory}!TypeRef {
         errdefer self.alloc_failed = true;
         return self.copyType(owner, self.sharedWith(owner), ref);
+    }
+
+    /// The type that a compile has for the declared type `ref` of `owner`,
+    /// this provider or one that it extends: each well-known message in it is
+    /// the type of its values. A declaration keeps the message, whose name
+    /// says how a field is encoded.
+    pub fn compiledType(self: *TypeProvider, owner: *const TypeProvider, ref: TypeRef) error{OutOfMemory}!TypeRef {
+        return self.valuesOf(try self.import(owner, ref));
+    }
+
+    fn valuesOf(self: *TypeProvider, ref: TypeRef) error{OutOfMemory}!TypeRef {
+        if (!self.holdsReplaced(ref)) return ref;
+        const b = self.builtins;
+        const out: TypeSpec = switch (self.spec(ref)) {
+            .message => |name| switch (wellKnownValues(name).?) {
+                .dyn => return b.dyn_type,
+                .null_type => return b.null_type,
+                .map => .{ .map = .{ .key = b.string_type, .value = b.dyn_type } },
+                .list => .{ .list = b.dyn_type },
+                .bool => .{ .wrapper = b.bool_type },
+                .bytes => .{ .wrapper = b.bytes_type },
+                .double => .{ .wrapper = b.double_type },
+                .int => .{ .wrapper = b.int_type },
+                .uint => .{ .wrapper = b.uint_type },
+                .string => .{ .wrapper = b.string_type },
+                .timestamp, .duration => unreachable,
+            },
+            .list => |child| .{ .list = try self.valuesOf(child) },
+            .wrapper => |inner| .{ .wrapper = try self.valuesOf(inner) },
+            .map => |m| .{ .map = .{ .key = try self.valuesOf(m.key), .value = try self.valuesOf(m.value) } },
+            .abstract => |abstract_ty| {
+                const params = try self.allocator.alloc(TypeRef, abstract_ty.params.len);
+                defer self.allocator.free(params);
+                for (params, abstract_ty.params) |*out, param| out.* = try self.valuesOf(param);
+                return self.internAs(.{ .abstract = .{ .name = abstract_ty.name, .params = params } }, true);
+            },
+            else => unreachable,
+        };
+        return self.internAs(out, true);
     }
 
     /// The type of this provider that equals `ref` of `source`. A number below
@@ -748,25 +836,7 @@ pub const TypeProvider = struct {
             _ = try self.addMessage(message_name);
             return self.addProtobufFieldWithOptions(message_name, field_name, number, ty, encoding, presence, default_value);
         };
-        try self.messages.items[idx].addFieldWithDefault(field_name, number, try self.fieldType(ty), encoding, presence, default_value);
-    }
-
-    /// The type that a field declared with `ty` has: an `Any` or `Value`, also
-    /// in a list or a map, holds every value, so it is `dyn`, as in cel-go.
-    fn fieldType(self: *TypeProvider, ty: TypeRef) !TypeRef {
-        return switch (self.spec(ty)) {
-            .message => if (self.holdsEveryValue(ty)) self.builtins.dyn_type else ty,
-            .list => |element| if (self.holdsEveryValue(element)) try self.listOf(self.builtins.dyn_type) else ty,
-            .map => |map| if (self.holdsEveryValue(map.value)) try self.mapOf(map.key, self.builtins.dyn_type) else ty,
-            else => ty,
-        };
-    }
-
-    fn holdsEveryValue(self: *const TypeProvider, ty: TypeRef) bool {
-        return switch (self.spec(ty)) {
-            .message => |name| std.mem.eql(u8, name, "google.protobuf.Any") or std.mem.eql(u8, name, "google.protobuf.Value"),
-            else => false,
-        };
+        try self.messages.items[idx].addFieldWithDefault(field_name, number, ty, encoding, presence, default_value);
     }
 
     /// The types of the fields are numbers of the provider that holds the
@@ -958,10 +1028,12 @@ const Extent = struct {
     declared: bool = false,
     holds_dyn: bool = false,
     holds_param: bool = false,
+    holds_replaced: bool = false,
 
     fn add(self: *Extent, child: Extent) void {
         self.holds_dyn = self.holds_dyn or child.holds_dyn;
         self.holds_param = self.holds_param or child.holds_param;
+        self.holds_replaced = self.holds_replaced or child.holds_replaced;
         self.depth = @max(self.depth, child.depth +| 1);
         self.size +|= child.size;
     }

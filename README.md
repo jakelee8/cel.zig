@@ -112,7 +112,7 @@ A field of `cel.message` holds a bool, an int, a uint, a double, a string, bytes
 
 `compileOptimized` runs a function or operator during the compile only when it is pure: it gives the same result for the same arguments and has no effects. The libraries of cel.zig say so. A host's function is not pure unless a library with `.pure = true` adds it.
 
-An `Env` installs a library name once, and counts what its parents hold. A library that is installed again is left as it is, and another library under an installed name, such as `cel.listsWith` beside `cel.lists` or two different caps, is `error.LibraryExists`.
+An `Env` installs a library name once, and counts what its parents hold. A library that is installed again is left as it is, and another library under an installed name, such as `cel.listsWith` beside `cel.lists` or two different caps, is `error.LibraryExists`. After `addLibrary` fails, the `Env` can hold a part of the library, so free it, as `Env.init` does for a library option; a provider that the host gave with `cel.customTypes` keeps the types that the library added.
 
 `cel.container("acme.v1")` makes a name be looked up under `acme.v1`, then under `acme`, then as it is written. A name with a leading dot is only the name as it is written. A child made with `env.extend` has the options of its parent and takes more through the methods of `Env`. It also finds what its parent gets later: a variable, a function, a message field, a library. Threads may at once compile and evaluate in a prepared parent and in its children and extend them, but no `Env` of them may get declarations then.
 
@@ -133,6 +133,8 @@ The values of the arguments pick the function that a call runs, as in cel-go. A 
 
 - The type of a call is the one that its candidates agree on, else `dyn`.
 - A parameter of a well-known type takes what cel-go declares it as: `Struct` a map, `ListValue` a list, `Value` and `Any` every value, a wrapper its value or `null`. Without strong enums an enum parameter also takes an int.
+- A call finds each overload whose parameters accept the types of the [values](#protobuf), and the first declared one that accepts the values runs, so a host declares the specific overload first: with `f(Any)` before `f(int)`, `f(1)` runs `f(Any)`. A wrapper argument fits a parameter of its scalar too: with `f(int)` before `f(wrapper(int))`, a wrapper runs the one for a value and the other for `null`. A matcher of a dynamic function gets the scalar of a wrapper argument.
+- An operator of a host is declared on the types of the values, so a parameter that holds a well-known message other than `Timestamp` and `Duration` is `error.InvalidOperator`. An operator of a host runs only where the built-in rule does not accept the operands, except in these cases, where the host's runs first: `==` and `!=`, a `+` of strings or bytes with a wrapper, `<`, `<=`, `>` and `>=` of numbers of two different types, such as `1 < 2.0`, and `in` where the type of the value is not that of the element and neither is `dyn`, such as a `list(dyn)` in a `list(list(int))`.
 - An unchecked compile does the same with the types that the tree shows.
 - `or` and `orValue` of an optional evaluate their argument only when the optional is empty.
 - `cel.bind` and the slots of `cel.block` are evaluated where they are defined, but an unknown or an error counts only where the binding is read.
@@ -178,7 +180,7 @@ A checked compile runs the validators of the parent environments and then its ow
 
 | Validator | Reports |
 |-----------|---------|
-| `homogeneousLiterals` | a list, or map keys or values, of more than one static type, also `dyn` beside `int`; not in the arguments of `format` |
+| `homogeneousLiterals` | a list, or map keys or values, of more than one static type, also `dyn` beside `int`, a wrapper counting as its scalar; not in the arguments of `format` |
 | `nodeLimit(n)`, `nodeLimitValidator` | more than `n` or 10,000 nodes |
 | `comprehensionDepth(n)`, `comprehensionDepthValidator` | macros nested more than `n` or 4 deep |
 | `regexValidator`, `timeLiteralValidator` | a pattern, duration or timestamp literal that does not parse |
@@ -242,7 +244,7 @@ defer program.deinit();
 - `.arg = i` and `.target` take the parsed expression, and copy it on each further use. A call in a template is not expanded again: write a loop or a binding as the receiver call of `all`, `map`, `cel.bind` and the like.
 - `.fresh = k` is a name that no name of the source can meet.
 - `.args = null` takes any count. The nearest environment's macro wins, and within one environment an exact count before any count. `error.MacroExists` rejects a second one for the same name, style and count, and the name of a macro of the language. Calls on `cel` are never given to a host macro.
-- Text that cel.zig wrote, a residual or an unparsed program, holds the expansion. `cel.compileExpanded` reads it without the host macros, which could expand one of its calls once more, so `cel.compile` reads such text only for an `Env` without host macros. The expansion can nest deeper than its source and then needs a higher `nesting_depth`.
+- Text that cel.zig wrote, a residual or an unparsed program, holds the expansion. `cel.compileExpanded`, or `cel.compileExpandedUnchecked` for the text of an unchecked program, reads it without the host macros, which could expand one of its calls once more, so `cel.compile` reads such text only for an `Env` without host macros. The expansion can nest deeper than its source and then needs a higher `nesting_depth`.
 - A template with a double that is not finite, or with a string that is not UTF-8, is `error.InvalidMacro`: it has no text.
 
 ### Type parameters in type values
@@ -379,7 +381,7 @@ defer partial.deinit();
 try std.testing.expectEqualStrings("x > 0 && x < 100", partial.residual);
 ```
 
-`cel.compileExpanded` reads a residual, in the `Env` of its program, under its [parse limits](#parse-limits): a residual that holds known values can be longer than its source, so it can be `ExpressionTooLarge` where `source_bytes` or `nodes` is set. A residual can name a known variable, such as one that holds an empty list, so evaluate it with the known variables too.
+`cel.compileExpanded` reads the residual of a checked program, and `cel.compileExpandedUnchecked` that of an unchecked one, which a checked compile could give another function. Both read it in the `Env` of its program, under its [parse limits](#parse-limits): a residual that holds known values can be longer than its source, so it can be `ExpressionTooLarge` where `source_bytes` or `nodes` is set. A residual can name a known variable, such as one that holds an empty list, so evaluate it with the known variables too.
 
 A value stands in a residual only as text that means it there. The writer adds names from the root (`.int`, `.timestamp(...)`, `.dyn(...)`), and only when the root of the `Env` gives that name the type, message, enum or standard function; `dyn(...)` keeps the static type of a part. The text of a value is no taller than `nesting_depth` and `stack_bytes` allow. Else the expression that gave the value stays.
 
@@ -552,7 +554,7 @@ These are the differences that are left. cel.zig follows cel-spec where the two 
 
 ### Compile
 
-`2 == li`, `true != [0.1][0]` and `(b ? 1 : 'a')` are accepted. `{1.5: 2}`, which cel-spec forbids, `--s1` for a string, `null['a']`, and `optional.of(2)` below a macro variable `optional` are rejected. `optional.of(1).orValue(dyn('s'))` has the type `int`, and `dyn` in cel-go. `--(-9223372036854775808)` is an overflow, where cel-go drops the two signs.
+`2 == li`, `true != [0.1][0]` and `(b ? 1 : 'a')` are accepted. `{1.5: 2}`, which cel-spec forbids, `--s1` for a string, `null['a']`, and `optional.of(2)` below a macro variable `optional` are rejected. `optional.of(1).orValue(dyn('s'))` has the type `int`, and `dyn` in cel-go. With `iv` a wrapper of an int, `[1, iv]` and `b ? 1 : iv` have the type of the wrapper, where cel-go has `int`. `--(-9223372036854775808)` is an overflow, where cel-go drops the two signs.
 
 ```zig
 var env = try cel.Env.init(allocator, &.{
@@ -576,6 +578,7 @@ try std.testing.expectError(error.InvalidCall, env.compile("[1].map(optional, op
 - An overload is searched under every prefix of the container, not only under the nearest one that has the name.
 - Two dynamic functions of a host cannot be told apart by values, and the first runs.
 - An operator that a host declares is found by the exact static types.
+- Two overloads whose parameters have one type of values, such as `Int32Value` and `Int64Value`, or `Struct` and `map(string, dyn)`, are accepted, and the first runs. cel-go refuses such a pair at the declaration.
 - An argument whose type nothing has fixed, such as `o.value()` of a `dyn` that holds an optional, leaves every overload of the function a candidate. cel-go keeps the first declared one that accepts the argument: with a host's `f(int)` before `f(string)`, a string finds none.
 - Without strong enums, an enum parameter accepts every `int`.
 
@@ -635,7 +638,6 @@ try std.testing.expectEqual(1, try intOf(&env, "paint(dyn(7))", &activation));
 - `math.greatest` and `math.least` pass over NaN, where cel-go gives an error. `sort` and `sortBy` of a list with NaN are an error, where cel-go gives a list.
 - A duration can be longer than the 292 years of Go.
 - A binding that nothing reads still costs its units.
-- `t.M{d: -0.0} == t.M{d: 0.0}` is `true`, where cel-go gives `false`.
 - `has(x.a)` on a value without fields is an error, as cel-spec requires, where cel-go gives `false`, except for a list.
 - An invalid escape in a query stays literal text, see [URLs](#urls).
 
@@ -650,7 +652,6 @@ for ([_][]const u8{
     "9007199254740993 != 9007199254740992.0",
     "math.greatest(1.0, 0.0 / 0.0) == 1.0",
     "duration('2600000h') > duration('1h')",
-    "t.M{d: -0.0} == t.M{d: 0.0}",
     "t.M{nums: []} == t.M{}",
     "t.M{d: 0.0} != t.M{}",
 }) |source| {
@@ -733,7 +734,7 @@ program.deinit();
 
 ### Limits that differ
 
-[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). Some values drop the [unknown fields](#protobuf) of the wire, where cel-spec compares them. The checker refuses a map, list or scalar in a field of the message type `Struct`, `ListValue` or a wrapper, see [Protobuf](#protobuf). To it a variable of the type `Any` or `Value` is a message, so `x + 1` does not compile, and a parameter of one of them takes only an argument that is `dyn`, a message of that type or `null`.
+[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). Some values drop the [unknown fields](#protobuf) of the wire, where cel-spec compares them.
 
 ## Changes that a caller has to expect
 
@@ -748,15 +749,18 @@ Code that used an earlier version of the library has to expect these:
 - `optional.ofNonZeroValue` keeps `timestamp(0)` and `optional.of(false)`.
 - `==`, `!=`, `in`, `distinct`, the set functions and `optional.ofNonZeroValue` see the [unknown fields](#protobuf) of a message from the wire. A host that declares only a part of its schema meets this. `DynamicMessage.fields` of such a message has an entry with the empty name.
 - A declaration of a field with an empty name is the error `EmptyFieldName`.
-- A field declared with the type `google.protobuf.Any` or `google.protobuf.Value`, also in a list or a map, has the type `dyn`, which changes `FieldDecl.ty` and `Program.result_type`.
+- A field, variable, constant, parameter or result that is declared with a well-known message has in a compile the type of its [values](#protobuf), which changes `Program.result_type`, `Program.resultDenotes()`, the types of nodes and what a matcher of a dynamic function gets.
+- A static call finds an overload with a parameter `Any`, `Value`, `Struct`, `ListValue` or a wrapper, and the first declared one that accepts the arguments runs: with `f(Any)` before `f(int)`, `f(1)` runs `f(Any)`, and with `f(Any)` before `f(t.M)`, so does `f(t.M{})`. A wrapper argument also finds an overload of its scalar.
+- An operator of a host on a well-known message other than `Timestamp` and `Duration` is `InvalidOperator`.
+- `null` for a field or a parameter of `Struct` or `ListValue` is a compile error, and so is a select on a value of a wrapper message or on a `ListValue`. `proto.hasExt` and `proto.getExt` refuse a `Struct`, a `ListValue` or a wrapper.
 - The parser groups an `&&` or `||` chain so that its tree is as low as the operands allow. Unparsed text writes the chain without parentheses, and a number before a call, select or index in them: `(5).f()`. The parentheses of a number count no nesting.
 - A minus and a number are one literal, as in cel-go: `-5.f()` is `(-5).f()`, where it was `-(5.f())`, and `-5` is one `literal_int` node.
 - `proto.hasExt` is false for a declared field without presence that holds its default, and `proto.getExt` of a declared field that is not set gives its default.
-- Messages are equal by proto3: a field without presence that holds its default equals an absent one, so `t.User{nums: []} == t.User{}`.
+- Messages are equal by proto3: a field without presence that holds its default equals an absent one, so `t.User{nums: []} == t.User{}`. Its default differs from each other value of the field, so `t.M{d: -0.0} != t.M{d: 0.0}`.
 - `string(1e6)` is `'1e+06'`, and the infinities are `'+Inf'` and `'-Inf'`.
 - The time zone `Z` and a precision above 100 are errors.
 - `isURL`, `url`, `format.uri`, `isIP`, `ip`, `cidr`, `isSemver` and `semver` refuse texts that Go refuses. Wire data that protobuf refuses is refused, and a field that occurs twice is read as protobuf reads it.
-- `lastIndexOf` gives -1 when the text does not fit any more at the offset. `replace` of `''` inserts the text, and `''.split('', 1)` is `[]`. `strings.quote` writes control characters as cel-go does. `math.sign` of NaN is NaN, `uint(-0.3)` is an error, `%d` takes a double, and `json.parse` gives U+FFFD for invalid UTF-8.
+- `lastIndexOf` gives -1 when the text does not fit any more at the offset. `indexOf` and `lastIndexOf` search for a text that is not UTF-8 with U+FFFD for each bad byte, not by its bytes. `replace` of `''` inserts the text, and `''.split('', 1)` is `[]`. `strings.quote` writes control characters as cel-go does. `math.sign` of NaN is NaN, `uint(-0.3)` is an error, `%d` takes a double, and `json.parse` gives U+FFFD for invalid UTF-8.
 - `getScheme` is lower case, `isGlobalUnicast` is true for `240.0.0.0/4`, and `string(ip)` writes `64:ff9b::/96` without dots.
 - The reported cost is rounded down, and a growth of memory costs more, so a budget that is just enough can be too small.
 - `compileOptimized` does not run a host function with constant arguments unless its library is pure.
@@ -784,7 +788,7 @@ The types are `bool`, `int`, `uint`, `double`, `string`, `bytes`, `null_type`, `
 
 The strings functions and the conversions follow cel-go. `string` of a double writes it as `%g` of Go, with an exponent below 1e-4 and from 1e6 on, and as `NaN`, `+Inf` or `-Inf`, so `double()` reads it back. `format` writes its own text, `Infinity` for one.
 
-The strings of an activation are not checked for UTF-8. `strings.quote`, the replacement of `regex.replace` and `json.parse` write U+FFFD for a byte that is no UTF-8, as cel-go does. Of the other functions, `size`, `charAt`, `indexOf`, `lastIndexOf` and `substring` reject such a text, and `indexOf` and `lastIndexOf` search an argument that is not UTF-8 as bytes, and `lowerAscii`, `upperAscii` and `reverse` keep its bytes, where cel-go reads each as U+FFFD.
+The strings of an activation are not checked for UTF-8. `strings.quote`, the replacement of `regex.replace` and `json.parse` write U+FFFD for a byte that is no UTF-8, as cel-go does. Of the other functions, `size`, `charAt`, `indexOf`, `lastIndexOf` and `substring` reject such a text, and `indexOf` and `lastIndexOf` search for a text that is not UTF-8 with U+FFFD for each of its bad bytes, as cel-go does, and `lowerAscii`, `upperAscii` and `reverse` keep its bytes, where cel-go reads each as U+FFFD.
 
 ## Time zones
 
@@ -805,7 +809,7 @@ Two results differ from Go. `getEscapedPath` keeps each `%XX` of the text, so th
 Descriptor-driven protobuf support:
 
 - Message types and field selection with proto2/proto3 presence semantics
-- Well-known types: `Any`, `Struct`, `Value`, `ListValue`, `Timestamp`, `Duration`. A field of the message type `Any` or `Value` takes every value. The checker refuses a map in a field that is declared with the message type `Struct`, a list for `ListValue` and a scalar for a wrapper, so declare such a field with `addProtobufField`, the encoding of the message and the type `mapOf(string, dyn)`, `listOf(dyn)` or `wrapperOf(...)`
+- Well-known types: `Any`, `Struct`, `Value`, `ListValue`, `Timestamp`, `Duration`. A declaration of a field, variable, constant, parameter or result keeps the message that the host names, which says how a field is encoded, and a compile has the type of its values: `dyn` for `Any` and `Value`, `null_type` for `NullValue`, `map(string, dyn)` for `Struct`, `list(dyn)` for `ListValue` and `wrapper` of the scalar for a wrapper, also inside a list, map or optional. `Timestamp` and `Duration` stay. A wrapper is read as its scalar wherever one is wanted. Where a list, map or conditional holds both a wrapper and its scalar, the type that they share is the wrapper, which holds `null` too
 - Wrapper types: `BoolValue`, `Int32Value`, `Int64Value`, `UInt32Value`, `UInt64Value`, `FloatValue`, `DoubleValue`, `StringValue`, `BytesValue`
 - Proto2 extensions via `proto.hasExt` and `proto.getExt`
 
@@ -815,7 +819,7 @@ A message keeps the fields of the wire that its declaration does not read, and `
 
 A declared message has no `oneof`, so two members of one can both be present.
 
-Messages are equal as in proto3: a field without presence that holds its default equals an absent one. A host that builds a message value by hand sets `MessageField.implicit` on such a field for this; without it, the field equals only one that holds the same value. `has` of a proto3 `double` field that holds -0.0 is true.
+Messages are equal as in proto3: a field without presence that holds its default equals an absent one, and differs from one that holds any other value, -0.0 too. A host that builds a message value by hand sets `MessageField.implicit` on such a field for this; without it, the field equals only one that holds the same value. `has` of a proto3 `double` field that holds -0.0 is true.
 
 `proto.hasExt` and `proto.getExt` of a field that the message's declaration has are `has` and a select of it, so an unset one gives its default. Of any other name they read what the message holds, such as an extension that a host set and nothing declares, and `proto.getExt` of one that it does not hold is `NoSuchField`.
 

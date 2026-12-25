@@ -470,6 +470,399 @@ fn expectFit(environment: *cel.Env, activation: *const cel.Activation, name: []c
     try std.testing.expectError(error.NoMatchingOverload, cel.evaluate(gpa, &program, activation, .{}));
 }
 
+/// The well-known messages that a field can have, each with a literal.
+const well_known_messages = [_][2][]const u8{
+    .{ "Any", "google.protobuf.Any{type_url: 'type.googleapis.com/google.protobuf.Int64Value', value: b'\\x08\\x01'}" },
+    .{ "Value", "google.protobuf.Value{number_value: 1.0}" },
+    .{ "Struct", "google.protobuf.Struct{fields: {'a': true}}" },
+    .{ "ListValue", "google.protobuf.ListValue{values: [true]}" },
+    .{ "BoolValue", "google.protobuf.BoolValue{value: true}" },
+    .{ "BytesValue", "google.protobuf.BytesValue{value: b'a'}" },
+    .{ "DoubleValue", "google.protobuf.DoubleValue{value: 1.5}" },
+    .{ "FloatValue", "google.protobuf.FloatValue{value: 1.5}" },
+    .{ "Int32Value", "google.protobuf.Int32Value{value: 1}" },
+    .{ "Int64Value", "google.protobuf.Int64Value{value: 1}" },
+    .{ "UInt32Value", "google.protobuf.UInt32Value{value: 1u}" },
+    .{ "UInt64Value", "google.protobuf.UInt64Value{value: 1u}" },
+    .{ "StringValue", "google.protobuf.StringValue{value: 'a'}" },
+    .{ "Timestamp", "google.protobuf.Timestamp{seconds: 1}" },
+    .{ "Duration", "google.protobuf.Duration{seconds: 1}" },
+};
+
+/// Declares for each well-known message `X` of `well_known_messages` the
+/// variable `vX`, the function `pX(X)`, and in the message `M` the fields `fX`
+/// and `lX`, a list, as `cel.message` does, and `gX` as `addProtobufField`
+/// does.
+fn declareWellKnown(environment: *cel.Env) !void {
+    var buffer: [128]u8 = undefined;
+    _ = try environment.addMessage("M");
+    for (well_known_messages, 0..) |known, i| {
+        const full = try std.fmt.allocPrint(gpa, "google.protobuf.{s}", .{known[0]});
+        defer gpa.free(full);
+        const ty = try environment.types.messageOf(full);
+        try environment.addVarTyped(try std.fmt.bufPrint(&buffer, "v{s}", .{known[0]}), ty);
+        _ = try environment.addFunction(try std.fmt.bufPrint(&buffer, "p{s}", .{known[0]}), false, &.{ty}, environment.types.builtins.bool_type, yes);
+        try environment.addMessageField("M", try std.fmt.bufPrint(&buffer, "f{s}", .{known[0]}), ty);
+        try environment.addMessageField("M", try std.fmt.bufPrint(&buffer, "l{s}", .{known[0]}), try environment.types.listOf(ty));
+        try environment.addProtobufField("M", try std.fmt.bufPrint(&buffer, "g{s}", .{known[0]}), @intCast(i + 1), ty, .{ .singular = .{ .message = full } });
+    }
+}
+
+test "a well-known message is the type of its values wherever it is declared" {
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    try declareWellKnown(&environment);
+    const b = environment.types.builtins;
+    const null_value = try environment.types.messageOf("google.protobuf.NullValue");
+    try environment.addVarTyped("vNull", null_value);
+    _ = try environment.addFunction("pNull", false, &.{null_value}, b.bool_type, yes);
+
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try activation.put("vNull", .null);
+    // An `Any` and a `Value` can be used as whatever they hold.
+    try environment.addVarTyped("x", try environment.types.messageOf("google.protobuf.Any"));
+    var key = "n".*;
+    var entries: [1]cel.value.MapEntry = .{.{ .key = .{ .string = &key }, .value = int(1) }};
+    try activation.put("x", .{ .map = .fromOwnedSlice(&entries) });
+    var buffer: [1024]u8 = undefined;
+    for (well_known_messages) |known| {
+        const name, const literal = known;
+        var made = try cel.compile(gpa, &environment, literal);
+        defer made.deinit();
+        var held = try cel.evaluate(gpa, &made, &activation, .{});
+        defer held.deinit(gpa);
+        try activation.put(try std.fmt.bufPrint(&buffer, "v{s}", .{name}), held);
+
+        var sources: [4][]const u8 = undefined;
+        sources[0] = literal;
+        sources[1] = try std.fmt.allocPrint(gpa, "v{s}", .{name});
+        sources[2] = try std.fmt.allocPrint(gpa, "M{{f{s}: v{s}}}.f{s}", .{ name, name, name });
+        sources[3] = try std.fmt.allocPrint(gpa, "M{{l{s}: [v{s}]}}.l{s}[0]", .{ name, name, name });
+        defer for (sources[1..]) |source| gpa.free(source);
+        for (sources) |source| {
+            const expression = try std.fmt.bufPrint(&buffer, "p{0s}({1s}) && M{{f{0s}: {1s}}}.f{0s} == v{0s} && M{{g{0s}: {1s}}}.g{0s} == v{0s} && M{{l{0s}: [{1s}]}}.l{0s}[0] == v{0s} && {1s} == v{0s}", .{ name, source });
+            try expectBool(&environment, &activation, expression, true);
+        }
+    }
+    for ([_][]const u8{
+        "pNull(vNull) && pNull(null) && pNull([vNull][0]) && vNull == null && [vNull, null][0] == null",
+        "x.n == 1 && x.n + 1 == 2 && vAny + 1 == 2 && vValue + 1.0 == 2.0",
+        // The declaration keeps the message, whose name says how a field is
+        // encoded.
+        "type(M{fValue: 1}.fValue) == double",
+        "M{}.fInt64Value == null && M{}.gUInt64Value == null",
+    }) |source| try expectBool(&environment, &activation, source, true);
+
+    var narrow = try cel.compile(gpa, &environment, "M{fInt32Value: 3000000000}");
+    defer narrow.deinit();
+    try std.testing.expectError(error.Overflow, cel.evaluate(gpa, &narrow, &activation, .{}));
+
+    for ([_]struct { anyerror, []const u8 }{
+        .{ error.InvalidMessageField, "M{fStruct: null}" },
+        .{ error.InvalidMessageField, "M{fListValue: null}" },
+        .{ error.InvalidCall, "pStruct(null)" },
+        .{ error.InvalidSelectOperand, "google.protobuf.Int64Value{value: 1}.value" },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case[1]});
+        try std.testing.expectError(case[0], cel.compile(gpa, &environment, case[1]));
+    }
+
+    var from_struct = try cel.compile(gpa, &environment, "vUInt64Value == 5u");
+    defer from_struct.deinit();
+    var result = try from_struct.evaluate(gpa, .{ .vUInt64Value = @as(i64, 5) }, .{});
+    defer result.deinit(gpa);
+    try std.testing.expect(result.bool);
+}
+
+test "an operator of a host takes the type of the values, not a well-known message" {
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    for ([_][]const u8{ "Any", "Value", "Struct", "ListValue", "NullValue", "Int64Value" }) |name| {
+        errdefer std.debug.print("type: {s}\n", .{name});
+        const full = try std.fmt.allocPrint(gpa, "google.protobuf.{s}", .{name});
+        defer gpa.free(full);
+        const ty = try environment.types.messageOf(full);
+        try std.testing.expectError(error.InvalidOperator, environment.addUnaryOperator(.negate, ty, b.string_type, says("host")));
+        try std.testing.expectError(error.InvalidOperator, environment.addBinaryOperator(.add, b.int_type, try environment.types.listOf(ty), b.string_type, says("host")));
+    }
+    _ = try environment.addUnaryOperator(.negate, b.timestamp_type, b.string_type, says("host"));
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try expectBool(&environment, &activation, "-timestamp(0) == 'host'", true);
+}
+
+test "the first of two overloads that a value fits runs" {
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    const t = environment.types;
+    const b = t.builtins;
+    const m = try environment.addMessage("t.M");
+    const any = try t.messageOf("google.protobuf.Any");
+    const map = try t.mapOf(b.string_type, b.dyn_type);
+    const structure = try t.messageOf("google.protobuf.Struct");
+    const int32 = try t.messageOf("google.protobuf.Int32Value");
+    const int64 = try t.messageOf("google.protobuf.Int64Value");
+    try environment.addVarTyped("i", int64);
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try activation.put("i", int(1));
+    const cases = [_]struct { name: []const u8, first: cel.TypeRef, second: cel.TypeRef, argument: []const u8, result: cel.TypeRef }{
+        .{ .name = "a", .first = any, .second = b.int_type, .argument = "1", .result = b.string_type },
+        .{ .name = "v", .first = try t.messageOf("google.protobuf.Value"), .second = b.int_type, .argument = "1", .result = b.string_type },
+        .{ .name = "b", .first = b.int_type, .second = any, .argument = "1", .result = b.string_type },
+        .{ .name = "c", .first = any, .second = m, .argument = "t.M{}", .result = b.string_type },
+        .{ .name = "d", .first = int32, .second = int64, .argument = "i", .result = b.string_type },
+        .{ .name = "e", .first = int64, .second = int32, .argument = "1", .result = b.dyn_type },
+        .{ .name = "g", .first = structure, .second = map, .argument = "{'a': 1}", .result = b.dyn_type },
+        .{ .name = "h", .first = map, .second = structure, .argument = "{'a': dyn(1)}", .result = b.dyn_type },
+    };
+    var buffer: [64]u8 = undefined;
+    for (cases) |case| {
+        errdefer std.debug.print("function: {s}\n", .{case.name});
+        _ = try environment.addFunction(case.name, false, &.{case.first}, b.string_type, says("first"));
+        _ = try environment.addFunction(case.name, false, &.{case.second}, b.bool_type, says("second"));
+        const source = try std.fmt.bufPrint(&buffer, "{s}({s}) == 'first'", .{ case.name, case.argument });
+        try expectBool(&environment, &activation, source, true);
+        var program = try cel.compile(gpa, &environment, source[0 .. source.len - " == 'first'".len]);
+        defer program.deinit();
+        try std.testing.expectEqual(case.result, program.result_type);
+    }
+
+    // A wrapper argument fits its scalar too: its value and its null run
+    // different functions.
+    _ = try environment.addFunction("w", false, &.{b.int_type}, b.string_type, says("int"));
+    _ = try environment.addFunction("w", false, &.{try t.wrapperOf(b.int_type)}, b.string_type, says("null"));
+    try environment.addVarTyped("none", int64);
+    try activation.put("none", .null);
+    try expectBool(&environment, &activation, "w(i) == 'int' && w(none) == 'null'", true);
+}
+
+test "a wrapper is read as its scalar wherever one is wanted" {
+    var environment = try cel.Env.init(gpa, &.{
+        cel.withLibrary(cel.strings),
+        cel.withLibrary(cel.lists),
+        cel.withLibrary(cel.math),
+        cel.withLibrary(cel.sets),
+        cel.withLibrary(cel.maps),
+    });
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    environment.setEnumMode(.strong);
+    _ = try environment.addEnum("acme.E");
+    try environment.addEnumValue("acme.E", "ONE", 1);
+
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    var one: [1]cel.Value = .{int(1)};
+    var two: [2]cel.Value = .{ int(0), int(5) };
+    var text = "1".*;
+    var long = "1970-01-01T00:00:00Z".*;
+    var second = "1s".*;
+    var zone = "UTC".*;
+    var letter = "a".*;
+    var keys: [2]cel.value.MapEntry = .{ .{ .key = .{ .string = &text }, .value = int(1) }, .{ .key = .{ .string = &letter }, .value = int(1) } };
+    for ([_]struct { []const u8, []const u8, cel.Value }{
+        .{ "sv", "StringValue", .{ .string = &text } },
+        .{ "tv", "StringValue", .{ .string = &long } },
+        .{ "du", "StringValue", .{ .string = &second } },
+        .{ "zv", "StringValue", .{ .string = &zone } },
+        .{ "yv", "BytesValue", .{ .bytes = &letter } },
+        .{ "iv", "Int64Value", int(1) },
+        .{ "bv", "BoolValue", boolean(true) },
+        .{ "dv", "DoubleValue", .{ .double = 1.5 } },
+        .{ "uv", "UInt64Value", .{ .uint = 1 } },
+        .{ "nv", "Int64Value", .null },
+        .{ "lv", "ListValue", .{ .list = .fromOwnedSlice(&two) } },
+        .{ "st", "Struct", .{ .map = .fromOwnedSlice(keys[1..]) } },
+    }) |variable| {
+        const full = try std.fmt.allocPrint(gpa, "google.protobuf.{s}", .{variable[1]});
+        defer gpa.free(full);
+        try environment.addVarTyped(variable[0], try environment.types.messageOf(full));
+        try activation.put(variable[0], variable[2]);
+    }
+    const wrapped_int = try environment.types.messageOf("google.protobuf.Int64Value");
+    try environment.addVarTyped("ms", try environment.types.mapOf(b.string_type, wrapped_int));
+    try activation.put("ms", .{ .map = .fromOwnedSlice(&keys) });
+    try environment.addVarTyped("wk", try environment.types.mapOf(try environment.types.messageOf("google.protobuf.StringValue"), b.int_type));
+    try activation.put("wk", .{ .map = .fromOwnedSlice(&keys) });
+    try environment.addVarTyped("ws", try environment.types.listOf(wrapped_int));
+    try activation.put("ws", .{ .list = .fromOwnedSlice(&one) });
+
+    for ([_][]const u8{
+        "sv + 'a' == '1a'",
+        "sv + sv == '11'",
+        "yv + b'a' == b'aa'",
+        "yv + yv == b'aa'",
+        "iv + 1 == 2",
+        "-iv == -1",
+        "-dv == -1.5",
+        "iv < 2",
+        "sv < '2'",
+        "bv && true",
+        "!bv == false",
+        "(bv ? 1 : 2) == 1",
+        "[1, 2][iv] == 2",
+        "lv[iv] == 5",
+        "{'1': 1}[sv] == 1",
+        "{1: 1}[iv] == 1",
+        "st[zv == '' ? sv : 'a'] == 1",
+        "sv in ['1']",
+        "iv in [1]",
+        "'1' in [sv]",
+        "sv in {'1': 1}",
+        "size(sv) == 1",
+        "sv.size() == 1",
+        "sv.startsWith('1')",
+        "sv.matches('1')",
+        "size(yv) == 1",
+        "string(iv) == '1'",
+        "int(sv) == 1",
+        "double(iv) == 1.0",
+        "uint(iv) == 1u",
+        "bytes(sv) == b'1'",
+        "bool(sv)",
+        "timestamp(tv) == timestamp(0)",
+        "duration(du) == duration('1s')",
+        "timestamp(iv) == timestamp(1)",
+        "int(uv) == 1",
+        "string(yv) == 'a'",
+        "{sv: 1}['1'] == 1",
+        "{iv: 1}[1] == 1",
+        "timestamp(0).getHours(zv) == 0",
+        "dyn(iv) == 1",
+        "type(iv) == int",
+        "lv + [1] == [0, 5, 1]",
+        "lv + lv == [0, 5, 0, 5]",
+        "iv != null",
+        "[sv, 'a'][0] == '1'",
+        "[iv, 1].sort() == [1, 1]",
+        "[iv].sort() == [1]",
+        "[1, iv].sort() == [1, 1]",
+        "[sv, 'a'].sort() == ['1', 'a']",
+        "math.greatest([iv, 1]) == 1",
+        "math.greatest(iv, 1) == 1",
+        "math.least([dv, 1.0]) == 1.0",
+        "math.least(ws) == 1 && math.greatest(ws) + 1 == 2",
+        "ws.sum() + 1 == 2 && ws.min() + 1 == 2 && ws.isSorted()",
+        "ws.indexOf(1) == 0 && ws.lastIndexOf(iv) == 0 && [1].indexOf(iv) == 0",
+        // A `dyn` and a wrapper fit at each depth.
+        "[[iv]].indexOf([1]) == 0 && [[1]].lastIndexOf([iv]) == 0",
+        "[st].indexOf({'a': 1}) == 0 && [{'a': 1}].indexOf(st) == 0 && [[1]].indexOf([dyn(1)]) == 0",
+        "[iv, 2].sortBy(x, x) == [1, 2]",
+        "[1, 2].sortBy(x, iv) == [1, 2]",
+        "[1, 2].sortBy(x, x + iv) == [1, 2]",
+        "[iv, 1].distinct() == [1]",
+        "[sv, 'a'].join(',') == '1,a'",
+        "['a', 'b'].join(sv) == 'a1b'",
+        "'a%s'.format([sv]) == 'a1'",
+        "sv.format(['a']) == '1'",
+        "[iv, 1].slice(iv, iv) == []",
+        "sets.contains([iv], [1])",
+        "[iv, 1].map(x, x + 1) == [2, 2]",
+        "[sv].map(x, {x: 1}) == [{'1': 1}]",
+        "[bv].all(x, x)",
+        "[bv].filter(x, x) == [true]",
+        "[1].map(x, bv, x) == [1]",
+        "ms[sv] == 1",
+        "ms.a == 1",
+        "sv in ms",
+        "wk[sv] == 1",
+        "wk.a == 1",
+        "wk['a'] == 1",
+        "{'a': iv}['a'] + 1 == 2",
+        "{'a': iv}.a + 1 == 2",
+        "{'a': 1}.merge({'a': iv}).a + 1 == 2",
+        "{'a': iv}.merge({'a': 1}).a + 1 == 2",
+        "(bv ? iv : 1) + 1 == 2",
+        "(bv ? sv : 'a') + 'b' == '1b'",
+        "optional.of(iv).orValue(1) + 1 == 2",
+        "optional.of(1).orValue(iv) + 1 == 2",
+        "[1, 2][?iv] == optional.of(2)",
+        "!{'a': 1}[?sv].hasValue()",
+        "has({'a': 1}.a)",
+        "timestamp(0) + duration(du) == timestamp(1)",
+        "[iv] + [1] == [1, 1]",
+        "[[iv], [1]] == [[1], [1]]",
+        "[iv] == [1]",
+        "[iv] in [[1]]",
+        "uv + 1u == 2u",
+        "iv == 1.0",
+        "iv < 1.5",
+        "lists.range(iv) == [0]",
+        "sv.charAt(iv) == ''",
+        "sv.substring(iv, iv) == ''",
+        "sv.replace(sv, sv, iv) == '1'",
+        "sv.split(sv) == ['', '']",
+        "math.abs(iv) == 1",
+        "math.bitAnd(iv, 1) == 1",
+        "!math.isNaN(dv)",
+        "[iv, 1].flatten() == [1, 1]",
+        "ws.first() == optional.of(1)",
+        "lv.sort() == [0, 5]",
+        "base64.encode(yv) == 'YQ=='",
+        "optional.ofNonZeroValue(iv).hasValue()",
+        "optional.of(iv).optMap(x, x + 1) == optional.of(2)",
+        "[iv, 1][0] + 1 == 2",
+        "acme.E(iv) == acme.E.ONE",
+        // A wrapper holds null too.
+        "nv == null && [nv, 1][0] == null && {'a': nv}.a == null",
+    }) |source| try expectEitherWay(&environment, &activation, source, true);
+
+    // Null is refused at run time, where the scalar is wanted.
+    for ([_]struct { anyerror, []const u8 }{
+        .{ error.TypeMismatch, "nv + 1 == 2" },
+        .{ error.InvalidIndex, "[1, 2][nv] == 1" },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case[1]});
+        var program = try cel.compile(gpa, &environment, case[1]);
+        defer program.deinit();
+        try std.testing.expectError(case[0], cel.evaluate(gpa, &program, &activation, .{}));
+    }
+    for ([_]struct { anyerror, []const u8 }{
+        .{ error.InvalidBinaryOperand, "iv in [1.0]" },
+        .{ error.InvalidBinaryOperand, "iv + dv" },
+        .{ error.InvalidCall, "[iv].contains(1)" },
+        .{ error.InvalidCall, "[[iv]].indexOf(['a'])" },
+    }) |case| {
+        errdefer std.debug.print("expression: {s}\n", .{case[1]});
+        try std.testing.expectError(case[0], cel.compile(gpa, &environment, case[1]));
+    }
+
+    // A value is passed on with its type, and the wrapper is the common type
+    // of the two.
+    for ([_][2][]const u8{
+        .{ "[1, iv]", "list(wrapper(int))" },
+        .{ "true ? 1 : iv", "wrapper(int)" },
+        .{ "ws.first()", "optional_type" },
+        .{ "{sv: 1}", "map(string, int)" },
+    }) |case| {
+        var program = try cel.compile(gpa, &environment, case[0]);
+        defer program.deinit();
+        const output = try program.outputType(gpa);
+        defer gpa.free(output);
+        try std.testing.expectEqualStrings(case[1], output);
+    }
+}
+
+test "an operator of a host for wrappers of text comes before the built-in one" {
+    var environment = try cel.Env.initDefault(gpa);
+    defer environment.deinit();
+    const b = environment.types.builtins;
+    const wrapped = try environment.types.wrapperOf(b.string_type);
+    try environment.addVarTyped("sv", wrapped);
+    _ = try environment.addBinaryOperator(.add, wrapped, wrapped, b.string_type, says("host"));
+    _ = try environment.addBinaryOperator(.add, wrapped, b.string_type, b.string_type, says("host"));
+    _ = try environment.addBinaryOperator(.add, b.string_type, b.string_type, b.string_type, says("host"));
+    var activation = cel.Activation.init(gpa);
+    defer activation.deinit();
+    try activation.putString("sv", "a");
+    for ([_][]const u8{ "sv + sv == 'host'", "sv + 'a' == 'host'", "'a' + 'a' == 'aa'" }) |source| {
+        try expectBool(&environment, &activation, source, true);
+    }
+}
+
 test "the types that the static rules of cel-go accept compile" {
     var environment = try cel.Env.init(gpa, &.{cel.withLibrary(cel.lists)});
     defer environment.deinit();

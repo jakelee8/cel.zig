@@ -105,7 +105,7 @@ fn matchMathGreatestLeast(environment: *const cel_env.Env, params: []const types
     if (params.len == 1) {
         switch (environment.types.spec(params[0])) {
             .list => |elem_ty| {
-                if (environment.types.isNumeric(elem_ty)) return elem_ty;
+                if (environment.types.isNumeric(environment.types.readType(elem_ty))) return elem_ty;
                 if (environment.types.spec(elem_ty) == .dyn) return environment.types.builtins.dyn_type;
                 return null;
             },
@@ -258,18 +258,16 @@ fn evalCharAt(allocator: std.mem.Allocator, args: []const value.Value) cel_env.E
 }
 
 fn evalIndexOf(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
     if (args.len != 2) return value.RuntimeError.NoMatchingOverload;
-    return evalIndexOfImpl(args[0], args[1], null);
+    return evalIndexOfImpl(allocator, args[0], args[1], null);
 }
 
 fn evalIndexOfFrom(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
     if (args.len != 3) return value.RuntimeError.NoMatchingOverload;
-    return evalIndexOfImpl(args[0], args[1], args[2]);
+    return evalIndexOfImpl(allocator, args[0], args[1], args[2]);
 }
 
-fn evalIndexOfImpl(text_val: value.Value, needle_val: value.Value, from_val: ?value.Value) cel_env.EvalError!value.Value {
+fn evalIndexOfImpl(allocator: std.mem.Allocator, text_val: value.Value, needle_val: value.Value, from_val: ?value.Value) cel_env.EvalError!value.Value {
     if (text_val != .string or needle_val != .string) return value.RuntimeError.TypeMismatch;
     const total = try codepointCount(text_val.string);
     const from = try offsetArgument(from_val, total) orelse 0;
@@ -277,7 +275,19 @@ fn evalIndexOfImpl(text_val: value.Value, needle_val: value.Value, from_val: ?va
     // nowhere from the end on.
     if (needle_val.string.len == 0) return .{ .int = @intCast(from) };
     if (from == total) return .{ .int = -1 };
-    return .{ .int = try indexOfCodepoints(text_val.string, needle_val.string, from) };
+    var replaced: std.ArrayListUnmanaged(u8) = .empty;
+    defer replaced.deinit(allocator);
+    const needle = try searchedNeedle(allocator, &replaced, needle_val.string);
+    return .{ .int = try indexOfCodepoints(text_val.string, needle, from) };
+}
+
+/// `needle` as it is searched in a valid text: with U+FFFD for each byte that
+/// is no UTF-8, as cel-go reads it, in `replaced`. Valid UTF-8 matches only
+/// where a code point starts.
+fn searchedNeedle(allocator: std.mem.Allocator, replaced: *std.ArrayListUnmanaged(u8), needle: []const u8) std.mem.Allocator.Error![]const u8 {
+    if (std.unicode.utf8ValidateSlice(needle)) return needle;
+    try utf8.appendValid(replaced, allocator, needle);
+    return replaced.items;
 }
 
 /// The offset of `indexOf` or `lastIndexOf`. As cel-spec requires, one that is
@@ -289,25 +299,26 @@ fn offsetArgument(from: ?value.Value, total: usize) cel_env.EvalError!?usize {
 }
 
 fn evalLastIndexOf(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
     if (args.len != 2) return value.RuntimeError.NoMatchingOverload;
-    return evalLastIndexOfImpl(args[0], args[1], null);
+    return evalLastIndexOfImpl(allocator, args[0], args[1], null);
 }
 
 fn evalLastIndexOfFrom(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
-    _ = allocator;
     if (args.len != 3) return value.RuntimeError.NoMatchingOverload;
-    return evalLastIndexOfImpl(args[0], args[1], args[2]);
+    return evalLastIndexOfImpl(allocator, args[0], args[1], args[2]);
 }
 
-fn evalLastIndexOfImpl(text_val: value.Value, needle_val: value.Value, from_val: ?value.Value) cel_env.EvalError!value.Value {
+fn evalLastIndexOfImpl(allocator: std.mem.Allocator, text_val: value.Value, needle_val: value.Value, from_val: ?value.Value) cel_env.EvalError!value.Value {
     if (text_val != .string or needle_val != .string) return value.RuntimeError.TypeMismatch;
     const total = try codepointCount(text_val.string);
     const given = try offsetArgument(from_val, total);
     const from = given orelse total;
     if (needle_val.string.len == 0) return .{ .int = @intCast(from) };
     if (given == total) return .{ .int = -1 };
-    return .{ .int = try lastIndexOfCodepoints(text_val.string, needle_val.string, from) };
+    var replaced: std.ArrayListUnmanaged(u8) = .empty;
+    defer replaced.deinit(allocator);
+    const needle = try searchedNeedle(allocator, &replaced, needle_val.string);
+    return .{ .int = try lastIndexOfCodepoints(text_val.string, needle, from) };
 }
 
 fn evalLowerAscii(allocator: std.mem.Allocator, args: []const value.Value) cel_env.EvalError!value.Value {
@@ -1164,21 +1175,13 @@ fn byteOffsetForCodepointIndex(text: []const u8, target: usize) cel_env.EvalErro
 
 fn indexOfCodepoints(text: []const u8, needle: []const u8, start_index: usize) cel_env.EvalError!i64 {
     const start_byte = try byteOffsetForCodepointIndex(text, start_index);
-    if (startsInsideCodepoint(needle)) return -1;
     const at = search.find(text[start_byte..], needle) orelse return -1;
     return @intCast(start_index + try codepointCount(text[start_byte..][0..at]));
-}
-
-/// A needle that starts with a continuation byte begins at no code point of a
-/// valid text. Any other needle matches only where a code point starts.
-fn startsInsideCodepoint(needle: []const u8) bool {
-    return needle[0] & 0b1100_0000 == 0b1000_0000;
 }
 
 /// Where the last match of `needle`, which is not empty, starts at or before
 /// the code point `last_allowed`, which is at most the length of `text`.
 fn lastIndexOfCodepoints(text: []const u8, needle: []const u8, last_allowed: usize) cel_env.EvalError!i64 {
-    if (startsInsideCodepoint(needle)) return -1;
     const last_start = try byteOffsetForCodepointIndex(text, last_allowed);
     var finder = search.Finder.init(text[0..@min(text.len, last_start +| needle.len)], needle);
     var best: ?usize = null;
@@ -1457,6 +1460,20 @@ test "strings-invalid-utf8-oob: an invalid byte is a unit of one byte" {
         var trimmed = try evalTrim(std.testing.allocator, &.{.{ .string = @constCast(case[0]) }});
         defer trimmed.deinit(std.testing.allocator);
         try std.testing.expectEqualStrings(case[1], trimmed.string);
+    }
+}
+
+test "indexOf reads a needle that is not UTF-8 with U+FFFD for each bad byte" {
+    var needle = "\xf0".*;
+    for ([_]struct { []const u8, i64 }{
+        // The byte stands inside the first character, and matches none.
+        .{ "\u{1F600}x", -1 },
+        .{ "\u{1F600}x\u{fffd}", 2 },
+    }) |case| {
+        for ([_]cel_env.FunctionImpl{ evalIndexOf, evalLastIndexOf }) |function| {
+            const found = try function(std.testing.allocator, &.{ .{ .string = @constCast(case[0]) }, .{ .string = &needle } });
+            try std.testing.expectEqual(case[1], found.int);
+        }
     }
 }
 

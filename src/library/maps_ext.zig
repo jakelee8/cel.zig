@@ -1,6 +1,7 @@
 const std = @import("std");
 const cel_env = @import("../env/env.zig");
 const types = @import("../env/types.zig");
+const typing = @import("../checker/typing.zig");
 const value = @import("../env/value.zig");
 const limits = @import("../eval/limits.zig");
 const compile_mod = @import("../compiler/compile.zig");
@@ -24,8 +25,8 @@ fn matchMapMerge(environment: *const cel_env.Env, params: []const types.TypeRef)
     const spec_a = environment.types.spec(params[0]);
     const spec_b = environment.types.spec(params[1]);
     if (spec_a == .dyn or spec_b == .dyn) return environment.types.builtins.dyn_type;
-    if (params[0] != params[1]) return null;
-    return params[0];
+    const key, const item = typing.commonTypes(2, environment, .{ spec_a.map.key, spec_a.map.value }, .{ spec_b.map.key, spec_b.map.value }) orelse return null;
+    return environment.types.mapOf(key, item) catch null;
 }
 
 fn isMapLike(environment: *const cel_env.Env, actual: types.TypeRef) bool {
@@ -88,11 +89,32 @@ test "maps merge library works" {
     var activation = Activation.init(std.testing.allocator);
     defer activation.deinit();
 
-    var program = try compile_mod.compile(std.testing.allocator, &environment, "{'a': 1}.merge({'a': 2, 'b': 3}) == {'a': 2, 'b': 3}");
-    defer program.deinit();
-    var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expect(result.bool);
+    const t = environment.types.builtins;
+    try environment.addVarTyped("st", try environment.types.mapOf(t.string_type, t.dyn_type));
+    var key = "a".*;
+    var entries: [1]value.MapEntry = .{.{ .key = .{ .string = &key }, .value = .{ .int = 2 } }};
+    try activation.put("st", .{ .map = .fromOwnedSlice(&entries) });
+
+    for ([_][]const u8{
+        "{'a': 1}.merge({'a': 2, 'b': 3}) == {'a': 2, 'b': 3}",
+        // `dyn` beside another key or value type, as for `st`.
+        "{'b': 1}.merge(st).size() == 2",
+        "st.merge({'b': 1}).size() == 2",
+        "{'b': 1}.merge({'a': dyn(2)}).a == 2",
+    }) |source| {
+        errdefer std.debug.print("expression: {s}\n", .{source});
+        for ([_]bool{ false, true }) |unchecked| {
+            var program = if (unchecked)
+                try compile_mod.compileUnchecked(std.testing.allocator, &environment, source)
+            else
+                try compile_mod.compile(std.testing.allocator, &environment, source);
+            defer program.deinit();
+            var result = try eval_impl.evalWithOptions(std.testing.allocator, &program, &activation, .{});
+            defer result.deinit(std.testing.allocator);
+            try std.testing.expect(result.bool);
+        }
+    }
+    try std.testing.expectError(error.InvalidCall, compile_mod.compile(std.testing.allocator, &environment, "{'a': 1}.merge({1: 1})"));
 }
 
 test "maps merge treats numeric keys with CEL equality" {

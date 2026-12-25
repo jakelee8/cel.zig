@@ -294,6 +294,32 @@ fn blockSlots(program: *const Program, index: ast.Index) ?ast.Index {
     return program.ast.expr_ranges.items[args.start];
 }
 
+/// Whether `a` and `b` are one type when each wrapper in them is read as its
+/// scalar.
+fn sameWithoutWrappers(provider: *const types.TypeProvider, a: types.TypeRef, b: types.TypeRef) bool {
+    const x = provider.readType(a);
+    const y = provider.readType(b);
+    if (x == y) return true;
+    return switch (provider.spec(x)) {
+        .list => |element| switch (provider.spec(y)) {
+            .list => |other| sameWithoutWrappers(provider, element, other),
+            else => false,
+        },
+        .map => |pair| switch (provider.spec(y)) {
+            .map => |other| sameWithoutWrappers(provider, pair.key, other.key) and sameWithoutWrappers(provider, pair.value, other.value),
+            else => false,
+        },
+        .abstract => |abstract_ty| switch (provider.spec(y)) {
+            .abstract => |other| std.mem.eql(u8, abstract_ty.name, other.name) and abstract_ty.params.len == other.params.len and
+                for (abstract_ty.params, other.params) |param, against| {
+                    if (!sameWithoutWrappers(provider, param, against)) break false;
+                } else true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
 /// Reports the node when its type is not `expected`, which the first one sets.
 fn expectType(
     allocator: std.mem.Allocator,
@@ -314,7 +340,7 @@ fn expectType(
         expected.* = ty;
         return false;
     };
-    if (wanted == ty) return false;
+    if (sameWithoutWrappers(program.typeProvider(), wanted, ty)) return false;
     const wanted_name = try program.formatType(allocator, wanted);
     defer allocator.free(wanted_name);
     const found_name = try program.formatType(allocator, ty);
