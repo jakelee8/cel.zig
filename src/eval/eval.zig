@@ -823,7 +823,7 @@ const Evaluator = struct {
     /// qualifier.
     fn addLink(self: *Evaluator, attribute: *CapturedAttribute, link: *const Link) env.EvalError!bool {
         const qualifier: partial.Qualifier = switch (self.program.ast.node(link.node).data) {
-            .select => |select| .{ .string = try self.allocator.dupe(u8, self.program.ast.strings.get(select.field)) },
+            .select => |select| .{ .string = try self.allocator.dupe(u8, self.program.ast.strings.getName(select.field)) },
             .index => try qualifierFromValue(self.allocator, link.operand.?) orelse return false,
             else => unreachable,
         };
@@ -902,7 +902,7 @@ const Evaluator = struct {
                 const optional_result = select.optional or optional_chain;
                 var maybe = if (base) |found| try self.lookupSelectValue(
                     found,
-                    self.program.ast.strings.get(select.field),
+                    self.program.ast.strings.getName(select.field),
                     if (presence) .presence else if (optional_result) .optional else .normal,
                 ) else null;
                 if (!presence) return self.accessResult(maybe, optional_result, value.RuntimeError.NoSuchField);
@@ -1500,7 +1500,7 @@ const Evaluator = struct {
         try inits.ensureTotalCapacity(self.allocator, msg.fields.len);
         for (0..msg.fields.len) |i| {
             const init_field = self.program.ast.field_inits.items[msg.fields.start + i];
-            const field_name = self.program.ast.strings.get(init_field.name);
+            const field_name = self.program.ast.strings.getName(init_field.name);
             const field = desc.lookupField(field_name) orelse return value.RuntimeError.NoSuchField;
             for (inits.items) |existing| {
                 if (std.mem.eql(u8, existing.field.name, field_name)) return value.RuntimeError.DuplicateMessageField;

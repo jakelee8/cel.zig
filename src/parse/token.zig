@@ -43,6 +43,7 @@ pub const Tag = enum {
 pub const Data = union(enum) {
     none,
     string_id: strings.StringTable.Id,
+    name: strings.StringTable.NameId,
     int_value: i64,
     uint_value: u64,
     float_value: f64,

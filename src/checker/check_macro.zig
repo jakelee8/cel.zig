@@ -14,7 +14,7 @@ pub fn checkHasMacro(comptime ErrorType: type, self: anytype, index: ast.Index, 
                 .message => |name| {
                     const desc = self.env.lookupMessage(name) orelse return ErrorType.UnknownMessageType;
                     if (desc.kind != .plain) return ErrorType.InvalidMacro;
-                    const field_name = self.ast.strings.get(select.field);
+                    const field_name = self.ast.strings.getName(select.field);
                     _ = desc.lookupField(field_name) orelse return ErrorType.UnknownMessageField;
                 },
                 .map, .dyn, .type_param => {},
@@ -101,7 +101,7 @@ pub fn checkReceiverMacro(comptime ErrorType: type, self: anytype, index: ast.In
         first: types.TypeRef,
         second: types.TypeRef,
     };
-    const macro_name = self.ast.strings.get(call.name);
+    const macro_name = self.ast.strings.getName(call.name);
     const has_list_library = self.env.hasLibrary("cel.lib.ext.lists");
     const has_two_var_library = self.env.hasLibrary("cel.lib.ext.comprev2");
     const is_optional_macro = self.env.optional_types and
@@ -369,7 +369,7 @@ fn checkSingleEntryMapTransform(comptime ErrorType: type, self: anytype, transfo
 
 pub fn receiverTargetIsNamespace(self: anytype, target: ast.Index, namespace: []const u8) bool {
     const ident_id = scope_mod.simpleIdent(self.ast, target) orelse return false;
-    return std.mem.eql(u8, self.ast.strings.get(ident_id), namespace);
+    return std.mem.eql(u8, self.ast.strings.getName(ident_id), namespace);
 }
 
 // ---------------------------------------------------------------------------

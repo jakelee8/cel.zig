@@ -22,8 +22,9 @@ pub const Error = std.mem.Allocator.Error ||
         ExpressionNestingExceeded,
         ExpressionTooLarge,
         /// A template of a host macro names an argument or a receiver that
-        /// the call does not have, or holds a literal that no text has: a
-        /// double that is not finite, or a string that is not UTF-8.
+        /// the call does not have, or holds what no text has: a double that
+        /// is not finite, a string that is not UTF-8, or a name that holds a
+        /// backtick.
         InvalidMacro,
     };
 
@@ -180,7 +181,7 @@ pub fn stackKind(tree: *const ast.Ast, data: ast.Data) StackKind {
         .message => .message,
         .select => .select,
         .index => .index,
-        .call => |call| if (call.args.len == 1 and std.mem.eql(u8, tree.strings.get(tree.name_segments.items[call.name.segments.start]), "has"))
+        .call => |call| if (call.args.len == 1 and std.mem.eql(u8, tree.strings.getName(tree.name_segments.items[call.name.segments.start]), "has"))
             .has
         else
             .call,
@@ -189,7 +190,7 @@ pub fn stackKind(tree: *const ast.Ast, data: ast.Data) StackKind {
 }
 
 fn receiverKind(tree: *const ast.Ast, call: ast.ReceiverCall) StackKind {
-    const name = tree.strings.get(call.name);
+    const name = tree.strings.getName(call.name);
     const args = call.args.len;
     const Macro = struct { name: []const u8, args: u32, kind: StackKind };
     const macros = [_]Macro{
@@ -229,7 +230,7 @@ fn receiverKind(tree: *const ast.Ast, call: ast.ReceiverCall) StackKind {
 fn isCelNamespace(tree: *const ast.Ast, index: ast.Index) bool {
     const data = tree.node(index).data;
     return data == .ident and data.ident.segments.len == 1 and
-        std.mem.eql(u8, tree.strings.get(tree.name_segments.items[data.ident.segments.start]), "cel");
+        std.mem.eql(u8, tree.strings.getName(tree.name_segments.items[data.ident.segments.start]), "cel");
 }
 
 /// One expansion of a host macro.
@@ -254,7 +255,7 @@ const Parser = struct {
     weights: InlineList(u32, 128),
     macro_nodes: u32 = 0,
     /// The name of each `fresh` number that an expansion used.
-    fresh_names: std.AutoHashMapUnmanaged(u32, strings.StringTable.Id) = .empty,
+    fresh_names: std.AutoHashMapUnmanaged(u32, strings.StringTable.NameId) = .empty,
 
     fn init(allocator: std.mem.Allocator, source: []const u8, options: Options) !Parser {
         var result = Parser{
@@ -851,7 +852,7 @@ const Parser = struct {
             absolute = true;
         }
 
-        var segments: std.ArrayListUnmanaged(strings.StringTable.Id) = .empty;
+        var segments: std.ArrayListUnmanaged(strings.StringTable.NameId) = .empty;
         defer segments.deinit(self.allocator);
 
         try segments.append(self.allocator, try self.expectIdentifier(true));
@@ -896,7 +897,7 @@ const Parser = struct {
     /// What the call of `name` becomes when a host macro takes it.
     fn expandMacro(
         self: *Parser,
-        name: strings.StringTable.Id,
+        name: strings.StringTable.NameId,
         target: ?ast.Index,
         args: ast.Range,
         where: span.Span,
@@ -906,7 +907,7 @@ const Parser = struct {
         if (target) |receiver| {
             if (isCelNamespace(&self.ast, receiver)) return null;
         }
-        const text = self.ast.strings.get(name);
+        const text = self.ast.strings.getName(name);
         const macro = for (self.options.macros) |macro| {
             if (macro.takes(text, target != null, args.len)) break macro;
         } else return null;
@@ -989,7 +990,7 @@ const Parser = struct {
             },
             .select => |select| .{ .select = .{
                 .target = try self.build(scratch, expansion, select.target),
-                .field = try self.intern(select.field),
+                .field = try self.templateNameId(select.field),
                 .optional = false,
             } },
             .index => |access| .{ .index = .{
@@ -1003,7 +1004,7 @@ const Parser = struct {
             } },
             .receiver_call => |call| .{ .receiver_call = .{
                 .target = try self.build(scratch, expansion, call.target),
-                .name = try self.intern(call.name),
+                .name = try self.templateNameId(call.name),
                 .args = try self.buildArgs(scratch, expansion, call.args),
             } },
         };
@@ -1101,13 +1102,17 @@ const Parser = struct {
 
     fn templateName(self: *Parser, name: []const u8) Error!ast.NameRef {
         const absolute = std.mem.startsWith(u8, name, ".");
-        return self.ast.appendName(absolute, &.{try self.intern(name[@intFromBool(absolute)..])});
+        return self.ast.appendName(absolute, &.{try self.templateNameId(name[@intFromBool(absolute)..])});
+    }
+
+    fn templateNameId(self: *Parser, name: []const u8) Error!strings.StringTable.NameId {
+        return try self.ast.strings.internName(self.allocator, name) orelse Error.InvalidMacro;
     }
 
     /// Underscores, `m` and the number. It has one underscore more than the
     /// longest run of them before an `m` in the source, so no name of the
     /// source can be it.
-    fn freshName(self: *Parser, number: u32) Error!strings.StringTable.Id {
+    fn freshName(self: *Parser, number: u32) Error!strings.StringTable.NameId {
         const entry = try self.fresh_names.getOrPut(self.allocator, number);
         if (entry.found_existing) return entry.value_ptr.*;
         errdefer _ = self.fresh_names.remove(number);
@@ -1128,7 +1133,7 @@ const Parser = struct {
         defer self.allocator.free(name);
         @memset(name[0 .. longest + 1], '_');
         @memcpy(name[longest + 1 ..], suffix);
-        entry.value_ptr.* = try self.intern(name);
+        entry.value_ptr.* = (try self.ast.strings.internName(self.allocator, name)).?;
         return entry.value_ptr.*;
     }
 
@@ -1150,13 +1155,13 @@ const Parser = struct {
         return i < self.tokens.items.len and self.tokens.items[i].tag == .l_brace;
     }
 
-    fn expectIdentifier(self: *Parser, allow_reserved: bool) Error!strings.StringTable.Id {
+    fn expectIdentifier(self: *Parser, allow_reserved: bool) Error!strings.StringTable.NameId {
         const tok = self.current();
         if (tok.tag != .identifier) {
             return if (tok.tag == .eof) Error.UnexpectedEof else Error.ExpectedIdentifier;
         }
-        const id = tok.data.string_id;
-        if (!allow_reserved and token.isReservedWord(self.ast.strings.get(id))) {
+        const id = tok.data.name;
+        if (!allow_reserved and token.isReservedWord(self.ast.strings.getName(id))) {
             return Error.ReservedIdentifier;
         }
         _ = self.advance();

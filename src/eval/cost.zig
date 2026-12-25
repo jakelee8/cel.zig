@@ -207,7 +207,7 @@ fn functionName(program: *const Program, node_index: ast.Index) []const u8 {
         .call => |call| if (call.name.segments.len == 1) program.ast.name_segments.items[call.name.segments.start] else return "",
         else => return "",
     };
-    return program.ast.strings.get(name);
+    return program.ast.strings.getName(name);
 }
 
 fn estimateMacro(

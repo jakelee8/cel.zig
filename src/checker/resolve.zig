@@ -131,7 +131,7 @@ fn appendQualifiedExpr(
             for (0..name_ref.segments.len) |i| {
                 if (buffer.items.len > 0) try buffer.append(self.allocator, '.');
                 const id = self.ast.name_segments.items[name_ref.segments.start + i];
-                try buffer.appendSlice(self.allocator, self.ast.strings.get(id));
+                try buffer.appendSlice(self.allocator, self.ast.strings.getName(id));
             }
             return true;
         },
@@ -139,19 +139,19 @@ fn appendQualifiedExpr(
             if (select.optional) return false;
             if (!try appendQualifiedExpr(ErrorType, self, select.target, buffer, absolute)) return false;
             try buffer.append(self.allocator, '.');
-            try buffer.appendSlice(self.allocator, self.ast.strings.get(select.field));
+            try buffer.appendSlice(self.allocator, self.ast.strings.getName(select.field));
             return true;
         },
         else => return false,
     }
 }
 
-pub fn joinQualifiedCallName(comptime ErrorType: type, self: anytype, target: ast.Index, field: strings.StringTable.Id) ErrorType!?QualifiedName {
+pub fn joinQualifiedCallName(comptime ErrorType: type, self: anytype, target: ast.Index, field: strings.StringTable.NameId) ErrorType!?QualifiedName {
     const prefix = try joinQualifiedExpr(ErrorType, self, target) orelse return null;
     defer self.allocator.free(prefix.text);
     return .{
         .absolute = prefix.absolute,
-        .text = try std.mem.concat(self.allocator, u8, &.{ prefix.text, ".", self.ast.strings.get(field) }),
+        .text = try std.mem.concat(self.allocator, u8, &.{ prefix.text, ".", self.ast.strings.getName(field) }),
     };
 }
 
@@ -189,7 +189,7 @@ pub fn joinedNameRefLen(tree: *const ast.Ast, name_ref: ast.NameRef) usize {
     for (0..name_ref.segments.len) |i| {
         if (i > 0) total += 1;
         const id = tree.name_segments.items[name_ref.segments.start + i];
-        total += tree.strings.get(id).len;
+        total += tree.strings.getName(id).len;
     }
     return total;
 }
@@ -202,7 +202,7 @@ pub fn writeJoinedNameRef(tree: *const ast.Ast, name_ref: ast.NameRef, out: []u8
             cursor += 1;
         }
         const id = tree.name_segments.items[name_ref.segments.start + i];
-        const segment = tree.strings.get(id);
+        const segment = tree.strings.getName(id);
         @memcpy(out[cursor .. cursor + segment.len], segment);
         cursor += segment.len;
     }
@@ -217,7 +217,7 @@ test "the segments of a name are joined by dots" {
     var tree = ast.Ast.init(std.testing.allocator);
     defer tree.deinit();
     for ([_][]const u8{ "foo", "b", "c" }) |segment| {
-        try tree.name_segments.append(std.testing.allocator, try tree.strings.intern(std.testing.allocator, segment));
+        try tree.name_segments.append(std.testing.allocator, (try tree.strings.internName(std.testing.allocator, segment)).?);
     }
     for ([_][]const u8{ "foo", "foo.b", "foo.b.c" }, 1..) |joined, len| {
         const name_ref = ast.NameRef{ .absolute = false, .segments = .{ .start = 0, .len = @intCast(len) } };

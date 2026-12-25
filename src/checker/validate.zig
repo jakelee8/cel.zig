@@ -263,11 +263,11 @@ fn walkLiterals(
             }
         },
         .receiver_call => |call| {
-            if (std.mem.eql(u8, tree.strings.get(call.name), "format")) return walkLiterals(allocator, program, result, call.target);
+            if (std.mem.eql(u8, tree.strings.getName(call.name), "format")) return walkLiterals(allocator, program, result, call.target);
         },
         .call => |call| {
             if (call.name.segments.len == 1 and
-                std.mem.eql(u8, tree.strings.get(tree.name_segments.items[call.name.segments.start]), "format")) return;
+                std.mem.eql(u8, tree.strings.getName(tree.name_segments.items[call.name.segments.start]), "format")) return;
         },
         else => {},
     }

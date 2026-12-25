@@ -60,13 +60,13 @@ pub const Call = struct {
 
 pub const ReceiverCall = struct {
     target: Index,
-    name: strings.StringTable.Id,
+    name: strings.StringTable.NameId,
     args: Range,
 };
 
 pub const Select = struct {
     target: Index,
-    field: strings.StringTable.Id,
+    field: strings.StringTable.NameId,
     optional: bool,
 };
 
@@ -89,7 +89,7 @@ pub const MapEntry = struct {
 
 pub const FieldInit = struct {
     optional: bool,
-    name: strings.StringTable.Id,
+    name: strings.StringTable.NameId,
     value: Index,
 };
 
@@ -138,7 +138,7 @@ pub const Ast = struct {
     list_items: std.ArrayListUnmanaged(ListItem) = .empty,
     map_entries: std.ArrayListUnmanaged(MapEntry) = .empty,
     field_inits: std.ArrayListUnmanaged(FieldInit) = .empty,
-    name_segments: std.ArrayListUnmanaged(strings.StringTable.Id) = .empty,
+    name_segments: std.ArrayListUnmanaged(strings.StringTable.NameId) = .empty,
     root: ?Index = null,
 
     pub fn init(allocator: std.mem.Allocator) Ast {
@@ -253,7 +253,7 @@ pub const Ast = struct {
         };
     }
 
-    pub fn appendName(self: *Ast, absolute: bool, values: []const strings.StringTable.Id) !NameRef {
+    pub fn appendName(self: *Ast, absolute: bool, values: []const strings.StringTable.NameId) !NameRef {
         const start: u32 = @intCast(self.name_segments.items.len);
         try self.name_segments.appendSlice(self.allocator, values);
         return .{

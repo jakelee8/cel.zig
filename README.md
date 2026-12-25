@@ -245,7 +245,7 @@ defer program.deinit();
 - `.fresh = k` is a name that no name of the source can meet.
 - `.args = null` takes any count. The nearest environment's macro wins, and within one environment an exact count before any count. `error.MacroExists` rejects a second one for the same name, style and count, and the name of a macro of the language. Calls on `cel` are never given to a host macro.
 - Text that cel.zig wrote, a residual or an unparsed program, holds the expansion. `cel.compileExpanded`, or `cel.compileExpandedUnchecked` for the text of an unchecked program, reads it without the host macros, which could expand one of its calls once more, so `cel.compile` reads such text only for an `Env` without host macros. The expansion can nest deeper than its source and then needs a higher `nesting_depth`.
-- A template with a double that is not finite, or with a string that is not UTF-8, is `error.InvalidMacro`: it has no text.
+- A template with a double that is not finite, with a string that is not UTF-8, or with a name that holds a backtick is `error.InvalidMacro`: it has no text.
 
 ### Type parameters in type values
 
@@ -401,6 +401,8 @@ defer program.deinit();
 const source = try cel.unparseProgram(allocator, &program);
 defer allocator.free(source);
 ```
+
+A host can change a parsed tree before `cel.compileParsed` or `cel.compileParsedUnchecked` takes it. A name in the tree is a `NameId`, which `tree.strings.internName` gives. It gives null for a text that holds a backtick, because CEL cannot write such a name. A declared message can have a field with such a name. No select and no message literal can name it, and `proto.hasExt` and `proto.getExt` read it.
 
 ### Accessing Internals
 
@@ -765,7 +767,8 @@ Code that used an earlier version of the library has to expect these:
 - The reported cost is rounded down, and a growth of memory costs more, so a budget that is just enough can be too small.
 - `compileOptimized` does not run a host function with constant arguments unless its library is pure.
 - A second library under an installed name with another installer is `LibraryExists`. `Env.init` owns the constants that it gets, also when it fails.
-- A template literal that has no text is `InvalidMacro`.
+- A template literal that has no text is `InvalidMacro`, and so is a template name that holds a backtick.
+- A name in a tree is a `StringTable.NameId`: `strings.internName` makes it and `strings.getName` reads it. The token of an identifier holds it as `name`.
 - The names that a residual adds have a leading dot.
 - `Program.call_resolution` has the tags `optional_or` and `several`, and `enum_ctor` holds a name.
 

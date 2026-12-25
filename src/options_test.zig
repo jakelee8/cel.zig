@@ -871,6 +871,54 @@ test "what a template can and cannot say" {
     try expectInt(1, &environment, "x.bind(1, 2, 3)", &activation);
 }
 
+test "a template name that holds a backtick has no text" {
+    const names = [_]Template{
+        .{ .select = .{ .target = &arg0, .field = "a`b" } },
+        .{ .ident = "a`b" },
+        .{ .ident = ".a`b" },
+        .{ .call = .{ .name = "f`g", .args = &.{&arg0} } },
+        .{ .receiver_call = .{ .target = &arg0, .name = "f`g", .args = &.{} } },
+    };
+    inline for (names) |name| {
+        var environment = try cel.Env.init(gpa, &.{
+            cel.macro(.{ .name = "m", .args = 1, .expand = gives(&name) }),
+        });
+        defer environment.deinit();
+        try std.testing.expectError(error.InvalidMacro, cel.compileUnchecked(gpa, &environment, "m({'a': 1})"));
+    }
+}
+
+/// Compiles `source` with each index of a literal string made a select, where
+/// the string can be a name.
+fn compileWithSelects(environment: *cel.Env, source: []const u8) !cel.Program {
+    var tree = try cel.parseExpr(gpa, source);
+    for (tree.nodes.items) |*node| {
+        if (node.data != .index) continue;
+        const access = node.data.index;
+        const key = tree.node(access.index).data;
+        if (key != .literal_string) continue;
+        const name = tree.strings.internName(gpa, tree.strings.get(key.literal_string)) catch |err| {
+            tree.deinit();
+            return err;
+        } orelse continue;
+        node.data = .{ .select = .{ .target = access.target, .field = name, .optional = access.optional } };
+    }
+    return cel.compileParsed(gpa, environment, tree);
+}
+
+test "a tree that a host changes reads a field by any name that has a text" {
+    var environment = try cel.Env.init(gpa, &.{
+        cel.message("M", &.{ cel.field("first name", cel.IntType), cel.field("a`b", cel.IntType) }),
+        cel.variable("m", cel.ObjectType("M")),
+    });
+    defer environment.deinit();
+
+    var program = try compileWithSelects(&environment, "has(m['first name']) && m['first name'] == 1");
+    defer program.deinit();
+    try expectUnparsed("has(m.`first name`) && m.`first name` == 1", &program);
+    try std.testing.expectError(error.InvalidIndexOperand, compileWithSelects(&environment, "m['a`b'] == 1"));
+}
+
 // ---------------------------------------------------------------------------
 // The rank of a dynamic function, with the other rules of its lookup
 // ---------------------------------------------------------------------------

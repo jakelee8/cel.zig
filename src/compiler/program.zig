@@ -51,7 +51,7 @@ pub const IterVar = struct {
 
 /// A name that a macro binds.
 pub const BindingRef = union(enum) {
-    ident: strings.StringTable.Id,
+    ident: strings.StringTable.NameId,
     iter_var: IterVar,
 };
 
