@@ -62,12 +62,10 @@ pub fn lookupName(comptime ErrorType: type, self: anytype, name: []const u8, abs
         const denoted = switch (findDeclaration(environment, full, as_written) orelse continue) {
             .variable => |found| {
                 const ty = try provider.compiledType(found.types, found.type);
-                const spec = provider.spec(ty);
-                const inner = if (spec == .wrapper) provider.spec(spec.wrapper) else spec;
                 entry.found = .{ .variable = .{
                     .name = found.name,
-                    .bool = spec == .bool,
-                    .uint = inner == .uint,
+                    .bool = provider.spec(ty) == .bool,
+                    .uint = provider.spec(provider.readType(ty)) == .uint,
                     .abbreviated = if (environment.standsForItself(name, absolute)) 0 else @intCast(name.len),
                 } };
                 return .{ .type = ty, .entry = entry };

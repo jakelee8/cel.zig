@@ -238,10 +238,7 @@ pub fn isEqualOrLessSpecific(self: anytype, a: types.TypeRef, b: types.TypeRef) 
             },
             else => false,
         },
-        .wrapper => |a_inner| switch (b_spec) {
-            .wrapper => |b_inner| isEqualOrLessSpecific(self, a_inner, b_inner),
-            else => isEqualOrLessSpecific(self, a_inner, b),
-        },
+        .wrapper => isEqualOrLessSpecific(self, self.env.types.readType(a), self.env.types.readType(b)),
         else => false,
     };
 }
