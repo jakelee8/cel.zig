@@ -159,11 +159,11 @@ const Lexer = struct {
             return .{ .tag = .in_kw, .where = span.Span.init(start, self.offset) };
         }
 
-        const id = try self.strings.intern(self.allocator, text);
+        const name = (try self.strings.internName(self.allocator, text)).?;
         return .{
             .tag = .identifier,
             .where = span.Span.init(start, self.offset),
-            .data = .{ .string_id = id },
+            .data = .{ .name = name },
         };
     }
 
@@ -345,12 +345,13 @@ const Lexer = struct {
         const content_start = self.offset;
         while (self.peek()) |ch| {
             if (ch == '`') {
-                const id = try self.strings.intern(self.allocator, self.source[content_start..self.offset]);
+                // The name ends at the first backtick, so it holds none.
+                const name = (try self.strings.internName(self.allocator, self.source[content_start..self.offset])).?;
                 self.offset += 1;
                 return .{
                     .tag = .identifier,
                     .where = span.Span.init(start, self.offset),
-                    .data = .{ .string_id = id },
+                    .data = .{ .name = name },
                 };
             }
             self.offset += 1;
@@ -594,7 +595,7 @@ test "lex identifiers, keywords and reserved words" {
     const expected = [_]token.Tag{ .identifier, .in_kw, .bool_true, .bool_false, .null_lit, .identifier, .identifier, .identifier, .eof };
     try std.testing.expectEqual(expected.len, toks.items.len);
     for (expected, toks.items) |want, got| try std.testing.expectEqual(want, got.tag);
-    try std.testing.expect(token.isReservedWord(table.get(toks.items[5].data.string_id)));
+    try std.testing.expect(token.isReservedWord(table.getName(toks.items[5].data.name)));
 }
 
 test "lex tokens next to each other, comments and spans" {
@@ -673,7 +674,12 @@ test "lex string, bytes and quoted identifier literals" {
         var toks = try tokenize(std.testing.allocator, case.input, &table);
         defer toks.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.expected_tag, toks.items[0].tag);
-        try std.testing.expectEqualStrings(case.expected_value, table.get(toks.items[0].data.string_id));
+        const text = switch (toks.items[0].data) {
+            .string_id => |id| table.get(id),
+            .name => |name| table.getName(name),
+            else => unreachable,
+        };
+        try std.testing.expectEqualStrings(case.expected_value, text);
     }
 }
 

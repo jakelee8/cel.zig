@@ -6,8 +6,9 @@ const ast = @import("ast.zig");
 
 /// What a call of a macro becomes. It holds no node of the tree: the parser
 /// makes a node for each template that it meets, so one template that is used
-/// in two places is made twice. A literal that no text has, a double that is
-/// not finite or a string that is not UTF-8, is `error.InvalidMacro`.
+/// in two places is made twice. What no text has is `error.InvalidMacro`: a
+/// double that is not finite, a string that is not UTF-8, or a name that holds
+/// a backtick.
 pub const Template = union(enum) {
     /// The argument at this place. Its first use takes the parsed argument,
     /// each later one a copy of it.

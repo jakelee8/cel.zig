@@ -108,8 +108,8 @@ pub fn bindingRefOf(tree: *const ast.Ast, index: ast.Index) ?BindingRef {
         },
         .receiver_call => |call| {
             const target = simpleIdent(tree, call.target) orelse return null;
-            if (!std.mem.eql(u8, tree.strings.get(target), "cel")) return null;
-            if (!std.mem.eql(u8, tree.strings.get(call.name), "iterVar")) return null;
+            if (!std.mem.eql(u8, tree.strings.getName(target), "cel")) return null;
+            if (!std.mem.eql(u8, tree.strings.getName(call.name), "iterVar")) return null;
             return .{ .iter_var = iterVarOf(tree, call.args) orelse return null };
         },
         else => null,
@@ -135,7 +135,7 @@ fn spells(tree: *const ast.Ast, name_ref: ast.NameRef, text: []const u8) bool {
             if (!std.mem.startsWith(u8, rest, ".")) return false;
             rest = rest[1..];
         }
-        const segment = tree.strings.get(id);
+        const segment = tree.strings.getName(id);
         if (!std.mem.startsWith(u8, rest, segment)) return false;
         rest = rest[segment.len..];
     }

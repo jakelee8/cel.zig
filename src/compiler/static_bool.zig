@@ -261,7 +261,7 @@ pub fn appendQualifiedName(
             for (0..name_ref.segments.len) |i| {
                 if (buffer.items.len > 0) try buffer.append(allocator, '.');
                 const id = tree.name_segments.items[name_ref.segments.start + i];
-                try buffer.appendSlice(allocator, tree.strings.get(id));
+                try buffer.appendSlice(allocator, tree.strings.getName(id));
             }
             return true;
         },
@@ -269,7 +269,7 @@ pub fn appendQualifiedName(
             if (select.optional) return false;
             if (!try appendQualifiedName(allocator, tree, select.target, buffer, absolute)) return false;
             try buffer.append(allocator, '.');
-            try buffer.appendSlice(allocator, tree.strings.get(select.field));
+            try buffer.appendSlice(allocator, tree.strings.getName(select.field));
             return true;
         },
         else => return false,

@@ -129,7 +129,7 @@ pub const Writer = struct {
                     if (i != 0) try self.buffer.appendSlice(self.allocator, ", ");
                     const field = self.tree.field_inits.items[msg.fields.start + i];
                     if (field.optional) try self.buffer.append(self.allocator, '?');
-                    try self.writeIdentifier(self.tree.strings.get(field.name));
+                    try self.writeIdentifier(self.tree.strings.getName(field.name));
                     try self.buffer.appendSlice(self.allocator, ": ");
                     try self.writeNested(field.value, 0, .none);
                 }
@@ -147,7 +147,7 @@ pub const Writer = struct {
             .receiver_call => |call| {
                 try self.writeNode(call.target, prec, .target);
                 try self.buffer.append(self.allocator, '.');
-                try self.writeIdentifier(self.tree.strings.get(call.name));
+                try self.writeIdentifier(self.tree.strings.getName(call.name));
                 try self.buffer.append(self.allocator, '(');
                 for (0..call.args.len) |i| {
                     if (i != 0) try self.buffer.appendSlice(self.allocator, ", ");
@@ -159,7 +159,7 @@ pub const Writer = struct {
                 try self.writeNode(select.target, prec, .target);
                 try self.buffer.append(self.allocator, '.');
                 if (select.optional) try self.buffer.append(self.allocator, '?');
-                try self.writeIdentifier(self.tree.strings.get(select.field));
+                try self.writeIdentifier(self.tree.strings.getName(select.field));
             },
             .index => |access| {
                 try self.writeNode(access.target, prec, .left);
@@ -225,7 +225,7 @@ pub const Writer = struct {
         for (0..name_ref.segments.len) |i| {
             if (i != 0) try self.buffer.append(self.allocator, '.');
             const id = self.tree.name_segments.items[name_ref.segments.start + i];
-            try self.writeIdentifier(self.tree.strings.get(id));
+            try self.writeIdentifier(self.tree.strings.getName(id));
         }
     }
 

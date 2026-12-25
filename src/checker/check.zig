@@ -569,7 +569,7 @@ const UncheckedCompiler = struct {
     fn walkReceiverCall(self: *UncheckedCompiler, index: ast.Index, call: ast.ReceiverCall) parser.Error!types.TypeRef {
         const c = &self.checker;
         const builtins = &c.env.types.builtins;
-        const name = c.ast.strings.get(call.name);
+        const name = c.ast.strings.getName(call.name);
         if (c.receiverTargetIsNamespace(call.target, "cel")) {
             if (try self.walkCelMacro(index, name, call.args)) |ty| return ty;
         }
@@ -1137,8 +1137,8 @@ const Checker = struct {
     }
 
     /// The type of a field of the message, as a type of the compile.
-    fn fieldType(self: *Checker, found: env.Declared(*const schema.MessageDecl), name: strings.StringTable.Id) Error!types.TypeRef {
-        const field = found.decl.lookupField(self.ast.strings.get(name)) orelse return Error.UnknownMessageField;
+    fn fieldType(self: *Checker, found: env.Declared(*const schema.MessageDecl), name: strings.StringTable.NameId) Error!types.TypeRef {
+        const field = found.decl.lookupField(self.ast.strings.getName(name)) orelse return Error.UnknownMessageField;
         return self.env.types.compiledType(found.types, field.ty);
     }
 
@@ -1300,7 +1300,7 @@ const Checker = struct {
                 },
                 .args = call.args,
             };
-            const field_name = self.ast.strings.get(call.name);
+            const field_name = self.ast.strings.getName(call.name);
             if (std.mem.eql(u8, field_name, "bind")) {
                 return self.checkBindMacro(index, synthetic);
             }
@@ -1345,7 +1345,7 @@ const Checker = struct {
         if (!args_checked) try self.checkArgs(call.args, &args);
         args.itemsMut()[0] = target_ty;
 
-        const field_name = self.ast.strings.get(call.name);
+        const field_name = self.ast.strings.getName(call.name);
         return try self.resolveFunction(index, field_name, false, true, args.items(), .{ .target = call.target, .rest = call.args }) orelse Error.InvalidCall;
     }
 
@@ -1403,7 +1403,7 @@ const Checker = struct {
                 const prev = self.ast.field_inits.items[msg.fields.start + j];
                 if (prev.name == field_init.name) return Error.DuplicateMessageField;
             }
-            const field_name = self.ast.strings.get(field_init.name);
+            const field_name = self.ast.strings.getName(field_init.name);
             const field = desc.lookupField(field_name) orelse return Error.UnknownMessageField;
             const expr_ty = if (field_init.optional)
                 try self.checkOptionalLiteralElement(true, field_init.value)
@@ -1476,10 +1476,10 @@ const Checker = struct {
         _ = name_ref.absolute;
         if (name_ref.segments.len != 1) return null;
         const id = self.ast.name_segments.items[name_ref.segments.start];
-        return self.ast.strings.get(id);
+        return self.ast.strings.getName(id);
     }
 
-    fn joinQualifiedCallName(self: *Checker, target: ast.Index, field: strings.StringTable.Id) Error!?QualifiedName {
+    fn joinQualifiedCallName(self: *Checker, target: ast.Index, field: strings.StringTable.NameId) Error!?QualifiedName {
         return resolve.joinQualifiedCallName(Error, self, target, field);
     }
 

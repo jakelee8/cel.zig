@@ -4,6 +4,10 @@ const prefix_index = @import("../util/prefix_index.zig");
 pub const StringTable = struct {
     pub const Id = enum(u32) { _ };
 
+    /// The id of a text that holds no backtick, so that backticks can quote it
+    /// as a name. Only `internName` gives one.
+    pub const NameId = enum(u32) { _ };
+
     items: std.ArrayListUnmanaged([]const u8) = .empty,
     /// Finds the id of a text. Expression text chooses the keys.
     index: prefix_index.PrefixIndex = .{},
@@ -39,6 +43,13 @@ pub const StringTable = struct {
         return @fromBackingInt(@intCast(next_index));
     }
 
+    /// Null for a text that holds a backtick: CEL quotes a name in backticks,
+    /// and nothing escapes one inside them.
+    pub fn internName(self: *StringTable, allocator: std.mem.Allocator, text: []const u8) !?NameId {
+        if (std.mem.indexOfScalar(u8, text, '`') != null) return null;
+        return @fromBackingInt(@backingInt(try self.intern(allocator, text)));
+    }
+
     const Texts = struct {
         items: []const []const u8,
 
@@ -50,7 +61,27 @@ pub const StringTable = struct {
     pub fn get(self: *const StringTable, id: Id) []const u8 {
         return self.items.items[@backingInt(id)];
     }
+
+    pub fn getName(self: *const StringTable, id: NameId) []const u8 {
+        return self.items.items[@backingInt(id)];
+    }
 };
+
+test "a text that holds a backtick is no name" {
+    const allocator = std.testing.allocator;
+    var table = StringTable{};
+    defer table.deinit(allocator);
+
+    for ([_][]const u8{ "`", "a`b", "`a`" }) |text| {
+        // Also when the table holds it as a string.
+        _ = try table.intern(allocator, text);
+        try std.testing.expectEqual(null, try table.internName(allocator, text));
+    }
+    for ([_][]const u8{ "", "a", "first name", "in" }) |text| {
+        const name = (try table.internName(allocator, text)).?;
+        try std.testing.expectEqualStrings(text, table.getName(name));
+    }
+}
 
 test "a string table keeps one copy of each text" {
     const allocator = std.testing.allocator;
