@@ -760,7 +760,7 @@ Code that used an earlier version of the library has to expect these:
 - `string(1e6)` is `'1e+06'`, and the infinities are `'+Inf'` and `'-Inf'`.
 - The time zone `Z` and a precision above 100 are errors.
 - `isURL`, `url`, `format.uri`, `isIP`, `ip`, `cidr`, `isSemver` and `semver` refuse texts that Go refuses. Wire data that protobuf refuses is refused, and a field that occurs twice is read as protobuf reads it.
-- `lastIndexOf` gives -1 when the text does not fit any more at the offset. `replace` of `''` inserts the text, and `''.split('', 1)` is `[]`. `strings.quote` writes control characters as cel-go does. `math.sign` of NaN is NaN, `uint(-0.3)` is an error, `%d` takes a double, and `json.parse` gives U+FFFD for invalid UTF-8.
+- `lastIndexOf` gives -1 when the text does not fit any more at the offset. `indexOf` and `lastIndexOf` search for a text that is not UTF-8 with U+FFFD for each bad byte, not by its bytes. `replace` of `''` inserts the text, and `''.split('', 1)` is `[]`. `strings.quote` writes control characters as cel-go does. `math.sign` of NaN is NaN, `uint(-0.3)` is an error, `%d` takes a double, and `json.parse` gives U+FFFD for invalid UTF-8.
 - `getScheme` is lower case, `isGlobalUnicast` is true for `240.0.0.0/4`, and `string(ip)` writes `64:ff9b::/96` without dots.
 - The reported cost is rounded down, and a growth of memory costs more, so a budget that is just enough can be too small.
 - `compileOptimized` does not run a host function with constant arguments unless its library is pure.
@@ -788,7 +788,7 @@ The types are `bool`, `int`, `uint`, `double`, `string`, `bytes`, `null_type`, `
 
 The strings functions and the conversions follow cel-go. `string` of a double writes it as `%g` of Go, with an exponent below 1e-4 and from 1e6 on, and as `NaN`, `+Inf` or `-Inf`, so `double()` reads it back. `format` writes its own text, `Infinity` for one.
 
-The strings of an activation are not checked for UTF-8. `strings.quote`, the replacement of `regex.replace` and `json.parse` write U+FFFD for a byte that is no UTF-8, as cel-go does. Of the other functions, `size`, `charAt`, `indexOf`, `lastIndexOf` and `substring` reject such a text, and `indexOf` and `lastIndexOf` search an argument that is not UTF-8 as bytes, and `lowerAscii`, `upperAscii` and `reverse` keep its bytes, where cel-go reads each as U+FFFD.
+The strings of an activation are not checked for UTF-8. `strings.quote`, the replacement of `regex.replace` and `json.parse` write U+FFFD for a byte that is no UTF-8, as cel-go does. Of the other functions, `size`, `charAt`, `indexOf`, `lastIndexOf` and `substring` reject such a text, and `indexOf` and `lastIndexOf` search for a text that is not UTF-8 with U+FFFD for each of its bad bytes, as cel-go does, and `lowerAscii`, `upperAscii` and `reverse` keep its bytes, where cel-go reads each as U+FFFD.
 
 ## Time zones
 
