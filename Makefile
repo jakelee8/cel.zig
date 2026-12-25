@@ -16,34 +16,24 @@ bench:
 	zig build
 	./zig-out/bin/cel-perf
 
+# Line coverage of src/ by the unit tests, the conformance cases that
+# `zig build conformance-data` installs, and the fuzz smoke tests. Needs kcov. A
+# failing test shows in the output, and the report still counts what ran.
+KCOV = kcov --skip-solibs --include-path=$(CURDIR)/src coverage
+
 coverage:
-	docker build -f Dockerfile.coverage -t cel-coverage . -q
 	rm -rf coverage
-	docker run --rm -v "$(PWD):/cel" cel-coverage bash -c '\
-		set -e && \
-		cd /cel && \
-		echo "[1/6] Building unit test binary..." && \
-		zig test src/cel.zig -lc --test-no-exec -femit-bin=bin_unit 2>/dev/null && \
-		echo "[2/6] Running unit tests under kcov..." && \
-		kcov --skip-solibs --include-pattern=/cel/src /cel/coverage bin_unit >/dev/null 2>&1; \
-		if [ -d zig-out/conformance ]; then \
-			echo "[3/6] Building conformance binary..." && \
-			zig build-exe --dep cel -Mroot=test/conformance.zig -Mcel=src/cel.zig -lc -femit-bin=bin_conf 2>/dev/null && \
-			echo "[4/6] Running 2771 conformance cases under kcov..." && \
-			kcov --skip-solibs --include-pattern=/cel/src /cel/coverage bin_conf zig-out/conformance/descriptors.json \
-				$$(ls zig-out/conformance/*.json | grep -v /descriptors.json) >/dev/null 2>&1; \
-		else \
-			echo "[3/6] Skipping conformance (run zig build conformance-data first)" && \
-			echo "[4/6] Skipping conformance"; \
-		fi && \
-		echo "[5/6] Building fuzz smoke binary..." && \
-		zig test --dep cel -Mroot=test/fuzz.zig -Mcel=src/cel.zig -lc --test-no-exec -femit-bin=bin_fuzz 2>/dev/null && \
-		echo "[6/6] Running fuzz smoke tests under kcov..." && \
-		kcov --skip-solibs --include-pattern=/cel/src /cel/coverage bin_fuzz >/dev/null 2>&1; \
-		rm -f bin_unit bin_conf bin_fuzz'
-	@python3 -c "import json,glob; \
-		f=glob.glob('coverage/kcov-merged/coverage.json'); \
-		f=f[0] if f else glob.glob('coverage/*/coverage.json')[0]; \
-		d=json.load(open(f)); \
-		print(f'Coverage: {d[\"percent_covered\"]}%% ({d[\"covered_lines\"]}/{d[\"total_lines\"]} lines)')"
-	@echo "HTML report: open coverage/index.html"
+	mkdir -p coverage/bin
+	zig test src/cel.zig -lc -fllvm --test-no-exec -femit-bin=coverage/bin/unit
+	zig test -fllvm --dep cel -Mroot=test/fuzz.zig -Mcel=src/cel.zig -lc --test-no-exec -femit-bin=coverage/bin/fuzz
+	-$(KCOV) coverage/bin/unit
+	-$(KCOV) coverage/bin/fuzz
+ifneq ($(wildcard zig-out/conformance/descriptors.json),)
+	zig build-exe -fllvm --dep cel -Mroot=test/conformance.zig -Mcel=src/cel.zig -lc -femit-bin=coverage/bin/conformance
+	-$(KCOV) coverage/bin/conformance zig-out/conformance/descriptors.json \
+		$(filter-out %/descriptors.json,$(wildcard zig-out/conformance/*.json))
+endif
+	@python3 -c "import json; \
+		d=json.load(open('coverage/kcov-merged/coverage.json')); \
+		print(f'Coverage: {d[\"percent_covered\"]}% ({d[\"covered_lines\"]}/{d[\"total_lines\"]} lines)')"
+	@echo "HTML report: coverage/index.html"

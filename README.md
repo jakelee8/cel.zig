@@ -851,6 +851,7 @@ zig build test-conformance -Dsuite=parse  # one suite
 zig build perf         # run benchmarks
 zig build regex-sizes  # build a program with each regex engine
 make fuzz TARGET=eval  # fuzz one target: lexer, parser or eval
+make coverage          # line coverage of the tests (requires kcov); run zig build conformance-data first to count the conformance cases
 ```
 
 ### Examples
