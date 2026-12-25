@@ -733,7 +733,7 @@ program.deinit();
 
 ### Limits that differ
 
-[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). Some values drop the [unknown fields](#protobuf) of the wire, where cel-spec compares them.
+[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). Some values drop the [unknown fields](#protobuf) of the wire, where cel-spec compares them. The checker refuses a map, list or scalar in a field of the message type `Struct`, `ListValue` or a wrapper, see [Protobuf](#protobuf). To it a variable of the type `Any` or `Value` is a message, so `x + 1` does not compile, and a parameter of one of them takes only an argument that is `dyn`, a message of that type or `null`.
 
 ## Changes that a caller has to expect
 
