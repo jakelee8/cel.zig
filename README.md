@@ -112,7 +112,7 @@ A field of `cel.message` holds a bool, an int, a uint, a double, a string, bytes
 
 `compileOptimized` runs a function or operator during the compile only when it is pure: it gives the same result for the same arguments and has no effects. The libraries of cel.zig say so. A host's function is not pure unless a library with `.pure = true` adds it.
 
-An `Env` installs a library name once, and counts what its parents hold. A library that is installed again is left as it is, and another library under an installed name, such as `cel.listsWith` beside `cel.lists` or two different caps, is `error.LibraryExists`.
+An `Env` installs a library name once, and counts what its parents hold. A library that is installed again is left as it is, and another library under an installed name, such as `cel.listsWith` beside `cel.lists` or two different caps, is `error.LibraryExists`. After `addLibrary` fails, the `Env` can hold a part of the library, so free it, as `Env.init` does for a library option; a provider that the host gave with `cel.customTypes` keeps the types that the library added.
 
 `cel.container("acme.v1")` makes a name be looked up under `acme.v1`, then under `acme`, then as it is written. A name with a leading dot is only the name as it is written. A child made with `env.extend` has the options of its parent and takes more through the methods of `Env`. It also finds what its parent gets later: a variable, a function, a message field, a library. Threads may at once compile and evaluate in a prepared parent and in its children and extend them, but no `Env` of them may get declarations then.
 
