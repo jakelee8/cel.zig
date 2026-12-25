@@ -733,7 +733,7 @@ program.deinit();
 
 ### Limits that differ
 
-[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). Some values drop the [unknown fields](#protobuf) of the wire, where cel-spec compares them. `google.protobuf.Any` fields have the limits that [Protobuf](#protobuf) names.
+[Regular expressions](#regular-expressions), [size limits](#sizes), [IPv4-mapped addresses](#addresses) and the [uncapped `lists.range`](#listsrange). Some values drop the [unknown fields](#protobuf) of the wire, where cel-spec compares them.
 
 ## Changes that a caller has to expect
 
@@ -748,6 +748,7 @@ Code that used an earlier version of the library has to expect these:
 - `optional.ofNonZeroValue` keeps `timestamp(0)` and `optional.of(false)`.
 - `==`, `!=`, `in`, `distinct`, the set functions and `optional.ofNonZeroValue` see the [unknown fields](#protobuf) of a message from the wire. A host that declares only a part of its schema meets this. `DynamicMessage.fields` of such a message has an entry with the empty name.
 - A declaration of a field with an empty name is the error `EmptyFieldName`.
+- A field declared with the type `google.protobuf.Any` or `google.protobuf.Value`, also in a list or a map, has the type `dyn`, which changes `Program.result_type`.
 - `proto.hasExt` is false for a declared field without presence that holds its default, and `proto.getExt` of a declared field that is not set gives its default.
 - Messages are equal by proto3: a field without presence that holds its default equals an absent one, so `t.User{nums: []} == t.User{}`.
 - `string(1e6)` is `'1e+06'`, and the infinities are `'+Inf'` and `'-Inf'`.
@@ -802,7 +803,7 @@ Two results differ from Go. `getEscapedPath` keeps each `%XX` of the text, so th
 Descriptor-driven protobuf support:
 
 - Message types and field selection with proto2/proto3 presence semantics
-- Well-known types: `Any`, `Struct`, `Value`, `ListValue`, `Timestamp`, `Duration`
+- Well-known types: `Any`, `Struct`, `Value`, `ListValue`, `Timestamp`, `Duration`. A field of the type `Any` or `Value` is `dyn` to the checker, so it takes every value
 - Wrapper types: `BoolValue`, `Int32Value`, `Int64Value`, `UInt32Value`, `UInt64Value`, `FloatValue`, `DoubleValue`, `StringValue`, `BytesValue`
 - Proto2 extensions via `proto.hasExt` and `proto.getExt`
 
@@ -814,7 +815,7 @@ A declared message has no `oneof`, so two members of one can both be present.
 
 Messages are equal as in proto3: a field without presence that holds its default equals an absent one. A host that builds a message value by hand sets `MessageField.implicit` on such a field for this; without it, the field equals only one that holds the same value. `has` of a proto3 `double` field that holds -0.0 is true.
 
-`proto.hasExt` and `proto.getExt` of a field that the message's declaration has are `has` and a select of it, so an unset one gives its default. Of any other name they read what the message holds, such as an extension that a host set and nothing declares, and `proto.getExt` of one that it does not hold is `NoSuchField`. The checker refuses a message value in a field of the type `google.protobuf.Any`, and a field that is declared as `dyn` takes it.
+`proto.hasExt` and `proto.getExt` of a field that the message's declaration has are `has` and a select of it, so an unset one gives its default. Of any other name they read what the message holds, such as an extension that a host set and nothing declares, and `proto.getExt` of one that it does not hold is `NoSuchField`.
 
 ## Benchmarks
 

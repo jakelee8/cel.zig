@@ -1819,6 +1819,7 @@ fn installEqualityTypes(environment: *env.Env) !void {
     const m = try environment.addMessage("t.M");
     const wrapper = try environment.types.wrapperOf(t.int_type);
     const add = env.Env.addProtobufField;
+    const any = try environment.types.messageOf("google.protobuf.Any");
     try add(environment, "t.M", "n", 1, t.int_type, .{ .singular = .{ .scalar = .int64 } });
     // A member of a oneof has presence, as this field does.
     try environment.addProtobufFieldWithPresence("t.M", "e", 2, t.int_type, .{ .singular = .{ .scalar = .int64 } }, .explicit);
@@ -1828,7 +1829,9 @@ fn installEqualityTypes(environment: *env.Env) !void {
     try add(environment, "t.M", "w", 6, wrapper, .{ .singular = .{ .message = "google.protobuf.Int64Value" } });
     try add(environment, "t.M", "d", 7, t.double_type, .{ .singular = .{ .scalar = .double } });
     try add(environment, "t.M", "s", 8, t.string_type, .{ .singular = .{ .scalar = .string } });
-    try add(environment, "t.M", "any", 9, t.dyn_type, .{ .singular = .{ .message = "google.protobuf.Any" } });
+    try add(environment, "t.M", "any", 9, any, .{ .singular = .{ .message = "google.protobuf.Any" } });
+    try add(environment, "t.M", "anys", 11, try environment.types.mapOf(t.string_type, any), .{ .map = .{ .key = .string, .value = .{ .message = "google.protobuf.Any" } } });
+    try add(environment, "t.M", "v", 12, try environment.types.messageOf("google.protobuf.Value"), .{ .singular = .{ .message = "google.protobuf.Value" } });
     // A declared default, so the field is compared as it is held.
     try environment.addProtobufFieldWithOptions("t.M", "z", 10, t.int_type, .{ .singular = .{ .scalar = .int64 } }, .implicit, .{ .int = 0 });
     try environment.addVarTyped("m", t.dyn_type);
@@ -1862,6 +1865,8 @@ test "messages are equal by the fields that are present" {
         "t.M{n: 0}.n == 0 && !has(t.M{n: 0}.n) && t.M{xs: []}.xs == [] && t.M{m: {}}.m == {}",
         // In an Any, from a literal and from the wire, where the last value wins.
         "t.M{any: t.M{n: 0}} == t.M{any: t.M{}}",
+        "t.M{any: t.M{n: 1}}.any.n == 1 && t.M{any: 1}.any == 1 && t.M{anys: {'k': t.M{n: 1}}}.anys.k.n == 1",
+        "t.M{v: [1]}.v[0] == 1 && t.M{?v: optional.of('a')}.v == 'a'",
         "dyn(" ++ packed_m ++ "b'\\x08\\x00'}) == t.M{}",
         "dyn(" ++ packed_m ++ "b'\\x08\\x05\\x08\\x00'}) == t.M{}",
         "dyn(" ++ packed_m ++ "b'\\x10\\x00'}) == t.M{e: 0}",
